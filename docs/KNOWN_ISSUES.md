@@ -134,6 +134,17 @@ Railway warned that `railway.json` stops being read on 1 December 2026. Its repl
 
 **Still to check on Railway:** before the first deploy without `railway.json`, that `RAILWAY_DOCKERFILE_PATH=cloud/Dockerfile` and the healthcheck path `/healthz` are set on the service. Then, after that deploy, the four checks in `cloud/README.md`, "Checking a deploy": the build log shows the Dockerfile's steps, the deploy log shows the health check passing on `/healthz`, `/healthz` answers `{"ok": true}`, and the start-up lines are as before. Nothing in the repository can check the settings on Railway themselves.
 
+### 104. The Amazon devices list: untried on a real Echo, and it will need looking after (29 November)
+
+The Blocked list page can download a second optional list, HaGeZi's "Amazon Tracker" list: the addresses Echo, Fire TV and Kindle devices use for the adverts on their screens and for reporting what the device does. It is built and tested with stand-in downloads only.
+
+- **Nothing has been tried with a real Amazon device.** Whether the home-screen adverts on an Echo Show stop, and whether anything the household uses (Alexa answers, music, routines, the Fire TV's apps, a Kindle's sync) breaks with the list in use, is not known. Manual steps 84 to 87 in [Testing](TESTING.md).
+- **Amazon changes its addresses.** A name that carries adverts today may carry something a device needs tomorrow, and new advert names appear. The list's keeper follows this; QuietNet only has what was last downloaded. There is no automatic refresh: press "Update the list" now and then. If a device plays up, allow the blocked address from the device's page, or remove the list.
+- **The list applies to every device, not only Amazon's.** It sits with the other advert lists, so a phone's Amazon shopping app meets the same blocks. HaGeZi describes the list as trackers built into devices and apps; nothing here has checked what the shopping app or website loses.
+- **Only one address is protected from the lists:** `ntp-g7g.amazon.com`, which Amazon devices set their clocks from (blocking it is reported to stop the clock on an Echo Show). It is not on the list as downloaded on 29 November; the protection is there so that no list, now or later, can take it away. Other addresses a device needs are not protected and would have to be allowed by hand.
+- **The list is not QuietNet's and is not shipped with it.** It is fetched from its keeper's GitHub repository when the owner asks, and stays on the Pi. Its licence is GPL-3.0; see "Software QuietNet depends on".
+- **The community list still has no Remove button.** Only the Amazon list can be removed from the page.
+
 ## Open: design decisions for the owner
 
 ### 5. IPv6: the enforcer, and devices known by two addresses
@@ -355,6 +366,7 @@ QuietNet uses **no third-party Python packages**, so there is no package list to
 | Debian packages, including `nftables` | Pi container | Installed fresh at build time |
 | Python 3.9 from Apple | macOS, via `Start QuietNet.command` | Python 3.9 is past the end of its upstream support. Apple maintains its own copy on its own timetable |
 | StevenBlack hosts list | Downloaded on request | Data only. Each line is checked before use and nothing in it is executed |
+| HaGeZi's Amazon Tracker list | Downloaded on request (added 29 November 2026) | Data only, checked the same way. Licensed GPL-3.0 by its keeper: QuietNet does not include it, copy from it or pass it on; the owner's Pi fetches it from the keeper's repository. Read on 29 November: 381 names, last changed by its keeper on 27 November |
 | Docker's install script (`get.docker.com`) | Run by `install.sh` as root, only when Docker is missing and the person agrees | Not checked; see issue 87 |
 | QuietNet's own code on GitHub (`main`) | Fetched by the one-line install and by every update through it | Not signed; see issue 86 |
 

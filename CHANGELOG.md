@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Adverts and tracking on Amazon's own devices (29 November):
+- **New: an optional list for Amazon devices.** On the Blocked list page, "Amazon devices: adverts and tracking" downloads HaGeZi's Amazon Tracker list: about 400 addresses that Echo, Fire TV and Kindle devices use for the adverts on their screens and for reporting what the device does. It works like the community list (fetched only when you ask, checked line by line, a short or failed download never replaces a good list) and applies to every device while advert blocking is on. It can be updated and, unlike the community list, removed (`POST /api/update-list` with `{"list": "amazon"}`, new `POST /api/remove-list`, new `amazon` in the status).
+- **New: no advert list can block the address Amazon devices set their clocks from** (`ntp-g7g.amazon.com` and anything beneath it), whichever list names it. With it blocked the clock on an Echo Show stops. A time server gives out only the time, so this lets no advert through. You can still block it yourself.
+- The list is not part of QuietNet and is not shipped with it: the Pi fetches it from its keeper's repository. Amazon changes its addresses from time to time, so press "Update the list" now and then; there is no automatic refresh.
+- Not yet tried with a real Echo or Fire TV: known issue 104, and manual steps 84 to 87 in `docs/TESTING.md`.
+
 The relay moved to `quiet-net-relay.q3n.net` (25 November):
 - **Changed: the relay's sentences name `quiet-net-relay.q3n.net`**, where it is now reached, in place of `q3n.net`, which no longer leads to it: the seven that send people somewhere to renew, to sort out a payment, to contact the seller, to remove a Pi, or that say a Pi is not connected. The name is written once, as `RELAY_NAME` in `cloud/relay.py`, and a test fails if a sentence has it typed in.
 - A Pi paired while the relay was at `q3n.net` keeps that address and must be paired again: on the relay's page, name it under "Add a QuietNet", press "Create pairing code", and run the one line shown on the Pi. The Pi's old entry is replaced, and its rules and history are not affected.

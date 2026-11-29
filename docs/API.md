@@ -45,6 +45,7 @@ A **scope** is `all`, `group:<id>` or, for one device, `dev:<number>` (the devic
   "paused_for": 0, "junk_on": true, "other_dns_all": false, "no_ipv6_all": false, "ipv6_steer": false, "kill": false, "clock": "08:49",
   "junk_count": 74210,
   "community": {"installed": true, "count": 74100, "updated": 1795000000.0, "state": "idle", "error": ""},
+  "amazon": {"installed": true, "count": 381, "updated": 1795000000.0, "state": "idle", "error": ""},
   "today": {"total": 18234, "blocked": 2101},
   "scan": {"state": "idle", "ts": 1795000000.0, "network": "192.168.1.0/24", "addresses": 254, "capped": false},
   "enforcer": {"available": false, "reason": "…", "active": false, "shared": {}},
@@ -201,7 +202,8 @@ For QuietNet's own computer, `kill`, `off` and `schedule` never appear: it is ex
 | `POST /api/new-device-group` | `{"group"}` | The group a device seen for the first time is put in. `null`, or anything that isn't an existing group's id, means none. Returns `{"ok", "group"}` with the group now set (`null` for none). Deleting the group sets it back to none |
 | `POST /api/cloud` | `{"relay", "code"}` or `{"action": "forget"}` | Pair with a relay, or unpair. A relay address starting `http://` is refused, with nothing sent, unless the host is `localhost`, `127.0.0.1` or `::1`: `400` with `{"error": "That relay address starts with http://, which would send this Pi's key unprotected. Use an address starting with https:// instead."}` |
 | `POST /api/scan` | `{}` | Starts a network scan in the background. Returns what it will cover: `{"ok": true, "network": "192.168.4.0/22", "addresses": 1022, "capped": false}` |
-| `POST /api/update-list` | `{}` | Starts the community list download in the background |
+| `POST /api/update-list` | `{}` or `{"list": "community"}` or `{"list": "amazon"}` | Starts a list download in the background: the community list (also when no list is named), or the Amazon devices list. Any other `list` is `400`. Nothing is started while that list is already downloading. Progress is in the status call, under `community` or `amazon` (`state` is `idle`, `downloading` or `error`) |
+| `POST /api/remove-list` | `{"list": "amazon"}` | Stops using the Amazon devices list and deletes the downloaded copy. `400` for any other list; `409` with `{"error"}` while the list is downloading |
 | `POST /api/clear-history` | `{"ip"?, "device"?}` | One device's history, or everyone's. With `device` (a device's number, `id` in `/api/devices`) everything filed against that device goes, at every address it has had, with any lookups still waiting to be filed from the addresses it has now; another device's history at the same address is left alone. With `ip` alone, what was recorded under that address goes, as before. With neither, everyone's. A `device` QuietNet doesn't know falls back to `ip`; with no `ip` either the answer is `400` and nothing is cleared. Everyone's is cleared before the answer, and with it the copy of the database kept from before the move to the device tables (`quietnet.db.before-devices`), which holds the history from that time; clearing one device's history leaves that copy alone until it is 30 days old. One device's is cleared in the background, 5,000 rows at a time, and the answer comes at once, so its page may briefly show part of it while the clear runs |
 
 Schedule body:
