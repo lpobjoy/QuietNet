@@ -136,7 +136,7 @@ Railway warned that `railway.json` stops being read on 1 December 2026. Its repl
 
 ### 104. The Amazon devices list: untried on a real Echo, and it will need looking after (29 November)
 
-The Blocked list page can download a second optional list, HaGeZi's "Amazon Tracker" list: the addresses Echo, Fire TV and Kindle devices use for the adverts on their screens and for reporting what the device does. It is built and tested with stand-in downloads only.
+The Blocked list page can download a second optional list, HaGeZi's "Amazon Tracker" list: the addresses Echo, Fire TV and Kindle devices use for the adverts on their screens and for reporting what the device does. The automated tests use stand-in downloads only; the real list was downloaded once, on a Mac on 29 November, from the page's own button (381 names, removed again from the page). Of those 381, 186 were already covered by QuietNet's built-in list (everything under `amazon-adsystem.com`, and two device-metrics names), so the list added 195.
 
 - **Nothing has been tried with a real Amazon device.** Whether the home-screen adverts on an Echo Show stop, and whether anything the household uses (Alexa answers, music, routines, the Fire TV's apps, a Kindle's sync) breaks with the list in use, is not known. Manual steps 84 to 87 in [Testing](TESTING.md).
 - **Amazon changes its addresses.** A name that carries adverts today may carry something a device needs tomorrow, and new advert names appear. The list's keeper follows this; QuietNet only has what was last downloaded. There is no automatic refresh: press "Update the list" now and then. If a device plays up, allow the blocked address from the device's page, or remove the list.
