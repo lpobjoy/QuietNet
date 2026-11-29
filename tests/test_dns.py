@@ -2776,13 +2776,23 @@ class LiveFilter(Base):
     @classmethod
     def setUpClass(cls):
         cls.upstream_asked = []
-        # One port number, opened for both UDP and TCP, to play the part of 1.1.1.1.
-        cls.up_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        cls.up_udp.bind(("127.0.0.1", 0))
-        up_port = cls.up_udp.getsockname()[1]
-        cls.up_tcp = socket.socket()
-        cls.up_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        cls.up_tcp.bind(("127.0.0.1", up_port))
+        # One port number, opened for both UDP and TCP, to play the part of 1.1.1.1. A port that
+        # is spare for UDP is now and then taken for TCP (seen once on Linux, as "Address already
+        # in use", which failed the whole class), so another is tried until one is spare for both.
+        for tries_left in range(19, -1, -1):
+            cls.up_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            cls.up_udp.bind(("127.0.0.1", 0))
+            up_port = cls.up_udp.getsockname()[1]
+            cls.up_tcp = socket.socket()
+            cls.up_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                cls.up_tcp.bind(("127.0.0.1", up_port))
+                break
+            except OSError:
+                cls.up_udp.close()
+                cls.up_tcp.close()
+                if not tries_left:
+                    raise
         cls.up_tcp.listen(5)
 
         def udp_loop():

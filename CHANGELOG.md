@@ -7,6 +7,7 @@ Adverts and tracking on Amazon's own devices (29 November):
 - **New: no advert list can block the address Amazon devices set their clocks from** (`ntp-g7g.amazon.com` and anything beneath it), whichever list names it. With it blocked the clock on an Echo Show stops. A time server gives out only the time, so this lets no advert through. You can still block it yourself.
 - The list is not part of QuietNet and is not shipped with it: the Pi fetches it from its keeper's repository. Amazon changes its addresses from time to time, so press "Update the list" now and then; there is no automatic refresh.
 - Not yet tried with a real Echo or Fire TV: known issue 104, and manual steps 84 to 87 in `docs/TESTING.md`.
+- Tests: the end-to-end test of the filter could fail a whole run on Linux with "Address already in use" when the port found for its pretend internet was spare for UDP but taken for TCP (seen once, on 29 November). It now tries another port until one is spare for both, as it already did for the filter's own port.
 
 The relay moved to `quiet-net-relay.q3n.net` (25 November):
 - **Changed: the relay's sentences name `quiet-net-relay.q3n.net`**, where it is now reached, in place of `q3n.net`, which no longer leads to it: the seven that send people somewhere to renew, to sort out a payment, to contact the seller, to remove a Pi, or that say a Pi is not connected. The name is written once, as `RELAY_NAME` in `cloud/relay.py`, and a test fails if a sentence has it typed in.
