@@ -15,7 +15,7 @@ See what every device in your home is talking to, block the adverts and trackers
 - **Schedules** — block apps, services or all internet automatically at set times (bedtime, homework, school nights), per device, group or whole house.
 - **Kill switch** — one button stops all internet everywhere until you turn it back on.
 - **Cut live connections** (Raspberry Pi) — optionally stop a device even mid-stream, not just new connections. See below.
-- **Finds the devices on your network**, with their hardware addresses and a suggested name for each, found by asking the devices themselves (Bonjour, the Windows network, UPnP, DHCP and the router). One click uses the suggestion.
+- **Finds the devices on your network**, with their hardware addresses and a suggested name for each, found by asking the devices themselves (Bonjour, the Windows network, UPnP, DHCP and the router). One click uses the suggestion. A device that gives no name is described from the ports it answers on ("Probably an Amazon Echo or Fire device"), and an optional download says who made each one.
 - **Pause advert blocking for 10 minutes** when a website or app misbehaves.
 
 ## Start it

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Saying what a device is when it won't say its name (29 November). Found in a real household, where three Echo speakers were listed as "none", "none-2" and "none-3":
+- **Fixed: a device that calls itself "none" was shown under that name.** Echo speakers do, over Bonjour, and a second and third become "none-2" and "none-3". Such a name, with or without the number, now counts as no name, like "unknown" and "localhost".
+- **New: what a device probably is, from the ports it answers on.** Every few hours QuietNet tries each device on a short list of 18 ports that only certain kinds of device answer on, closing each connection the moment it opens and sending nothing. An unnamed card then reads, for example, "Probably an Amazon Echo or Fire device", "Probably a Sonos speaker" or "Probably an iPhone, iPad or Apple headset". It is a description, worded as a guess, never a name, and anything the device said about itself comes first. A description is now shown for a device even when no name was found for it.
+- **New: who made each device, as an optional download.** "Who made each device", at the foot of the home page, fetches the public register of hardware-address ranges kept by the IEEE; each card then ends with the maker ("made by Amazon Technologies Inc."). Not shipped with QuietNet, fetched only when asked, removable (`POST /api/update-list` and `/api/remove-list` with `{"list": "makers"}`; `makers` in the status; `maker` on each device). A private Wi-Fi address has no maker.
+- This is new traffic on the home network: connections opened to each device every few hours. See known issue 106, which also says what is untried; manual steps 91 to 93 in `docs/TESTING.md`. `--no-device-names` turns it off with the rest of the name finder.
+
 The time for Amazon devices, from somewhere else (29 November; a trial):
 - **New: an optional switch, "Give Amazon devices the time from somewhere else"**, off unless turned on, on the Blocked list page (`POST /api/time-switch`; `time_elsewhere` in the status). With it on, an Echo or Fire device asking where to set its clock (`ntp-g7g.amazon.com`, or a name beneath it) is given the addresses of Cloudflare's public time service, so Amazon's time servers hear nothing from it. It blocks no adverts: a time server gives out only the time.
 - **It cannot be what stops a clock:** if Cloudflare's addresses cannot be found, the device gets Amazon's own. The card says how many times each happened since QuietNet started.

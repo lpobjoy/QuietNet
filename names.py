@@ -16,6 +16,14 @@ each of them, and suggests the best name found:
     port 1900 with the address of a short description of themselves, which holds a friendly name.
   - The router: a reverse lookup ("which name has this address?") through the home router.
 
+And one way of telling what a device is when it will not say, or says only "none" (as Amazon's
+Echo speakers do):
+
+  - Open doors (ports): each device is tried, every few hours, on a short list of ports that only
+    certain kinds of device answer on (TELLTALE). The connection is closed the moment it opens and
+    nothing is sent. What answers suggests what the device is: "Probably an Amazon Echo or Fire
+    device". This gives a description, never a name.
+
 Every byte learnt from the network is untrusted: each packet reader is bounded and gives up
 quietly on anything malformed, names are only ever treated as text, and the whole round of
 asking has a fixed time budget, so a slow or hostile device cannot hold it up.
@@ -58,13 +66,44 @@ DHCP_PORT = 67
 # Which source wins when two disagree, best first, and the label each is shown with.
 PRIORITY = ("dhcp", "mdns", "netbios", "ssdp", "dns")
 LABELS = {"dhcp": "DHCP", "mdns": "Bonjour", "netbios": "Windows network", "ssdp": "UPnP", "dns": "router"}
-# Where a model or maker is looked for, best first.
-DETAIL_ORDER = ("mdns", "ssdp", "dhcp")
+# Where a model or maker is looked for, best first. What a device's open ports suggest comes last:
+# it is a guess, and anything the device said of itself is better.
+DETAIL_ORDER = ("mdns", "ssdp", "dhcp", "ports")
 PRIVATE_NOTE = "Private Wi-Fi address, so probably a phone, tablet or laptop"
 # Endings that only mean "on the home network" and are dropped from a suggested name.
 HOME_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain")
 # Names that say nothing about which device this is.
-MEANINGLESS = ("local", "localhost", "localdomain", "home", "lan", "internal", "unknown", "android")
+# "none" is what Amazon's Echo speakers call themselves over Bonjour; with several in a house the
+# second and third become "none-2" and "none-3", which is why a number after a dash is ignored when
+# a name is checked against this list.
+MEANINGLESS = ("local", "localhost", "localdomain", "home", "lan", "internal", "unknown", "android", "none", "null")
+
+# What a device's open ports suggest it is, most telling first: (what to say, the ports, whether
+# all of them must be open or any one will do). The first that fits is used. Each line was chosen
+# because few other kinds of device answer there; all the same, every one is worded as a guess.
+# Checked against a real household on 29 November 2026: Echo speakers and an Echo Show (55442,
+# 55443), iPhones and a headset (62078), Sonos speakers (1400), Samsung TVs (8001 and 8002), a Sky
+# box (8009), a Mac (7000), a network drive (445), and appliances with only a web page.
+TELLTALE = (
+    ("Probably an Amazon Echo or Fire device", (55442, 55443), any),
+    ("Probably an iPhone, iPad or Apple headset", (62078,), any),
+    ("Probably a Sonos speaker", (1400,), any),
+    ("Probably a Samsung TV", (8001, 8002), all),
+    ("Probably a Roku", (8060,), any),
+    ("Probably a printer", (9100, 631), any),
+    ("Probably a camera or video recorder", (554,), any),
+    ("Takes Google Cast: a Chromecast, Google speaker, or a TV or box with Cast", (8009,), any),
+    ("Takes AirPlay: an Apple TV, HomePod, Mac, or a TV or speaker that plays it", (7000,), any),
+    ("Shares files: a computer or a network drive", (445, 139), any),
+    ("A computer that takes remote logins", (22,), any),
+    ("Has a web page of its own", (80, 443, 8080), any),
+)
+TELLTALE_PORTS = tuple(sorted({port for _, ports, _ in TELLTALE for port in ports}))
+PORT_SECONDS = 0.7           # how long one port is given to answer
+PROBED_AT_ONCE = 4           # devices tried at the same moment
+PROBED_PER_ROUND = 8         # the most devices tried in one round, so a full house is covered over a few rounds
+PROBE_AGAIN = 6 * 3600       # how long before a device that answered is tried again
+PROBE_AGAIN_SILENT = 3600    # ... and one that answered on nothing (asleep, perhaps)
 
 M_SEARCH = (b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
             b"MX: 1\r\nST: ssdp:all\r\n\r\n")
@@ -134,8 +173,9 @@ def tidy_name(text, home_domain=""):
          characters long and starts with a letter ('Lewiss-iPhone' -> 'Lewiss iPhone', but
          'DESKTOP-4F2K1JQ' and 'RX-V685' stay as they are).
       3. Names with spaces (friendly names such as 'Living Room TV') are kept as they are.
-      4. At most MAX_NAME characters. A bare IP address, or a word such as 'localhost' that every
-         device could say, counts as no name.
+      4. At most MAX_NAME characters. A bare IP address, or a word such as 'localhost' or 'none'
+         that every device could say, counts as no name, with or without the number a device adds
+         when another has taken the same name first ('none-3').
       5. A name made by a machine rather than a person counts as no name (looks_generated), so the
          next source's friendly name wins: a Chromecast's 'e2a5c5b2-8c4b-...' or 'Sonos-000E58A1B2C3'."""
     text = printable(text, 256).strip(" .")
@@ -153,7 +193,8 @@ def tidy_name(text, home_domain=""):
         if len(parts) > 1 and all(len(p) >= 3 and p[0].isalpha() for p in parts):
             text = " ".join(parts)
     text = text[:MAX_NAME].rstrip(" .-")
-    if not text or is_address(text) or text.lower() in MEANINGLESS:
+    # "none-3": the number is only there because another device on the network took "none" first.
+    if not text or is_address(text) or re.sub(r"-\d+$", "", text.lower()) in MEANINGLESS:
         return ""
     return text
 
@@ -628,6 +669,42 @@ def description_headers_ok(head):
     return True
 
 
+# ------------------------------------------------------------------ open ports
+
+def kind_from_ports(open_ports):
+    """What a device probably is, going by which of TELLTALE_PORTS it answered on, or '' if they
+    suggest nothing. The first line of TELLTALE that fits is used."""
+    open_ports = set(open_ports)
+    for words, ports, how in TELLTALE:
+        if how(port in open_ports for port in ports):
+            return words
+    return ""
+
+
+def open_ports(ip, connect, ports=TELLTALE_PORTS, seconds=PORT_SECONDS):
+    """Which of `ports` a device answers on: each is tried at the same moment, on its own thread,
+    and given `seconds` to answer. A connection that opens is closed at once; nothing is sent.
+    `connect` is socket.create_connection or a stand-in. Returns the open ports, in order."""
+    found, lock = [], threading.Lock()
+
+    def knock(port):
+        """Try one port, and note it if it opens."""
+        try:
+            connect((ip, port), timeout=seconds).close()
+        except (OSError, ValueError):
+            return
+        with lock:
+            found.append(port)
+
+    threads = [threading.Thread(target=knock, args=(port,), daemon=True) for port in ports]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(seconds + 0.5)
+    with lock:
+        return sorted(found)
+
+
 # ------------------------------------------------------------------ putting it together
 
 def detail_for(key, entry):
@@ -644,6 +721,8 @@ def detail_for(key, entry):
             return "Made by " + maker
     if key == "dhcp":
         return vendor_words(entry.get("vendor", ""))
+    if key == "ports":
+        return kind_from_ports(entry.get("open", ()))
     return ""
 
 
@@ -735,10 +814,11 @@ class Namer:
         self.heard_mdns = collections.OrderedDict()      # ip -> {"when", "mac", "said"}: its Bonjour announcement
         self.descriptions = collections.OrderedDict()    # UPnP description address -> (when, what it said)
         self.cache = collections.OrderedDict()           # ip -> {"mac", "by": {source key: (when, entry)}}
+        self.probed = collections.OrderedDict()          # ip -> {"when", "mac", "open"}: the ports it answered on
         self.busy = {}                                   # source key -> its thread from the last round
         self.listening = {}                              # listener name -> True if it is running
         self.sources = [("dhcp", self.ask_dhcp), ("mdns", self.ask_mdns), ("netbios", self.ask_netbios),
-                        ("ssdp", self.ask_ssdp), ("dns", self.ask_router)]
+                        ("ssdp", self.ask_ssdp), ("dns", self.ask_router), ("ports", self.ask_ports)]
 
     # ----- one round
 
@@ -985,6 +1065,45 @@ class Namer:
             return {"name": name} if name else None
 
         return run_all(look, sorted(devices), deadline)
+
+    def ask_ports(self, devices, deadline):
+        """Which telltale ports each device answers on (see TELLTALE), from which detail_for works
+        out what it probably is. A device is tried again only after PROBE_AGAIN (PROBE_AGAIN_SILENT
+        if nothing answered), or when its address has passed to another hardware address, and at
+        most PROBED_PER_ROUND are tried in one round, the longest untried first; what was found
+        earlier is given for the rest. Each result is kept as soon as it is in, so a device that
+        was slow this round still counts in the next."""
+        now = time.monotonic()
+
+        def due(ip):
+            """Is it time to try this device (again)?"""
+            with self.lock:
+                last = self.probed.get(ip)
+            if last is None or (devices[ip] and last["mac"] and last["mac"] != devices[ip]):
+                return True
+            return now - last["when"] >= (PROBE_AGAIN if last["open"] else PROBE_AGAIN_SILENT)
+
+        def last_tried(ip):
+            """When this device was last tried, for putting the longest untried first."""
+            with self.lock:
+                return self.probed.get(ip, {}).get("when", float("-inf"))
+
+        def probe(ip):
+            """Try one device and keep what was found."""
+            found = open_ports(ip, self.connect)
+            with self.lock:
+                remember(self.probed, ip, {"when": time.monotonic(), "mac": devices[ip], "open": found})
+            return True
+
+        todo = sorted((ip for ip in devices if due(ip)), key=lambda ip: (last_tried(ip), ip))[:PROBED_PER_ROUND]
+        run_all(probe, todo, deadline, workers=PROBED_AT_ONCE)
+        out = {}
+        with self.lock:
+            for ip, mac in devices.items():
+                last = self.probed.get(ip)
+                if last and last["open"] and not (mac and last["mac"] and last["mac"] != mac):
+                    out[ip] = {"open": list(last["open"]), "_when": last["when"]}
+        return out
 
     # ----- the listeners
 

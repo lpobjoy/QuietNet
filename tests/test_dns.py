@@ -2637,6 +2637,131 @@ class AmazonList(Base):
         self.assertFalse(is_blocked("metrics7.device.example.net", KID))
 
 
+class MakersRegister(Base):
+    """The optional register of who made which hardware addresses. Every download here is a
+    stand-in; the makers and their address ranges are made up."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server.S, "makers", server.S.makers)
+        self.addCleanup(setattr, server.S, "makers_state", "idle")
+        self.addCleanup(setattr, server.S, "makers_error", "")
+        self.addCleanup(lambda: os.path.exists(server.MAKERS_FILE) and os.remove(server.MAKERS_FILE))
+        server.S.makers = {}
+
+    def a_register(self, *more, lines=None):
+        """The text of a register in the IEEE's layout: its heading, `lines` made-up makers
+        (enough to be believed unless told otherwise), then `more`."""
+        lines = server.MAKERS_FEWEST if lines is None else lines
+        rows = ["Registry,Assignment,Organization Name,Organization Address"]
+        rows += ['MA-L,%06X,"Maker %d, Inc.",1 Some Street Sometown' % (0x400000 + 4 * n, n) for n in range(lines)]
+        return "\r\n".join(rows + list(more))
+
+    def download(self, text=None, error=None):
+        """Run the download against a stand-in for the internet that gives `text` or raises `error`."""
+        page = mock.MagicMock()
+        page.__enter__.return_value.read.return_value = (text or "").encode()
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=error, return_value=page) as opened:
+            server.update_makers_list()
+        return opened
+
+    def test_a_good_download_is_installed_and_saved(self):
+        self.download(self.a_register())
+        self.assertEqual((server.S.makers_state, len(server.S.makers)), ("idle", server.MAKERS_FEWEST))
+        self.assertTrue(os.path.exists(server.MAKERS_FILE))
+
+    def test_a_device_is_said_to_be_made_by_whoever_holds_the_first_half_of_its_address(self):
+        self.download(self.a_register('MA-L,C86C3D,Example Devices Ltd,2 Other Road'))
+        self.assertEqual(server.maker_of("c8:6c:3d:0f:36:28"), "Example Devices Ltd")
+
+    def test_an_address_written_without_its_leading_noughts_is_matched_too(self):
+        self.download(self.a_register('MA-L,000E58,Example Speakers,3 Lane'))
+        self.assertEqual(server.maker_of("0:e:58:71:e3:48"), "Example Speakers")
+
+    def test_a_name_with_a_comma_in_it_is_read_whole(self):
+        self.download(self.a_register())
+        self.assertEqual(server.maker_of("40:00:04:00:00:01"), "Maker 1, Inc.")
+
+    def test_an_address_in_nobodys_range_has_no_maker(self):
+        self.download(self.a_register())
+        self.assertEqual(server.maker_of("00:11:22:33:44:55"), "")
+
+    def test_a_private_wifi_address_has_no_maker_even_if_its_digits_are_in_the_register(self):
+        self.download(self.a_register('MA-L,DAA119,Example Phones,4 Way'))
+        self.assertEqual(server.maker_of("da:a1:19:00:00:01"), "")
+
+    def test_nothing_that_is_not_one_devices_address_has_a_maker(self):
+        self.download(self.a_register())
+        for mac in ("", None, "ff:ff:ff:ff:ff:ff", "not an address", "00:00:00:00:00:00"):
+            self.assertEqual(server.maker_of(mac), "", repr(mac))
+
+    def test_no_maker_is_given_before_the_register_is_downloaded(self):
+        self.assertEqual(server.maker_of("40:00:04:00:00:01"), "")
+
+    def test_lines_that_are_not_a_range_and_a_name_are_left_out(self):
+        found = server.makers_in(self.a_register('MA-L,XYZ123,Bad Range Ltd,x', 'MA-L,ABCDE,Too Short Ltd,x',
+                                                 'MA-L,ABCDEF1,Too Long Ltd,x', 'MA-L,AABBCC', '', 'MA-L,AABBCD,,x', lines=3))
+        self.assertEqual(len(found), 3)
+
+    def test_a_range_whose_holder_asked_not_to_be_named_is_left_out(self):
+        self.assertNotIn("aabbcc", server.makers_in(self.a_register('MA-L,AABBCC,Private,', lines=3)))
+
+    def test_a_makers_name_is_cut_to_sixty_characters_and_cleared_of_odd_characters(self):
+        found = server.makers_in(self.a_register('MA-L,AABBCC,"%s",x' % ("VeryLongName" * 10), 'MA-L,AABBCD,"Odd\x00\x07 Name",x', lines=3))
+        self.assertEqual(len(found["aabbcc"]), 60)
+        self.assertEqual(found["aabbcd"], "Odd Name")
+
+    def test_the_register_is_fetched_from_the_ieee(self):
+        opened = self.download(self.a_register())
+        self.assertEqual(opened.call_args[0][0].full_url, "https://standards-oui.ieee.org/oui/oui.csv")
+
+    def test_a_suspiciously_short_register_is_refused_and_the_old_one_kept(self):
+        server.S.makers = {"aabbcc": "Kept Ltd"}
+        self.download(self.a_register(lines=50))
+        self.assertEqual(server.S.makers_state, "error")
+        self.assertIn("incomplete", server.S.makers_error)
+        self.assertEqual(server.S.makers, {"aabbcc": "Kept Ltd"})
+        self.assertFalse(os.path.exists(server.MAKERS_FILE))
+
+    def test_a_failed_download_is_reported_and_the_old_register_kept(self):
+        server.S.makers = {"aabbcc": "Kept Ltd"}
+        self.download(error=OSError("no internet"))
+        self.assertEqual((server.S.makers_state, server.S.makers_error), ("error", "no internet"))
+        self.assertEqual(server.S.makers, {"aabbcc": "Kept Ltd"})
+
+    def test_the_register_is_read_back_from_its_file_at_the_next_start(self):
+        self.download(self.a_register('MA-L,C86C3D,"Example Devices, Ltd",2 Other Road'))
+        server.S.makers = {}
+        server.load_lists()
+        self.assertEqual(server.maker_of("c8:6c:3d:0f:36:28"), "Example Devices, Ltd")
+
+    def test_the_register_changes_nothing_about_what_is_blocked(self):
+        before = server.api_status()["junk_count"]
+        self.download(self.a_register())
+        self.assertEqual(server.api_status()["junk_count"], before)
+
+    def test_the_status_says_what_is_installed(self):
+        self.assertEqual(server.api_status()["makers"], {"installed": False, "count": 0, "updated": None,
+                                                         "state": "idle", "error": ""})
+        self.download(self.a_register())
+        told = server.api_status()["makers"]
+        self.assertEqual((told["installed"], told["count"], told["state"]), (True, server.MAKERS_FEWEST, "idle"))
+
+    def test_removing_the_register_stops_makers_being_given_and_deletes_the_file(self):
+        self.download(self.a_register())
+        self.assertTrue(server.remove_makers_list())
+        self.assertEqual(server.maker_of("40:00:04:00:00:01"), "")
+        self.assertFalse(os.path.exists(server.MAKERS_FILE))
+
+    def test_removing_a_register_that_was_never_downloaded_is_no_error(self):
+        self.assertTrue(server.remove_makers_list())
+
+    def test_the_register_is_not_removed_while_it_is_being_downloaded(self):
+        server.S.makers, server.S.makers_state = {"aabbcc": "Kept Ltd"}, "downloading"
+        self.assertFalse(server.remove_makers_list())
+        self.assertEqual(server.S.makers, {"aabbcc": "Kept Ltd"})
+
+
 class ClockAddress(Base):
     """No advert list may block the address Amazon's Echo and Fire devices set their clocks from.
     With it blocked the clock on an Echo Show stops."""

@@ -74,7 +74,7 @@ Since 23 November QuietNet asks devices for their own names over DHCP, Bonjour, 
 - On a Mac, the DHCP listener binds the broadcast address on port 67. A DHCP server started on the same Mac afterwards may find the port taken. On the Pi this does not happen: there the listener never takes the port, so dnsmasq or a hotspot can start before or after QuietNet.
 - Bonjour answers are believed only from the device they are about. A Mac that is asleep, whose Bonjour Sleep Proxy (often an Apple TV or AirPort) answers for it, is named only once it wakes. This is deliberate: any device could otherwise answer for another and give it a misleading name.
 - A Bonjour announcement heard from an address before QuietNet has seen which device holds it is tied to the device holding it at the next round, up to two minutes later. If the address passes to another device inside those two minutes, the announcement could be shown for the wrong device until it ages out (6 hours) or that device is named.
-- Smart plugs, cameras and other small devices that speak none of these. No hardware-maker table is used, by choice.
+- Smart plugs, cameras and other small devices that speak none of these. Since 29 November they may still get a description from their open ports and, if the owner downloads the makers' register, a maker (issue 106). No hardware-maker table is shipped with QuietNet, by choice.
 - Devices on another network segment or behind a mesh node that doesn't pass multicast on.
 - On a Mac, the Bonjour listener may share port 5353 with the system or be refused; asking devices directly still works.
 
@@ -156,6 +156,18 @@ An optional switch on the Blocked list page, off unless turned on. With it on, a
 - **If Cloudflare's addresses cannot be found, the device gets Amazon's own.** That keeps the clock right, and means the switch is not a promise that Amazon is never asked. The card counts how often it happened since QuietNet started.
 - **Blocking the time service's own name defeats it quietly.** If `time.cloudflare.com` is blocked (by hand, or by a list), QuietNet's own question about it still goes to the internet, because QuietNet's own questions are not judged by the rules; nothing warns that a rule and the switch pull opposite ways.
 - **With "Cut live connections" on for the device, and the clock address blocked by the owner later,** the enforcer drops the addresses that were handed out under that name, which are now Cloudflare's. Any other device using Cloudflare's time service is unaffected, since the drop is for the one device.
+
+### 106. What a device probably is, and who made it: what the Pi now sends, and what is untried (29 November)
+
+Three additions to device names, after a household's three Echo speakers showed up as "none", "none-2" and "none-3": such names now count as no name; a device's open ports suggest what it is; and an optional download says who made it.
+
+- **What this means for the network.** Every device with a private IPv4 address is now tried on 18 TCP ports every six hours (every hour if it answered on none), eight devices a round. Each try is a connection opened and closed at once, with nothing sent. This is the first time QuietNet opens connections to devices other than to fetch a UPnP description they pointed it at. A device that logs connections, or a security camera or alarm that reports "port scans", may note it; a device that counts failed connections against the Pi could in principle stop answering it. Starting QuietNet with `--no-device-names` turns this off along with the rest of the name finder; there is no switch for it alone.
+- **Built on a Mac, checked against one household, never run on a Pi.** The port list was tried by hand against one real home (it picked out the Echo speakers, iPhones, Sonos speakers, Samsung TVs, a Sky box, a Mac and a network drive). The automated tests use stand-ins. Not seen there, and resting on the ports' usual use: Roku (8060), printers (9100, 631), cameras (554). Manual steps 91 to 93 in [Testing](TESTING.md).
+- **The words are guesses and will sometimes be wrong.** A port says what a device answers on, not what it is: anything that takes AirPlay answers on 7000 (a Mac, a TV, a speaker), a Fire TV and an Echo share Amazon's ports, and one try missed a port an Echo had answered on a minute before. "Has a web page of its own" says little. They are worded as guesses and never offered as a name.
+- **Phones asleep answer on nothing,** so many get no description; they keep the "private Wi-Fi address" note.
+- **The maker is often the maker of a part.** The register names whoever the address range was given to: a chip maker for many small devices ("Espressif Inc."), a contract builder for a router. It says nothing for a private Wi-Fi address. Names are shown as the register spells them.
+- **The register is not QuietNet's and is not shipped.** It is fetched from the IEEE's site when the owner asks, and stays on the Pi; about 4 MB to download, about 40,000 names in memory. There is no automatic refresh. If the IEEE moves the file or changes its layout the download fails with a message and the old register is kept.
+- **Through the relay the register's card and the makers appear only once the relay has been redeployed,** since the relay serves its own copy of the page.
 
 ## Open: design decisions for the owner
 
@@ -378,6 +390,7 @@ QuietNet uses **no third-party Python packages**, so there is no package list to
 | Debian packages, including `nftables` | Pi container | Installed fresh at build time |
 | Python 3.9 from Apple | macOS, via `Start QuietNet.command` | Python 3.9 is past the end of its upstream support. Apple maintains its own copy on its own timetable |
 | StevenBlack hosts list | Downloaded on request | Data only. Each line is checked before use and nothing in it is executed |
+| The IEEE's register of hardware-address ranges (`oui.csv`) | Downloaded on request (added 29 November 2026) | Data only: a table of address ranges and the names of who holds them. Each line is checked before use; only the range and the name are kept. Published by the IEEE for public use; QuietNet does not include it or pass it on. Read on 29 November: 40,455 usable lines |
 | HaGeZi's Amazon Tracker list | Downloaded on request (added 29 November 2026) | Data only, checked the same way. Licensed GPL-3.0 by its keeper: QuietNet does not include it, copy from it or pass it on; the owner's Pi fetches it from the keeper's repository. Read on 29 November: 381 names, last changed by its keeper on 27 November |
 | Docker's install script (`get.docker.com`) | Run by `install.sh` as root, only when Docker is missing and the person agrees | Not checked; see issue 87 |
 | QuietNet's own code on GitHub (`main`) | Fetched by the one-line install and by every update through it | Not signed; see issue 86 |

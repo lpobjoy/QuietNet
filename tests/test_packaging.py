@@ -559,6 +559,55 @@ class DashboardAmazonList(unittest.TestCase):
         self.assertEqual(self.view.count("${a.state === 'downloading' ? 'disabled' : ''}"), 2)
 
 
+class DashboardWhatADeviceIs(unittest.TestCase):
+    """What a device probably is, shown under a device nobody has named. Reads the page's script only."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.lines = page[page.index("function suggestionLines(d, inCard){"):page.index("/* ---------- pop-up questions")]
+
+    def test_it_is_shown_whether_or_not_a_name_was_suggested(self):
+        self.assertIn("+ (d.hint_detail ? `<span class=\"meta sugg\">${esc(d.hint_detail)}</span>` : '');", self.lines)
+
+    def test_it_is_not_shown_once_someone_has_named_the_device(self):
+        self.assertIn("if(d.name || d.this_computer) return '';", self.lines)
+
+
+class DashboardMakers(unittest.TestCase):
+    """Who made each device: the register's card on the home page and the words on each card.
+    Reads the page's script only."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.page = page
+        cls.card = page[page.index("function makersCard(st){"):page.index("// A device the Pi knows only by a network address")]
+        cls.words = page[page.index("function addressWords(d, withHint){"):page.index("// Is the name shown for this device one the network suggested")]
+
+    def test_the_card_is_at_the_foot_of_the_home_page(self):
+        self.assertIn("  ${makersCard(st)}`;\n}", self.page)
+
+    def test_the_card_says_what_the_register_is_and_who_keeps_it(self):
+        self.assertIn("<h2>Who made each device</h2>", self.card)
+        self.assertIn("kept by the IEEE, the body that hands them out", self.card)
+
+    def test_the_card_says_private_addresses_have_no_maker(self):
+        self.assertIn("private\n      Wi-Fi address have no maker to show", self.card)
+
+    def test_the_count_and_the_error_are_escaped(self):
+        self.assertIn("${num(m.count)} makers' address ranges, last updated ${esc(ago(m.updated))}", self.card)
+        self.assertIn("' + esc(m.error) + ')'", self.card)
+
+    def test_the_buttons_ask_for_and_remove_the_makers_register(self):
+        self.assertIn("async getmakers(){ await api('/api/update-list', {list:'makers'})", self.page)
+        self.assertIn("async dropmakers(){ await api('/api/remove-list', {list:'makers'})", self.page)
+        self.assertIn("${m.installed ? `<button class=\"btn\" data-act=\"dropmakers\"", self.card)
+
+    def test_a_cards_maker_follows_its_hardware_address_and_is_escaped(self):
+        self.assertIn("+ (d.maker ? ' · made by ' + esc(d.maker) : '');", self.words)
+
+
 class DashboardTimeSwitch(unittest.TestCase):
     """The switch "Give Amazon devices the time from somewhere else" on the Blocked list page.
     Reads the page's script only; nothing is run in a browser."""

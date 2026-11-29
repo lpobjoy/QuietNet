@@ -715,6 +715,20 @@ class Devices(Api):
         d = self.get("/api/devices")[1][0]
         self.assertEqual((d["hint"], d["hint_detail"]), ("", "Private Wi-Fi address, so probably a phone, tablet or laptop"))
 
+    def test_a_device_no_name_was_found_for_still_says_what_it_probably_is(self):
+        self.log(KID, "www.bbc.co.uk")
+        self.addCleanup(setattr, server.S, "hints", {})
+        server.S.hints = {KID: {"name": "", "source": "", "detail": "Probably an Amazon Echo or Fire device"}}
+        d = self.get("/api/devices")[1][0]
+        self.assertEqual((d["hint"], d["hint_source"], d["hint_detail"]), ("", "", "Probably an Amazon Echo or Fire device"))
+
+    def test_what_a_device_probably_is_is_shown_in_place_of_the_private_address_note(self):
+        server.sql("INSERT INTO seen(ip,mac,host,ts) VALUES(?,?,?,?)", (ADULT, "da:a1:19:00:00:01", "", time.time()), commit=True)
+        self.addCleanup(setattr, server.S, "hints", {})
+        server.S.hints = {ADULT: {"name": "", "source": "", "detail": "Probably an iPhone, iPad or Apple headset"}}
+        d = self.get("/api/devices")[1][0]
+        self.assertEqual(d["hint_detail"], "Probably an iPhone, iPad or Apple headset")
+
     def test_a_device_with_no_suggestion_has_empty_suggestion_fields(self):
         self.log(KID, "www.bbc.co.uk")
         d = self.get("/api/devices")[1][0]
@@ -1250,7 +1264,7 @@ class ListDownloads(Api):
     def setUp(self):
         super().setUp()
         self.started = []
-        for name in ("update_community_list", "update_amazon_list"):
+        for name in ("update_community_list", "update_amazon_list", "update_makers_list"):
             p = mock.patch.object(server, name, lambda name=name: self.started.append(name))
             p.start()
             self.addCleanup(p.stop)
@@ -1258,6 +1272,8 @@ class ListDownloads(Api):
         self.addCleanup(setattr, server.S, "junk_amazon", server.S.junk_amazon)
         self.addCleanup(setattr, server.S, "amazon_state", "idle")
         self.addCleanup(setattr, server.S, "list_state", "idle")
+        self.addCleanup(setattr, server.S, "makers", server.S.makers)
+        self.addCleanup(setattr, server.S, "makers_state", "idle")
 
     def started_soon(self, what):
         """Wait up to five seconds for the download named `what` to have been started."""
@@ -1298,7 +1314,30 @@ class ListDownloads(Api):
         self.ok("/api/remove-list", {"list": "amazon"})
         self.assertFalse(is_blocked("metrics.device.example.net", KID))
 
-    def test_only_the_amazon_list_can_be_removed(self):
+    def test_asking_for_the_makers_register_starts_its_download(self):
+        self.ok("/api/update-list", {"list": "makers"})
+        self.assertTrue(self.started_soon("update_makers_list"))
+        self.assertEqual(self.started, ["update_makers_list"])
+
+    def test_removing_the_makers_register_stops_makers_being_shown(self):
+        server.S.makers = {"001b63": "Example Computers"}
+        server.sql("INSERT INTO seen(ip,mac,host,ts) VALUES(?,?,?,?)", (ADULT, "00:1b:63:00:00:01", "", time.time()), commit=True)
+        self.assertEqual(self.get("/api/devices")[1][0]["maker"], "Example Computers")
+        self.ok("/api/remove-list", {"list": "makers"})
+        self.assertEqual(self.get("/api/devices")[1][0]["maker"], "")
+
+    def test_removing_the_register_during_its_download_is_refused_with_a_reason(self):
+        server.S.makers, server.S.makers_state = {"001b63": "Example Computers"}, "downloading"
+        status, out = self.post("/api/remove-list", {"list": "makers"})
+        self.assertEqual((status, out), (409, {"error": "The list is being downloaded. Try again in a moment."}))
+        self.assertEqual(server.S.makers, {"001b63": "Example Computers"})
+
+    def test_a_device_with_a_private_wifi_address_is_given_no_maker(self):
+        server.S.makers = {"daa119": "Example Phones"}
+        server.sql("INSERT INTO seen(ip,mac,host,ts) VALUES(?,?,?,?)", (ADULT, "da:a1:19:00:00:01", "", time.time()), commit=True)
+        self.assertEqual(self.get("/api/devices")[1][0]["maker"], "")
+
+    def test_a_list_that_cannot_be_removed_is_refused(self):
         for body in ({"list": "community"}, {"list": "everything"}, {}):
             self.assertEqual(self.post("/api/remove-list", body)[0], 400, body)
 

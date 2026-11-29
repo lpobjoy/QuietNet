@@ -798,7 +798,8 @@ function byName(list){
 function macsOf(d){ return Array.isArray(d.macs) && d.macs.length ? d.macs : (d.mac ? [d.mac] : []); }
 // What a card says under the name, already escaped: the address the device is listed under (or
 // that it is not on the network now), how many more it has now ("and 3 IPv6 addresses": the list
-// is on its page), any name the network gave it beside its own, and its hardware address or addresses.
+// is on its page), any name the network gave it beside its own, its hardware address or addresses,
+// and who made it (d.maker, when the makers' register has been downloaded and knows the address).
 function addressWords(d, withHint){
   const ip = String(d.ip || ''), isV6 = a => String(a).indexOf(':') >= 0;
   const now = (d.addresses || []).filter(a => a.now && a.address !== ip);
@@ -808,7 +809,8 @@ function addressWords(d, withHint){
   return (ip ? esc(ip) : 'Not on your network now')
     + (more.length === 2 ? ', ' + more[0] + ' and ' + more[1] : more.length ? ' and ' + more[0] : '')
     + (withHint ? ' · ' + esc(d.hint) : '')
-    + (macsOf(d).length ? ' · ' + macsOf(d).map(esc).join(', ') : '');
+    + (macsOf(d).length ? ' · ' + macsOf(d).map(esc).join(', ') : '')
+    + (d.maker ? ' · made by ' + esc(d.maker) : '');
 }
 // Is the name shown for this device one the network suggested, rather than one someone gave it?
 function suggested(d){ return !d.name && !d.this_computer && !!d.hint; }
@@ -1022,7 +1024,28 @@ function viewHome(){
     Devices further away appear here once they use QuietNet.</p>` : ''}
   ${tiles ? `<div class="thead" aria-hidden="true"><span>Device</span><span>Today</span><span></span></div><div class="tiles">${tiles}</div>` : `<div class="card empty">
     <p><b>No devices yet.</b></p><p>QuietNet can only see devices that have been pointed at it.</p>
-    <button class="btn primary" data-act="tab" data-tab="setup">Show me how to set up a device</button></div>`}`;
+    <button class="btn primary" data-act="tab" data-tab="setup">Show me how to set up a device</button></div>`}
+  ${makersCard(st)}`;
+}
+
+// The optional register of who made which hardware addresses (st.makers: installed, count,
+// updated, state, error). With it, each card says who made the device beside its hardware address.
+function makersCard(st){
+  const m = st.makers || {};
+  let info = m.installed
+    ? `In use: ${num(m.count)} makers' address ranges, last updated ${esc(ago(m.updated))}.`
+    : 'Not downloaded. Cards show hardware addresses without saying whose they are.';
+  if(m.state === 'downloading') info = 'Downloading… this takes a few seconds.';
+  if(m.state === 'error') info = 'The download didn\'t work — check the internet connection and try again. (' + esc(m.error) + ')';
+  return `<div class="card"><h2>Who made each device</h2>
+    <p class="meta">The first half of a device's hardware address says who made it, or who made its network part.
+      QuietNet can download the public register of those (kept by the IEEE, the body that hands them out) and show the
+      maker on each card: "Amazon Technologies Inc.", "Sonos, Inc.". Phones, tablets and laptops that use a private
+      Wi-Fi address have no maker to show.</p>
+    <p class="small">${info}</p>
+    <div class="row"><button class="btn ${m.installed ? '' : 'primary'}" data-act="getmakers" ${m.state === 'downloading' ? 'disabled' : ''}>
+      ${m.installed ? 'Update the register' : 'Download the register'}</button>
+      ${m.installed ? `<button class="btn" data-act="dropmakers" ${m.state === 'downloading' ? 'disabled' : ''}>Remove it</button>` : ''}</div></div>`;
 }
 
 // A device the Pi knows only by a network address (d.kind 'addr' with a number of its own): it is
@@ -2164,6 +2187,8 @@ const actions = {
     await api('/api/cloud', {action:'forget'}).catch(oops); refresh(true);
   },
   async getlist(){ await api('/api/update-list', {}).catch(oops); refresh(true); },
+  async getmakers(){ await api('/api/update-list', {list:'makers'}).catch(oops); refresh(true); },
+  async dropmakers(){ await api('/api/remove-list', {list:'makers'}).catch(oops); refresh(true); },
   async getamazon(){ await api('/api/update-list', {list:'amazon'}).catch(oops); refresh(true); },
   async dropamazon(){ await api('/api/remove-list', {list:'amazon'}).catch(oops); refresh(true); },
 };

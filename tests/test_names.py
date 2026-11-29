@@ -522,6 +522,19 @@ class Tidying(unittest.TestCase):
         for text in ("", "   ", "192.168.1.54", ".local", "\x00\x01"):
             self.assertEqual(names.tidy_name(text), "", repr(text))
 
+    def test_none_is_no_name(self):
+        # What Amazon's Echo speakers call themselves over Bonjour.
+        for text in ("none", "None", "none.local", "NONE.lan", "null"):
+            self.assertEqual(names.tidy_name(text), "", repr(text))
+
+    def test_none_with_the_number_a_second_device_adds_is_no_name_either(self):
+        for text in ("none-2", "none-3.local", "None-12", "unknown-2", "localhost-4"):
+            self.assertEqual(names.tidy_name(text), "", repr(text))
+
+    def test_a_real_name_that_only_starts_like_none_is_kept(self):
+        for text in ("nonesuch", "none-3a", "Nonna-iPad"):
+            self.assertNotEqual(names.tidy_name(text), "", repr(text))
+
     def test_the_home_domain_is_read_from_the_resolver_settings(self):
         fd, path = tempfile.mkstemp(prefix="quietnet-resolv-")
         with os.fdopen(fd, "w") as f:
@@ -572,6 +585,118 @@ class Choosing(unittest.TestCase):
                          "Model: One (Sonos, Inc.)")
         self.assertEqual(names.choose({"mdns": {"model": "MacBookPro18,3"}})["detail"], "Model: MacBookPro18,3")
         self.assertEqual(names.choose({"dhcp": {"name": "pc", "vendor": "MSFT 5.0"}})["detail"], "Runs Windows")
+
+
+class WhatItProbablyIs(unittest.TestCase):
+    """What a device's open ports suggest it is (names.TELLTALE)."""
+
+    def test_an_echo_speakers_ports_say_amazon(self):
+        for found in ([4070, 55442, 55443], [55442], [55443, 8009]):
+            self.assertEqual(names.kind_from_ports(found), "Probably an Amazon Echo or Fire device", found)
+
+    def test_an_iphones_port_says_apple(self):
+        self.assertEqual(names.kind_from_ports([49152, 62078]), "Probably an iPhone, iPad or Apple headset")
+
+    def test_a_sonos_speakers_port_says_sonos_though_it_also_plays_airplay(self):
+        self.assertEqual(names.kind_from_ports([1400, 7000]), "Probably a Sonos speaker")
+
+    def test_a_samsung_tv_needs_both_of_its_ports(self):
+        self.assertEqual(names.kind_from_ports([7000, 8001, 8002, 8080]), "Probably a Samsung TV")
+        self.assertEqual(names.kind_from_ports([8001]), "")
+
+    def test_a_printers_port_says_printer(self):
+        for found in ([9100], [80, 631]):
+            self.assertEqual(names.kind_from_ports(found), "Probably a printer", found)
+
+    def test_the_ports_of_a_roku_and_of_a_camera(self):
+        self.assertEqual(names.kind_from_ports([8060]), "Probably a Roku")
+        self.assertEqual(names.kind_from_ports([80, 554]), "Probably a camera or video recorder")
+
+    def test_cast_and_airplay_are_named_for_what_the_device_takes(self):
+        self.assertTrue(names.kind_from_ports([8009]).startswith("Takes Google Cast"))
+        self.assertTrue(names.kind_from_ports([5000, 7000]).startswith("Takes AirPlay"))
+
+    def test_a_network_drive_shares_files_though_it_has_a_web_page_too(self):
+        self.assertEqual(names.kind_from_ports([80, 139, 443, 445, 5000]), "Shares files: a computer or a network drive")
+
+    def test_a_computer_that_takes_remote_logins(self):
+        self.assertEqual(names.kind_from_ports([22]), "A computer that takes remote logins")
+
+    def test_an_appliance_with_nothing_but_a_web_page(self):
+        for found in ([80], [443], [80, 443, 8080]):
+            self.assertEqual(names.kind_from_ports(found), "Has a web page of its own", found)
+
+    def test_no_open_port_suggests_nothing(self):
+        self.assertEqual(names.kind_from_ports([]), "")
+
+    def test_a_port_that_is_not_telltale_suggests_nothing(self):
+        self.assertEqual(names.kind_from_ports([49152, 5000]), "")
+
+    def test_every_guess_is_short_enough_to_be_shown_whole(self):
+        for words, _, _ in names.TELLTALE:
+            self.assertLessEqual(len(words), 80, words)
+
+    def test_every_telltale_port_is_one_that_is_tried(self):
+        self.assertEqual(sorted({p for _, ports, _ in names.TELLTALE for p in ports}), list(names.TELLTALE_PORTS))
+        self.assertLessEqual(len(names.TELLTALE_PORTS), 24)      # a short list: this is not a scan of every port
+
+
+class Doors:
+    """A stand-in for the network's connections: `answering` maps an address to the ports it
+    answers on. Notes every port tried, and every connection it opened and whether it was closed."""
+
+    def __init__(self, answering):
+        self.answering, self.tried, self.opened, self.lock = answering, [], [], threading.Lock()
+
+    def __call__(self, where, timeout=None):
+        ip, port = where
+        with self.lock:
+            self.tried.append((ip, port, timeout))
+        if port not in self.answering.get(ip, ()):
+            raise ConnectionRefusedError("nothing answers there")
+        conn = mock.Mock()
+        with self.lock:
+            self.opened.append(conn)
+        return conn
+
+
+class OpenPorts(unittest.TestCase):
+    def test_the_ports_that_answer_are_returned_in_order(self):
+        doors = Doors({TV: [8002, 8001, 7000]})
+        self.assertEqual(names.open_ports(TV, doors), [7000, 8001, 8002])
+
+    def test_every_telltale_port_is_tried_once_and_no_other(self):
+        doors = Doors({})
+        names.open_ports(TV, doors)
+        self.assertEqual(sorted(port for _, port, _ in doors.tried), list(names.TELLTALE_PORTS))
+
+    def test_each_port_is_given_under_a_second(self):
+        doors = Doors({})
+        names.open_ports(TV, doors)
+        self.assertEqual({seconds for _, _, seconds in doors.tried}, {names.PORT_SECONDS})
+        self.assertLess(names.PORT_SECONDS, 1)
+
+    def test_a_connection_that_opens_is_closed_at_once_and_nothing_is_sent(self):
+        doors = Doors({TV: [8001, 8002]})
+        names.open_ports(TV, doors)
+        self.assertEqual(len(doors.opened), 2)
+        for conn in doors.opened:
+            self.assertEqual([call[0] for call in conn.method_calls], ["close"])
+
+    def test_a_device_that_answers_on_nothing_has_no_open_ports(self):
+        self.assertEqual(names.open_ports(TV, Doors({})), [])
+
+    def test_a_port_that_never_answers_does_not_hold_the_others_up(self):
+        def slow(where, timeout=None):
+            """Port 22 hangs for far longer than it is allowed; the rest answer at once."""
+            if where[1] == 22:
+                time.sleep(2)
+            return mock.Mock()
+        start = time.monotonic()
+        found = names.open_ports(TV, slow, seconds=0.2)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertNotIn(22, found)
+        self.assertIn(80, found)
 
 
 def quiet_namer(**kw):
@@ -681,6 +806,92 @@ class Rounds(unittest.TestCase):
         found = namer.ask_router({PC: "", TV: ""}, time.monotonic() + 0.3)
         self.assertLess(time.monotonic() - start, 1.0)
         self.assertEqual(found, {TV: {"name": "tv"}})
+
+
+class PortSource(unittest.TestCase):
+    """The round's last source: what each device probably is, from the ports it answers on."""
+    ECHO, ECHO_MAC = "192.168.1.94", "c8:6c:3d:00:00:01"
+
+    def setUp(self):
+        FakeSocket.made = []
+        self.addCleanup(setattr, FakeSocket, "replier", None)
+
+    def namer(self, answering):
+        """A Namer whose devices answer on the ports given, and the stand-in that notes what was tried."""
+        doors = Doors(answering)
+        return quiet_namer(connect=doors), doors
+
+    def look(self, namer, devices):
+        """One go of the port source alone, with a second to finish in."""
+        return namer.ask_ports(devices, time.monotonic() + 1)
+
+    def test_an_echo_that_calls_itself_none_gets_a_description_and_no_name(self):
+        namer, _ = self.namer({self.ECHO: [4070, 55442, 55443]})
+        FakeSocket.replier = lambda data, where: [(ptr_answer(self.ECHO, "none-3.local"), self.ECHO)] if where[0] == self.ECHO else []
+        self.assertEqual(namer.round({self.ECHO: self.ECHO_MAC}, budget=2)[self.ECHO],
+                         {"name": "", "source": "", "detail": "Probably an Amazon Echo or Fire device"})
+
+    def test_what_a_device_said_of_itself_beats_the_guess(self):
+        by = {"mdns": {"name": "Den.local", "model": "AudioAccessory5,1"}, "ports": {"open": [7000]}}
+        self.assertEqual(names.choose(by)["detail"], "Model: AudioAccessory5,1")
+
+    def test_the_guess_is_never_offered_as_a_name(self):
+        self.assertEqual(names.choose({"ports": {"open": [55442]}})["name"], "")
+
+    def test_a_device_that_answers_on_nothing_gets_no_description(self):
+        namer, _ = self.namer({})
+        self.assertEqual(self.look(namer, {TV: ""}), {})
+
+    def test_a_device_is_not_tried_again_for_six_hours_once_it_has_answered(self):
+        namer, doors = self.namer({TV: [8001, 8002]})
+        self.look(namer, {TV: ""})
+        tried = len(doors.tried)
+        self.assertEqual(self.look(namer, {TV: ""})[TV]["open"], [8001, 8002])      # what was found is still given
+        self.assertEqual(len(doors.tried), tried)
+        namer.probed[TV]["when"] -= names.PROBE_AGAIN + 1                            # as if six hours had gone by
+        self.look(namer, {TV: ""})
+        self.assertEqual(len(doors.tried), 2 * tried)
+
+    def test_a_device_that_answered_on_nothing_is_tried_again_after_an_hour(self):
+        namer, doors = self.namer({})
+        self.look(namer, {TV: ""})
+        tried = len(doors.tried)
+        self.look(namer, {TV: ""})
+        self.assertEqual(len(doors.tried), tried)                                    # not straight away
+        namer.probed[TV]["when"] -= names.PROBE_AGAIN_SILENT + 1
+        self.look(namer, {TV: ""})
+        self.assertEqual(len(doors.tried), 2 * tried)
+
+    def test_only_a_few_devices_are_tried_in_one_round_and_the_rest_in_the_next(self):
+        devices = {"192.168.1.%d" % n: "" for n in range(10, 10 + names.PROBED_PER_ROUND + 3)}
+        namer, doors = self.namer({ip: [80] for ip in devices})
+        first = self.look(namer, devices)
+        self.assertEqual(len(first), names.PROBED_PER_ROUND)
+        second = self.look(namer, devices)
+        self.assertEqual(len(second), len(devices))
+        self.assertEqual(len({ip for ip, _, _ in doors.tried}), len(devices))        # each tried, none twice
+        self.assertEqual(len(doors.tried), len(devices) * len(names.TELLTALE_PORTS))
+
+    def test_an_address_that_passes_to_another_device_is_tried_afresh(self):
+        namer, doors = self.namer({TV: [8001, 8002]})
+        self.look(namer, {TV: "aa:aa:aa:00:00:01"})
+        doors.answering[TV] = [62078]
+        self.assertEqual(self.look(namer, {TV: "bb:bb:bb:00:00:02"})[TV]["open"], [62078])
+
+    def test_the_last_devices_ports_are_not_given_to_the_one_that_took_its_address(self):
+        namer, doors = self.namer({TV: [8001, 8002]})
+        self.look(namer, {TV: "aa:aa:aa:00:00:01"})
+        doors.answering[TV] = []
+        self.assertEqual(self.look(namer, {TV: "bb:bb:bb:00:00:02"}), {})
+
+    def test_a_result_is_dated_from_when_the_device_was_tried(self):
+        namer, _ = self.namer({TV: [80]})
+        found = self.look(namer, {TV: ""})
+        self.assertAlmostEqual(found[TV]["_when"], time.monotonic(), delta=5)
+
+    def test_the_port_source_is_part_of_every_round(self):
+        self.assertIn("ports", [key for key, _ in quiet_namer().sources])
+        self.assertEqual(names.DETAIL_ORDER[-1], "ports")
 
 
 class Listeners(unittest.TestCase):

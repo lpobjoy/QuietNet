@@ -126,8 +126,10 @@ if __name__ == "__main__":
 
 import argparse
 import collections
+import csv
 import functools
 import hashlib
+import io
 import ipaddress
 import json
 import queue
@@ -189,6 +191,14 @@ COMMUNITY_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/host
 AMAZON_FILE = os.path.join(DATA, "amazon_list.txt")
 AMAZON_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/native.amazon-onlydomains.txt"
 AMAZON_FEWEST = 50              # a download with fewer names than this is taken to be broken (the list holds about 400)
+# A third optional download, not a block list: who made each device, going by the first half of
+# its hardware address. The register of those halves is kept by the IEEE, the body that hands them
+# out to makers, and is public. About 40,000 lines; fetched only when the owner asks, kept in the
+# data folder, and not part of QuietNet.
+MAKERS_FILE = os.path.join(DATA, "makers.txt")
+MAKERS_URL = "https://standards-oui.ieee.org/oui/oui.csv"
+MAKERS_FEWEST = 10000           # a download with fewer makers' lines than this is taken to be broken
+MAKER_LONGEST = 60              # the most characters of a maker's name that are kept
 # The address Amazon's Echo and Fire devices set their clocks from, with everything beneath it.
 CLOCK_ADDRESSES = frozenset({"ntp-g7g.amazon.com"})
 # Names no advert list may block, built-in or downloaded, nor anything beneath them: today, the
@@ -444,6 +454,9 @@ class State:
     list_error = ""
     amazon_state = "idle"   # the same, for the Amazon devices list
     amazon_error = ""
+    makers = {}             # first half of a hardware address ("c86c3d") -> who it was given to, once downloaded
+    makers_state = "idle"   # the same again, for the makers' register
+    makers_error = ""
     hints = {}              # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
     services = []           # the catalogue from services.json
     svc_names = {}          # service id -> friendly name
@@ -2929,6 +2942,9 @@ def load_lists():
     if os.path.exists(AMAZON_FILE):
         with open(AMAZON_FILE) as f:
             S.junk_amazon = {l.strip() for l in f if l.strip()}
+    if os.path.exists(MAKERS_FILE):
+        with open(MAKERS_FILE, encoding="utf-8") as f:
+            S.makers = dict(l.rstrip("\n").split("\t", 1) for l in f if "\t" in l)
     count_junk()
     with open(os.path.join(HERE, "services.json")) as f:
         S.services = json.load(f)
@@ -3311,6 +3327,64 @@ def update_amazon_list():
         S.amazon_state = "idle"
     except Exception as e:
         S.amazon_state, S.amazon_error = "error", str(e)
+
+
+def makers_in(text):
+    """The makers in the IEEE's register, as {first half of a hardware address: name}: six
+    lower-case hex digits to a name of at most MAKER_LONGEST printable characters. The register is
+    a table with a line for each block of addresses: which register, the block, who it was given
+    to, and their postal address (not kept). Lines that are not a plain block and a name are left
+    out, as are blocks whose holder asked not to be named ("Private")."""
+    found = {}
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) < 3 or not re.fullmatch(r"[0-9A-Fa-f]{6}", row[1].strip()):
+            continue
+        name = names.printable(row[2], MAKER_LONGEST)
+        if name and name.lower() != "private":
+            found[row[1].strip().lower()] = name
+    return found
+
+
+def update_makers_list():
+    """Download the register of who made which hardware addresses, check it, save it and start
+    using it. Runs in its own thread (started from the dashboard); progress and errors are reported
+    through S.makers_state and S.makers_error. A download with fewer than MAKERS_FEWEST usable
+    lines is treated as broken and thrown away, so a bad download never replaces a good register."""
+    S.makers_state, S.makers_error = "downloading", ""
+    try:
+        found = makers_in(download_text(MAKERS_URL))
+        if len(found) < MAKERS_FEWEST:
+            raise ValueError("the register looked incomplete")
+        with open(MAKERS_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join("%s\t%s" % line for line in sorted(found.items())))
+        S.makers = found
+        S.makers_state = "idle"
+    except Exception as e:
+        S.makers_state, S.makers_error = "error", str(e)
+
+
+def remove_makers_list():
+    """Stop saying who made each device and delete the downloaded register. Does nothing while a
+    download is under way, and returns False then; True otherwise."""
+    if S.makers_state == "downloading":
+        return False
+    S.makers = {}
+    try:
+        os.remove(MAKERS_FILE)
+    except FileNotFoundError:
+        pass
+    S.makers_state, S.makers_error = "idle", ""
+    return True
+
+
+def maker_of(mac):
+    """Who made the device with this hardware address, going by the downloaded register, or ''
+    when the register is not downloaded, the address is not in it, or the address is one a phone
+    or laptop made up for itself (a private Wi-Fi address, which belongs to no maker)."""
+    mac = clean_mac(mac)
+    if not mac or not S.makers or names.is_private_mac(mac):
+        return ""
+    return S.makers.get(mac.replace(":", "")[:6], "")
 
 
 def remove_amazon_list():
@@ -6929,6 +7003,9 @@ def api_status():
                       "state": S.list_state, "error": S.list_error},
         "time_elsewhere": {"on": S.time_elsewhere, "source": TIME_SOURCE, "given": S.time_given,
                            "missed": S.time_missed, "last": S.time_last or None},
+        "makers": {"installed": bool(S.makers), "count": len(S.makers),
+                   "updated": os.path.getmtime(MAKERS_FILE) if os.path.exists(MAKERS_FILE) else None,
+                   "state": S.makers_state, "error": S.makers_error},
         "amazon": {"installed": bool(S.junk_amazon), "count": len(S.junk_amazon),
                    "updated": os.path.getmtime(AMAZON_FILE) if os.path.exists(AMAZON_FILE) else None,
                    "state": S.amazon_state, "error": S.amazon_error},
@@ -7184,9 +7261,12 @@ def api_devices(everything=False):
                 tip = hints.get(a["address"])
                 if tip and tip.get("name") and not d["hint"]:
                     d.update(hint=tip["name"], hint_source=tip.get("source", ""), hint_detail=tip.get("detail", ""))
+                elif tip and tip.get("detail") and not d["hint"] and not d["hint_detail"]:
+                    d["hint_detail"] = tip["detail"]        # no name was found, but what the device probably is was
         if d["ip"] and ":" not in d["ip"]:
             at.update((mac, d["ip"]) for mac in d["macs"])
     for d in out.values():
+        d["maker"] = maker_of(d["mac"])
         if not d["hint"] and not d["hint_detail"] and names.is_private_mac(d["mac"]):
             d["hint_detail"] = names.PRIVATE_NOTE
         if d["id"] is None and ":" in d["ip"]:
@@ -7254,6 +7334,7 @@ def api_devices_by_address():
         d["mac"] = d["mac"] or mac
     at = {clean_mac(d["mac"]): d["ip"] for d in out.values() if ":" not in d["ip"] and clean_mac(d["mac"])}
     for d in out.values():
+        d["maker"] = maker_of(d["mac"])
         if not d["hint"] and not d["hint_detail"] and names.is_private_mac(d["mac"]):
             d["hint_detail"] = names.PRIVATE_NOTE
         if ":" in d["ip"]:
@@ -8034,6 +8115,9 @@ class Web(BaseHTTPRequestHandler):
             if which == "amazon":
                 if S.amazon_state != "downloading":
                     threading.Thread(target=update_amazon_list, daemon=True).start()
+            elif which == "makers":
+                if S.makers_state != "downloading":
+                    threading.Thread(target=update_makers_list, daemon=True).start()
             elif which == "community":
                 if S.list_state != "downloading":
                     threading.Thread(target=update_community_list, daemon=True).start()
@@ -8041,9 +8125,10 @@ class Web(BaseHTTPRequestHandler):
                 return self.send_error(400)
             return self.send_json({"ok": True})
         if path == "/api/remove-list":
-            if body.get("list") != "amazon":
+            remove = {"amazon": remove_amazon_list, "makers": remove_makers_list}.get(body.get("list"))
+            if remove is None:
                 return self.send_error(400)
-            if not remove_amazon_list():
+            if not remove():
                 return self.send_json({"error": "The list is being downloaded. Try again in a moment."}, 409)
             return self.send_json({"ok": True})
         if path == "/api/clear-history":
