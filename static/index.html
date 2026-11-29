@@ -1659,6 +1659,28 @@ function overnightHint(e){
 }
 
 /* ---------- Blocked list ---------- */
+// The optional switch "Give Amazon devices the time from somewhere else". st.time_elsewhere is
+// {on, source, given, missed, last}: given and missed are counts since QuietNet started, of clock
+// lookups answered with the other time service's addresses and of those that got Amazon's own
+// because the other service's could not be found.
+function timeSwitch(st){
+  const t = st.time_elsewhere || {};
+  let used = '';
+  if(t.on){
+    used = t.given
+      ? `Used ${num(t.given)} ${t.given === 1 ? 'time' : 'times'} since QuietNet started, last ${esc(ago(t.last))}.`
+      : 'No device has asked where to set its clock since QuietNet started. Amazon devices ask every few hours, and when they are plugged in.';
+    if(t.missed) used += ` ${num(t.missed)} ${t.missed === 1 ? 'time' : 'times'} the other time service could not be found, and Amazon's own was given.`;
+  }
+  return `<div class="row"><div class="grow"><h2>Give Amazon devices the time from somewhere else <span class="badge warn">Trial</span></h2>
+    <p class="meta">Echo and Fire devices set their clocks from Amazon's time servers. With this on, QuietNet sends them to
+      Cloudflare's public time service instead (${esc(t.source || '')}), so Amazon's time servers hear nothing from them.
+      A time server gives out only the time, so this blocks no adverts. Cloudflare will see that something at your
+      address asked for the time. Not yet tried with a real Echo: if a device's clock stops or goes wrong, turn this off.</p>
+    ${used ? `<p class="small">${used}</p>` : ''}</div>
+    <label class="switch"><input type="checkbox" id="timeSwitch" ${t.on ? 'checked' : ''} aria-label="Give Amazon devices the time from somewhere else"><span></span></label></div>`;
+}
+
 function viewRules(){
   const r = S.rules || {blocked:[], allowed:[]}, c = (S.status || {}).community || {};
   // `blocks` is true for the "Blocked by you" list: only there does a needed name carry its note.
@@ -1703,7 +1725,8 @@ function viewRules(){
     <p class="small">${amazonInfo}</p>
     <div class="row"><button class="btn ${a.installed ? '' : 'primary'}" data-act="getamazon" ${a.state === 'downloading' ? 'disabled' : ''}>
       ${a.installed ? 'Update the list' : 'Download the Amazon list'}</button>
-      ${a.installed ? `<button class="btn" data-act="dropamazon" ${a.state === 'downloading' ? 'disabled' : ''}>Remove the list</button>` : ''}</div></div>`;
+      ${a.installed ? `<button class="btn" data-act="dropamazon" ${a.state === 'downloading' ? 'disabled' : ''}>Remove the list</button>` : ''}</div></div>
+  <div class="card">${timeSwitch(S.status || {})}</div>`;
 }
 
 /* ---------- Set up a device ---------- */
@@ -2152,6 +2175,7 @@ document.addEventListener('change', async e => {
   if(e.target.name === 'qnTheme'){ setTheme(e.target.value); return; }   // a look only: nothing is sent anywhere
   if(e.target.id === 'junkSwitch'){ await api('/api/junk-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'otherDnsSwitch'){ await api('/api/other-dns-switch', {on:e.target.checked}).catch(oops); refresh(); }
+  if(e.target.id === 'timeSwitch'){ await api('/api/time-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'noIpv6Switch'){ await api('/api/no-ipv6-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'ipv6SteerSwitch'){ await api('/api/ipv6-steer-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'dnsAnnounceSwitch'){ await api('/api/dns-announce-switch', {on:e.target.checked}).catch(oops); refresh(); }

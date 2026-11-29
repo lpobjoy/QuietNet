@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+The time for Amazon devices, from somewhere else (29 November; a trial):
+- **New: an optional switch, "Give Amazon devices the time from somewhere else"**, off unless turned on, on the Blocked list page (`POST /api/time-switch`; `time_elsewhere` in the status). With it on, an Echo or Fire device asking where to set its clock (`ntp-g7g.amazon.com`, or a name beneath it) is given the addresses of Cloudflare's public time service, so Amazon's time servers hear nothing from it. It blocks no adverts: a time server gives out only the time.
+- **It cannot be what stops a clock:** if Cloudflare's addresses cannot be found, the device gets Amazon's own. The card says how many times each happened since QuietNet started.
+- Your own block of the address, schedules and the kill switch still come first. Other makers' time addresses are left alone.
+- Not yet tried with a real Echo: known issue 105, and manual steps 88 to 90 in `docs/TESTING.md`. If a device's clock stops or goes wrong, turn the switch off.
+
 Adverts and tracking on Amazon's own devices (29 November):
 - **New: an optional list for Amazon devices.** On the Blocked list page, "Amazon devices: adverts and tracking" downloads HaGeZi's Amazon Tracker list: about 400 addresses that Echo, Fire TV and Kindle devices use for the adverts on their screens and for reporting what the device does (about half were already on the built-in list; the rest are new). It works like the community list (fetched only when you ask, checked line by line, a short or failed download never replaces a good list) and applies to every device while advert blocking is on. It can be updated and, unlike the community list, removed (`POST /api/update-list` with `{"list": "amazon"}`, new `POST /api/remove-list`, new `amazon` in the status).
 - **New: no advert list can block the address Amazon devices set their clocks from** (`ntp-g7g.amazon.com` and anything beneath it), whichever list names it. With it blocked the clock on an Echo Show stops. A time server gives out only the time, so this lets no advert through. You can still block it yourself.
