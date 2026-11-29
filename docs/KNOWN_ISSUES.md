@@ -145,6 +145,18 @@ The Blocked list page can download a second optional list, HaGeZi's "Amazon Trac
 - **The list is not QuietNet's and is not shipped with it.** It is fetched from its keeper's GitHub repository when the owner asks, and stays on the Pi. Its licence is GPL-3.0; see "Software QuietNet depends on".
 - **The community list still has no Remove button.** Only the Amazon list can be removed from the page.
 
+### 105. Giving Amazon devices the time from somewhere else: a trial, untried on a real Echo (29 November)
+
+An optional switch on the Blocked list page, off unless turned on. With it on, a device asking for `ntp-g7g.amazon.com` (or a name beneath it) is given the addresses of Cloudflare's public time service, so it sets its clock there and Amazon's time servers hear nothing from it.
+
+- **It blocks no adverts.** A time server gives out only the time. What it changes is who sees the device ask for the time: Cloudflare, in place of Amazon. The device still talks to Amazon for everything else.
+- **Nothing has been tried with a real Echo or Fire device.** It rests on two things that are believed but not checked here: that these devices set their clocks with plain time requests (NTP on port 123), which any time server answers, and that they do not check who answered. If a device needs something only Amazon's servers give, its clock will stop or drift while the switch is on. The switch then has to be turned off by the owner: QuietNet cannot see whether a clock was set, only that the address was asked for. Manual steps 88 to 90 in [Testing](TESTING.md).
+- **Only lookups are changed.** A device that already holds Amazon's addresses goes on using them until it asks again (the answer may be remembered for a minute once it does). A device, or an app, that reaches a time server by its number and not by name is not affected at all.
+- **Only this one address.** Other makers' devices set their clocks from other names (`time.apple.com`, `time.google.com`, `time.windows.com` and so on); those are left alone.
+- **If Cloudflare's addresses cannot be found, the device gets Amazon's own.** That keeps the clock right, and means the switch is not a promise that Amazon is never asked. The card counts how often it happened since QuietNet started.
+- **Blocking the time service's own name defeats it quietly.** If `time.cloudflare.com` is blocked (by hand, or by a list), QuietNet's own question about it still goes to the internet, because QuietNet's own questions are not judged by the rules; nothing warns that a rule and the switch pull opposite ways.
+- **With "Cut live connections" on for the device, and the clock address blocked by the owner later,** the enforcer drops the addresses that were handed out under that name, which are now Cloudflare's. Any other device using Cloudflare's time service is unaffected, since the drop is for the one device.
+
 ## Open: design decisions for the owner
 
 ### 5. IPv6: the enforcer, and devices known by two addresses

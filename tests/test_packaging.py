@@ -559,6 +559,45 @@ class DashboardAmazonList(unittest.TestCase):
         self.assertEqual(self.view.count("${a.state === 'downloading' ? 'disabled' : ''}"), 2)
 
 
+class DashboardTimeSwitch(unittest.TestCase):
+    """The switch "Give Amazon devices the time from somewhere else" on the Blocked list page.
+    Reads the page's script only; nothing is run in a browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.page = page
+        cls.part = page[page.index("function timeSwitch(st){"):page.index("function viewRules(){")]
+
+    def test_it_is_on_the_blocked_list_page_in_a_card_of_its_own(self):
+        self.assertIn('<div class="card">${timeSwitch(S.status || {})}</div>', self.page)
+
+    def test_it_is_marked_as_a_trial(self):
+        self.assertIn('Give Amazon devices the time from somewhere else <span class="badge warn">Trial</span>', self.part)
+
+    def test_it_says_it_blocks_no_adverts(self):
+        self.assertIn("A time server gives out only the time, so this blocks no adverts.", self.part)
+
+    def test_it_says_who_will_see_the_requests_instead(self):
+        self.assertIn("Cloudflare will see that something at your", self.part)
+
+    def test_it_says_what_to_do_if_a_clock_goes_wrong(self):
+        self.assertIn("if a device's clock stops or goes wrong, turn this off", self.part)
+
+    def test_it_says_how_often_it_was_used_only_while_it_is_on(self):
+        self.assertIn("if(t.on){", self.part)
+        self.assertIn("Used ${num(t.given)} ${t.given === 1 ? 'time' : 'times'} since QuietNet started, last ${esc(ago(t.last))}.", self.part)
+
+    def test_it_says_when_amazons_own_was_given_after_all(self):
+        self.assertIn("the other time service could not be found, and Amazon's own was given.", self.part)
+
+    def test_the_name_of_the_time_service_is_escaped(self):
+        self.assertIn("(${esc(t.source || '')})", self.part)
+
+    def test_changing_it_tells_quietnet(self):
+        self.assertIn("if(e.target.id === 'timeSwitch'){ await api('/api/time-switch', {on:e.target.checked})", self.page)
+
+
 class DashboardContract(unittest.TestCase):
     """The dashboard page is served twice: by the Pi directly, and by the relay, which
     edits it on the way through. These checks protect the things each side relies on."""

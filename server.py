@@ -189,12 +189,24 @@ COMMUNITY_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/host
 AMAZON_FILE = os.path.join(DATA, "amazon_list.txt")
 AMAZON_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/native.amazon-onlydomains.txt"
 AMAZON_FEWEST = 50              # a download with fewer names than this is taken to be broken (the list holds about 400)
-# Names no advert list may block, built-in or downloaded, nor anything beneath them: the address
-# Amazon's Echo and Fire devices set their clocks from. With it blocked the clock on an Echo Show
-# stops, and a device with the wrong time cannot make secure connections. A time server hands out
-# the time and nothing else, so leaving it open lets no advert through. The owner can still block
-# it by hand.
-NEVER_ON_A_LIST = frozenset({"ntp-g7g.amazon.com"})
+# The address Amazon's Echo and Fire devices set their clocks from, with everything beneath it.
+CLOCK_ADDRESSES = frozenset({"ntp-g7g.amazon.com"})
+# Names no advert list may block, built-in or downloaded, nor anything beneath them: today, the
+# clock addresses. With one blocked the clock on an Echo Show stops, and a device with the wrong
+# time cannot make secure connections. A time server hands out the time and nothing else, so
+# leaving it open lets no advert through. The owner can still block it by hand.
+NEVER_ON_A_LIST = CLOCK_ADDRESSES
+# The optional switch "Give Amazon devices the time from somewhere else" (off unless turned on):
+# a lookup for a clock address is answered with the addresses of this public time service, so the
+# device sets its clock there and Amazon's time servers never hear from it. Cloudflare's, because it
+# is open to anyone, answers the plain time requests devices send, and is reached at the same few
+# addresses everywhere. (The volunteer pool, pool.ntp.org, asks makers of products not to send
+# their users to it by its plain name.) A time request carries no name, so the device cannot tell
+# whose server answered, only whether the time came.
+TIME_SOURCE = "time.cloudflare.com"
+TIME_TYPES = (1, 28)            # the questions that are answered this way: IPv4 and IPv6 addresses
+TIME_TTL = 60                   # seconds a device may remember the answer, so the switch takes effect within a minute
+TIME_MOST = 4                   # at most this many addresses are handed over
 UPSTREAMS = [("1.1.1.1", 53), ("8.8.8.8", 53)]
 KEEP_DAYS = 30
 MAX_HISTORY_ROWS = 2_000_000   # history is also capped by size, so a chatty device can't fill the SD card
@@ -488,6 +500,10 @@ class State:
     other_dns_all = False   # block other DNS services for every device, not just those with rules?
     no_ipv6_all = False     # give no device IPv6 addresses in answers? (the optional whole-house switch)
     ipv6_steer = False      # take IPv6 away from steered devices (option c2)? Off unless the owner turns it on
+    time_elsewhere = False  # answer the clock addresses with TIME_SOURCE's addresses? Off unless the owner turns it on
+    time_given = 0          # since start-up: lookups of a clock address answered with TIME_SOURCE's addresses
+    time_missed = 0         # ... and those given Amazon's own answer because TIME_SOURCE's could not be had
+    time_last = 0.0         # when the last one was answered with TIME_SOURCE's addresses
     router_prefixes = {}    # IPv6 ranges announced by a real router -> when to forget each (time.time())
     # One device is one hardware address: see the "devices" part of this file.
     devices_ready = False   # are the device tables in use? False for an older database not moved over yet
@@ -707,6 +723,7 @@ def init_db():
     S.other_dns_all = get_setting("other_dns_all", "0") == "1"
     S.no_ipv6_all = get_setting("no_ipv6_all", "0") == "1"
     S.ipv6_steer = get_setting("ipv6_steer", "0") == "1"
+    S.time_elsewhere = get_setting("time_elsewhere", "0") == "1"
     if not sql("SELECT 1 FROM known_macs LIMIT 1"):
         # First start with this table: every device a scan has already found counts as known, so
         # none of them is mistaken for a new device and put in the new-device group.
@@ -3364,6 +3381,56 @@ def blocked_reply(data, qtype, qend):
     return reply(data, qend, 0, answer)
 
 
+def is_clock_address(name):
+    """Is this name, or a name it sits beneath, one that devices set their clocks from (CLOCK_ADDRESSES)?"""
+    return any(s in CLOCK_ADDRESSES for s in suffixes(name))
+
+
+def question_packet(name, qtype):
+    """A DNS question of QuietNet's own: for `name` (a plain name in small letters), of record type
+    `qtype`, with an id nobody can guess and 'look it up fully' asked for."""
+    labels = b"".join(bytes([len(part)]) + part.encode("ascii") for part in name.split("."))
+    return os.urandom(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00" + struct.pack(">HH", qtype, 1)
+
+
+def addresses_reply(data, qend, qtype, addresses, ttl):
+    """A reply to the question in `data` that gives `addresses` as its answer: each is the packed
+    form of an address (4 bytes for IPv4, 16 for IPv6), of record type `qtype`, to be remembered
+    for `ttl` seconds. The id and the question are the device's own."""
+    head = data[:2] + bytes([0x80 | (data[2] & 0x79), 0x80])
+    head += b"\x00\x01" + struct.pack(">H", len(addresses)) + b"\x00\x00\x00\x00"
+    records = b"".join(b"\xc0\x0c" + struct.pack(">HHIH", qtype, 1, ttl, len(a)) + a for a in addresses)
+    return head + data[12:qend] + records
+
+
+def time_from_elsewhere(data, qtype, qend, forwarder):
+    """The answer to a lookup of a clock address while "Give Amazon devices the time from somewhere
+    else" is on: the addresses of TIME_SOURCE, under the name the device asked about. Returns None
+    when those addresses cannot be had (the internet did not answer, or gave none of the kind
+    asked for); the caller then answers as if the switch were off, with Amazon's own addresses,
+    so the switch can never be what stops a clock.
+
+    TIME_SOURCE's addresses are asked for like any other name's and remembered the same way, so a
+    burst of clock lookups costs one trip to the internet."""
+    ask = question_packet(TIME_SOURCE, qtype)
+    q = parse_question(ask)
+    key = cache_key(ask, q)
+    found = cached_answer(ask, key, q[2], over_tcp=True)
+    if not found:
+        found = forwarder(ask)
+        if found:
+            found = cap_ttls(found)
+            remember_answer(key, found)
+    family = socket.AF_INET if qtype == 1 else socket.AF_INET6
+    wanted = [ip for ip in answer_ips(found or b"") if (":" in ip) == (qtype == 28)][:TIME_MOST]
+    if not wanted:
+        S.time_missed += 1
+        return None
+    S.time_given += 1
+    S.time_last = time.time()
+    return addresses_reply(data, qend, qtype, [socket.inet_pton(family, ip) for ip in wanted], TIME_TTL)
+
+
 def answer_ips(resp):
     """Pull the IPv4/IPv6 addresses out of a DNS answer, so the enforcer knows
     which addresses belong to a name. Best-effort: returns [] if it can't parse."""
@@ -4257,6 +4324,14 @@ def answer_query(data, client, forwarder, over_tcp=False):
         # real IPv6 answers to this one. The optional whole-house switch does the same for every
         # device (see no_ipv6_for_everyone).
         return reply(data, qend, 0)
+    if S.time_elsewhere and qtype in TIME_TYPES and is_clock_address(name):
+        # The optional switch: a device asking where to set its clock is sent to TIME_SOURCE. Made
+        # fresh each time and never remembered under this name, so switching it off takes effect
+        # at once here. If TIME_SOURCE's addresses can't be had, the lookup carries on below.
+        resp = time_from_elsewhere(data, qtype, qend, forwarder)
+        if resp:
+            record_resolved(name, resp)
+            return resp
     # Only now, with the device's own rules already checked, may a remembered answer stand in for
     # the trip to the internet.
     key = cache_key(data, q)
@@ -6852,6 +6927,8 @@ def api_status():
         "community": {"installed": bool(S.junk_community), "count": len(S.junk_community),
                       "updated": os.path.getmtime(COMMUNITY_FILE) if os.path.exists(COMMUNITY_FILE) else None,
                       "state": S.list_state, "error": S.list_error},
+        "time_elsewhere": {"on": S.time_elsewhere, "source": TIME_SOURCE, "given": S.time_given,
+                           "missed": S.time_missed, "last": S.time_last or None},
         "amazon": {"installed": bool(S.junk_amazon), "count": len(S.junk_amazon),
                    "updated": os.path.getmtime(AMAZON_FILE) if os.path.exists(AMAZON_FILE) else None,
                    "state": S.amazon_state, "error": S.amazon_error},
@@ -7893,6 +7970,14 @@ class Web(BaseHTTPRequestHandler):
                 S.other_dns_all = bool(body.get("on"))
                 db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('other_dns_all', ?)",
                            ("1" if S.other_dns_all else "0",))
+                db.commit()
+            rules_changed()
+            return self.send_json({"ok": True})
+        if path == "/api/time-switch":          # give Amazon devices the time from somewhere else (optional, off by default)
+            with db_lock:
+                S.time_elsewhere = bool(body.get("on"))
+                db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('time_elsewhere', ?)",
+                           ("1" if S.time_elsewhere else "0",))
                 db.commit()
             rules_changed()
             return self.send_json({"ok": True})

@@ -2680,6 +2680,170 @@ class ClockAddress(Base):
         self.assertTrue(is_blocked("ntp-g7g.amazon.com", KID))
 
 
+def answer_giving(data, addresses, ttl=300):
+    """What the internet would say to the question in `data` if the name had these addresses
+    (text, IPv4 or IPv6, in any mix): one record for each."""
+    records = b""
+    for ip in addresses:
+        packed = socket.inet_pton(socket.AF_INET6 if ":" in ip else socket.AF_INET, ip)
+        records += b"\xc0\x0c" + struct.pack(">HHIH", 28 if ":" in ip else 1, 1, ttl, len(packed)) + packed
+    return data[:2] + b"\x81\x80\x00\x01" + struct.pack(">H", len(addresses)) + b"\x00\x00\x00\x00" + data[12:] + records
+
+
+class TimeFromElsewhere(Base):
+    """The optional switch "Give Amazon devices the time from somewhere else": a lookup of the
+    address Amazon devices set their clocks from is answered with a public time service's
+    addresses. The internet here is a stand-in that notes what it was asked."""
+
+    CLOCK = "ntp-g7g.amazon.com"
+    THEIRS = ["162.159.200.1", "162.159.200.123"]                # made to look like the time service's
+    THEIRS_V6 = ["2606:4700:f1::1", "2606:4700:f1::123"]
+
+    def setUp(self):
+        super().setUp()
+        server.S.time_elsewhere = True
+        server.S.time_given, server.S.time_missed, server.S.time_last = 0, 0, 0.0
+        self.addCleanup(setattr, server.S, "time_elsewhere", False)
+        with server.answer_cache_lock:
+            server.answer_cache.clear()
+        self.asked = []                                          # (name, record type) of each question that reached the internet
+        self.time_service = {1: self.THEIRS, 28: self.THEIRS_V6}  # what the stand-in says of the time service; None = no answer
+
+    def internet(self, data):
+        """The stand-in for the internet: the time service has the addresses in self.time_service,
+        every other name has 93.184.216.34."""
+        name, qtype, _ = server.parse_question(data)
+        self.asked.append((name, qtype))
+        if name == server.TIME_SOURCE:
+            if self.time_service is None:
+                return None
+            return answer_giving(data, self.time_service.get(qtype, []))
+        return fake_answer(data)
+
+    def ask(self, name=None, qtype=1, client=KID):
+        """Send one lookup through the whole filter and return the reply."""
+        return server.answer_query(query(name or self.CLOCK, qtype), client, self.internet)
+
+    def test_a_clock_lookup_is_answered_with_the_other_time_services_addresses(self):
+        self.assertEqual(server.answer_ips(self.ask()), self.THEIRS)
+
+    def test_the_internet_is_asked_about_the_other_time_service_not_about_amazons(self):
+        self.ask()
+        self.assertEqual(self.asked, [("time.cloudflare.com", 1)])
+
+    def test_the_other_time_service_is_cloudflares(self):
+        self.assertEqual(server.TIME_SOURCE, "time.cloudflare.com")
+
+    def test_the_answer_is_to_the_devices_own_question(self):
+        resp = self.ask()
+        self.assertTrue(server.same_question(query(self.CLOCK), resp))
+        self.assertEqual(resp[:2], query(self.CLOCK)[:2])
+        self.assertEqual(server.parse_question(resp)[0], self.CLOCK)
+
+    def test_the_answer_says_it_is_an_answer_with_no_error(self):
+        resp = self.ask()
+        self.assertEqual((resp[2] & 0x80, resp[3] & 0x0F, int.from_bytes(resp[6:8], "big")), (0x80, 0, 2))
+
+    def test_a_name_beneath_the_clock_address_is_answered_the_same_way(self):
+        self.assertEqual(server.answer_ips(self.ask("a.ntp-g7g.amazon.com")), self.THEIRS)
+
+    def test_a_question_for_ipv6_addresses_gets_the_other_services_ipv6_addresses(self):
+        self.assertEqual(server.answer_ips(self.ask(qtype=28)), self.THEIRS_V6)
+        self.assertEqual(self.asked, [("time.cloudflare.com", 28)])
+
+    def test_any_other_kind_of_question_goes_to_amazon_as_before(self):
+        self.ask(qtype=16)
+        self.assertEqual(self.asked, [(self.CLOCK, 16)])
+
+    def test_with_the_switch_off_the_lookup_goes_to_amazon_as_before(self):
+        server.S.time_elsewhere = False
+        self.assertEqual(server.answer_ips(self.ask()), ["93.184.216.34"])
+        self.assertEqual(self.asked, [(self.CLOCK, 1)])
+
+    def test_the_switch_is_off_unless_the_owner_turns_it_on(self):
+        server.init_db()
+        self.assertIs(server.S.time_elsewhere, False)
+
+    def test_a_name_that_is_not_a_clock_address_is_left_alone(self):
+        self.assertEqual(server.answer_ips(self.ask("www.amazon.co.uk")), ["93.184.216.34"])
+        self.assertEqual(self.asked, [("www.amazon.co.uk", 1)])
+
+    def test_amazons_own_answer_is_given_when_the_other_service_cannot_be_reached(self):
+        self.time_service = None
+        self.assertEqual(server.answer_ips(self.ask()), ["93.184.216.34"])
+        self.assertEqual(self.asked, [("time.cloudflare.com", 1), (self.CLOCK, 1)])
+
+    def test_amazons_own_answer_is_given_when_the_other_service_has_no_address_of_the_kind_asked_for(self):
+        self.time_service = {1: self.THEIRS}                     # no IPv6 addresses
+        self.ask(qtype=28)
+        self.assertEqual(self.asked, [("time.cloudflare.com", 28), (self.CLOCK, 28)])
+
+    def test_an_ipv4_question_is_never_given_ipv6_addresses(self):
+        self.time_service = {1: self.THEIRS_V6 + self.THEIRS}    # a muddled answer: both kinds
+        self.assertEqual(server.answer_ips(self.ask()), self.THEIRS)
+
+    def test_at_most_four_addresses_are_handed_over(self):
+        self.time_service = {1: ["162.159.200.%d" % n for n in range(1, 9)]}
+        self.assertEqual(len(server.answer_ips(self.ask())), 4)
+
+    def test_the_answer_may_be_remembered_for_a_minute_only(self):
+        resp = self.ask()
+        at = len(query(self.CLOCK)) + 6                          # past the name pointer, type and class of the first record
+        self.assertEqual(int.from_bytes(resp[at:at + 4], "big"), 60)
+
+    def test_a_second_clock_lookup_does_not_go_back_to_the_internet(self):
+        self.ask()
+        self.assertEqual(server.answer_ips(self.ask()), self.THEIRS)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_turning_the_switch_off_takes_effect_at_the_very_next_lookup(self):
+        self.ask()
+        server.S.time_elsewhere = False
+        self.assertEqual(server.answer_ips(self.ask()), ["93.184.216.34"])
+
+    def test_your_own_block_of_the_clock_address_still_blocks_it(self):
+        server.block(self.CLOCK)
+        self.assertEqual(self.ask()[-4:], bytes(4))
+        self.assertEqual(self.asked, [])
+
+    def test_a_device_whose_internet_is_off_gets_no_time_address(self):
+        server.S.off.add("all")
+        self.addCleanup(server.S.off.discard, "all")
+        self.assertEqual(self.ask()[-4:], bytes(4))
+        self.assertEqual(self.asked, [])
+
+    def test_the_addresses_handed_over_are_noted_against_the_name_the_device_asked_about(self):
+        self.ask()
+        self.assertEqual(sorted(server.S.resolved[self.CLOCK]), sorted(self.THEIRS))
+
+    def test_each_answer_is_counted_and_its_time_kept(self):
+        self.ask()
+        self.ask(qtype=28)
+        self.assertEqual((server.S.time_given, server.S.time_missed), (2, 0))
+        self.assertAlmostEqual(server.S.time_last, time.time(), delta=60)
+
+    def test_a_lookup_that_fell_back_to_amazon_is_counted_apart(self):
+        self.time_service = None
+        self.ask()
+        self.assertEqual((server.S.time_given, server.S.time_missed), (0, 1))
+
+    def test_the_status_says_whether_it_is_on_and_how_often_it_was_used(self):
+        self.ask()
+        told = server.api_status()["time_elsewhere"]
+        self.assertEqual((told["on"], told["source"], told["given"], told["missed"]), (True, "time.cloudflare.com", 1, 0))
+        self.assertAlmostEqual(told["last"], time.time(), delta=60)
+
+    def test_the_status_gives_no_time_of_last_use_before_the_first(self):
+        self.assertIsNone(server.api_status()["time_elsewhere"]["last"])
+
+    def test_a_question_of_quietnets_own_reads_back_as_the_name_and_kind_asked(self):
+        ask = server.question_packet("time.cloudflare.com", 28)
+        self.assertEqual(server.parse_question(ask), ("time.cloudflare.com", 28, len(ask)))
+
+    def test_each_question_of_quietnets_own_has_a_different_id(self):
+        self.assertGreater(len({server.question_packet("time.cloudflare.com", 1)[:2] for _ in range(20)}), 1)
+
+
 class Forwarding(unittest.TestCase):
     def test_an_answer_from_anyone_but_the_server_we_asked_is_ignored(self):
         # A pretend upstream that, on each question, first has a stranger send a forged answer

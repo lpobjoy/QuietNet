@@ -120,7 +120,8 @@ class Base(unittest.TestCase):
                       "group_member", "live_cut", "device_follow", "rule_conflict"):
             server.sql("DELETE FROM %s" % table, commit=True)
         server.sql("DELETE FROM settings WHERE key IN ('macs_seeded', 'rules_move_report')", commit=True)
-        server.sql("DELETE FROM settings WHERE key IN ('other_dns_all', 'no_ipv6_all', 'ipv6_steer')", commit=True)
+        server.sql("DELETE FROM settings WHERE key IN ('other_dns_all', 'no_ipv6_all', 'ipv6_steer', 'time_elsewhere')",
+                   commit=True)
         server.init_db()
         server.S.junk_on, server.S.paused_until = True, 0
         server.S.enforced, server.S.resolved = set(), {}

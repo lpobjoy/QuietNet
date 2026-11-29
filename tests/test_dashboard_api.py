@@ -559,6 +559,25 @@ class Devices(Api):
         self.ok("/api/other-dns-switch", {"on": False})
         self.assertFalse(server.S.other_dns_all)
 
+    def test_the_time_switch_is_off_until_the_owner_turns_it_on(self):
+        self.assertIs(self.get("/api/status")[1]["time_elsewhere"]["on"], False)
+
+    def test_the_time_switch_is_saved_and_shown_in_the_status(self):
+        self.addCleanup(setattr, server.S, "time_elsewhere", False)
+        self.ok("/api/time-switch", {"on": True})
+        self.assertTrue(self.get("/api/status")[1]["time_elsewhere"]["on"])
+        server.init_db()
+        self.assertTrue(server.S.time_elsewhere)
+        self.ok("/api/time-switch", {"on": False})
+        self.assertFalse(server.S.time_elsewhere)
+
+    def test_turning_the_time_switch_forgets_remembered_answers(self):
+        self.addCleanup(setattr, server.S, "time_elsewhere", False)
+        with server.answer_cache_lock:
+            server.answer_cache[("x.example.net", 1, 1)] = (time.monotonic() + 60, time.monotonic(), b"")
+        self.ok("/api/time-switch", {"on": True})
+        self.assertNotIn(("x.example.net", 1, 1), server.answer_cache)
+
     def test_the_no_ipv6_switch_is_off_until_the_owner_turns_it_on(self):
         self.assertIs(self.get("/api/status")[1]["no_ipv6_all"], False)
 
