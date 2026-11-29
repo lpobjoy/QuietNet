@@ -46,6 +46,7 @@ A **scope** is `all`, `group:<id>` or, for one device, `dev:<number>` (the devic
   "junk_count": 74210,
   "community": {"installed": true, "count": 74100, "updated": 1795000000.0, "state": "idle", "error": ""},
   "amazon": {"installed": true, "count": 381, "updated": 1795000000.0, "state": "idle", "error": ""},
+  "makers": {"installed": true, "count": 40455, "updated": 1795000000.0, "state": "idle", "error": ""},
   "time_elsewhere": {"on": false, "source": "time.cloudflare.com", "given": 0, "missed": 0, "last": null},
   "today": {"total": 18234, "blocked": 2101},
   "scan": {"state": "idle", "ts": 1795000000.0, "network": "192.168.1.0/24", "addresses": 254, "capped": false},
@@ -92,7 +93,7 @@ A **scope** is `all`, `group:<id>` or, for one device, `dev:<number>` (the devic
 {"id": 7, "kind": "hw", "ip": "192.168.1.23", "macs": ["11:22:33:44:55:66"], "mac": "11:22:33:44:55:66",
  "addresses": [{"address": "192.168.1.23", "first": 1794000000.0, "last": 1795000000.0, "now": true},
                {"address": "2a00:23c8:1:2:1111::1", "first": 1794990000.0, "last": 1795000000.0, "now": true}],
- "name": "", "hint": "Sams iPad", "hint_source": "Bonjour", "hint_detail": "Model: iPad13,1",
+ "name": "", "hint": "Sams iPad", "hint_source": "Bonjour", "hint_detail": "Model: iPad13,1", "maker": "",
  "this_computer": false, "last": 1795000000.0, "n": 412, "nb": 37, "on_network": 1795000000.0,
  "group": 1, "off": false, "enforced": false, "other_dns": 0, "paused": false, "warning": "",
  "v6_bypass": true, "same_as": ""}
@@ -101,6 +102,7 @@ A **scope** is `all`, `group:<id>` or, for one device, `dev:<number>` (the devic
 **One entry per device.** A device is one hardware address, whatever network address it has, so a TV that moved from `.65` to `.67` is one entry with the history of both, and when an address passes from one device to another each keeps its own history.
 
 - `id` is the device's number. It never changes while the device is remembered and is never given to another device. Pass it as `device` (or `dev:<id>` in a scope) to every call about the device. It is `null` for an address listed on its own (below).
+- `hint` is a name the network suggested, `hint_source` where it was found, and `hint_detail` a model or maker the device reported, or failing that what its open ports suggest it is ("Probably an Amazon Echo or Fire device"). `hint_detail` may be there with no `hint`: a device that gave no usable name can still be described. `maker` is who the first half of its hardware address was given to ("Amazon Technologies Inc."), or `""` when the makers' register has not been downloaded, does not know the address, or the address is a private Wi-Fi one.
 - `kind` is `"hw"` (known by its hardware address), `"addr"` (known only by a network address: no hardware address is known for it, or it is behind a Wi-Fi range extender that shows several devices under one hardware address), `"pi"` (this computer) or `"hub"` (the home router).
 - `macs` is the device's hardware addresses; `mac` is the first, as before.
 - `addresses` is the addresses it has now or was confirmed at in the last day, IPv4 first, 32 at most. `first` and `last` are when it was first and last confirmed there (`null` where that isn't recorded) and `now` is whether it is there at this moment. A phone usually shows one IPv4 address and several IPv6 ones.
@@ -204,8 +206,8 @@ For QuietNet's own computer, `kill`, `off` and `schedule` never appear: it is ex
 | `POST /api/new-device-group` | `{"group"}` | The group a device seen for the first time is put in. `null`, or anything that isn't an existing group's id, means none. Returns `{"ok", "group"}` with the group now set (`null` for none). Deleting the group sets it back to none |
 | `POST /api/cloud` | `{"relay", "code"}` or `{"action": "forget"}` | Pair with a relay, or unpair. A relay address starting `http://` is refused, with nothing sent, unless the host is `localhost`, `127.0.0.1` or `::1`: `400` with `{"error": "That relay address starts with http://, which would send this Pi's key unprotected. Use an address starting with https:// instead."}` |
 | `POST /api/scan` | `{}` | Starts a network scan in the background. Returns what it will cover: `{"ok": true, "network": "192.168.4.0/22", "addresses": 1022, "capped": false}` |
-| `POST /api/update-list` | `{}` or `{"list": "community"}` or `{"list": "amazon"}` | Starts a list download in the background: the community list (also when no list is named), or the Amazon devices list. Any other `list` is `400`. Nothing is started while that list is already downloading. Progress is in the status call, under `community` or `amazon` (`state` is `idle`, `downloading` or `error`) |
-| `POST /api/remove-list` | `{"list": "amazon"}` | Stops using the Amazon devices list and deletes the downloaded copy. `400` for any other list; `409` with `{"error"}` while the list is downloading |
+| `POST /api/update-list` | `{}` or `{"list": "community"}` or `{"list": "amazon"}` or `{"list": "makers"}` | Starts a download in the background: the community list (also when no list is named), the Amazon devices list, or the register of who made which hardware addresses. Any other `list` is `400`. Nothing is started while that list is already downloading. Progress is in the status call, under `community`, `amazon` or `makers` (`state` is `idle`, `downloading` or `error`) |
+| `POST /api/remove-list` | `{"list": "amazon"}` or `{"list": "makers"}` | Stops using the Amazon devices list, or the makers' register, and deletes the downloaded copy. `400` for any other list; `409` with `{"error"}` while the list is downloading |
 | `POST /api/clear-history` | `{"ip"?, "device"?}` | One device's history, or everyone's. With `device` (a device's number, `id` in `/api/devices`) everything filed against that device goes, at every address it has had, with any lookups still waiting to be filed from the addresses it has now; another device's history at the same address is left alone. With `ip` alone, what was recorded under that address goes, as before. With neither, everyone's. A `device` QuietNet doesn't know falls back to `ip`; with no `ip` either the answer is `400` and nothing is cleared. Everyone's is cleared before the answer, and with it the copy of the database kept from before the move to the device tables (`quietnet.db.before-devices`), which holds the history from that time; clearing one device's history leaves that copy alone until it is 30 days old. One device's is cleared in the background, 5,000 rows at a time, and the answer comes at once, so its page may briefly show part of it while the clear runs |
 
 Schedule body:
