@@ -161,7 +161,7 @@ These reasons are for the announcer alone: `ipv6_dns_view()`, `hub_off` and the 
 | 4 | The name, or a parent of it, is on your **allowed** list | allowed | `allowed` |
 | 5 | The name belongs to a service blocked for this device, its group or the house | blocked | `service` |
 | 5 | The name belongs to a service blocked by a schedule in force | blocked | `schedule` |
-| 6 | The name is on the advert list (skipped while paused, or if advert blocking is off) | blocked | `list` |
+| 6 | The name is on an advert list: the built-in one, the community list or the Amazon devices list (skipped while paused, or if advert blocking is off; never for the address Amazon devices set their clocks from, see "The advert lists") | blocked | `list` |
 | 7 | Otherwise | allowed | none |
 
 Checks 1 to 3 never apply to QuietNet's own computer (`is_this_computer()`: `127.0.0.1`, `::1` and its network address). Its lookups are its link to the relay, its clock and its list downloads; cutting them would mean a Pi under the kill switch could not be switched back on from outside. Checks 4 to 7 apply to it as to any device. The dashboard agrees: its device list never shows this computer as switched off (`internet_off_for()`), and `POST /api/internet` refuses to switch this computer's internet off, since it would have no effect. Checks 1 to 3 live in one place, `internet_cut()`, which `decision()` calls first.
@@ -173,6 +173,7 @@ Points that follow from this order:
 - **Step 4 walks from the most specific name upward.** For `a.b.example.com` it checks `a.b.example.com`, then `b.example.com`, then `example.com`. The first block or allow found wins, so an allow on `safe.example.com` beats a block on `example.com`.
 - **An allow beats a service block.** If `youtube.com` is on the allowed list, a YouTube service block or homework schedule will not stop it. Only the kill switch, the internet switch and all-internet schedules come before allows.
 - **Pause affects only steps 4 (your blocks) and 6 (adverts).** Service blocks, schedules, switched-off devices and the kill switch stay in force. Allows still apply while paused.
+- **The advert lists.** Three sets, looked at together by `is_junk()`: the built-in list (`junk_domains.txt`, part of QuietNet), and two that are fetched only when the owner presses a button on the Blocked list page and are kept in the data folder: the community list (StevenBlack's hosts file, well over 100,000 names) and the Amazon devices list (HaGeZi's "Amazon Tracker" list, about 400 names that Echo, Fire TV and Kindle devices use for the adverts on their screens and for reporting what the device does). An entry covers everything beneath it. Each download is checked line by line (`VALID_NAME`), refused if it is suspiciously short (fewer than 1,000 names for the community list, `AMAZON_FEWEST` for the Amazon one), and never replaces a good list with a bad one. The Amazon list can also be removed (`remove_amazon_list()`). Neither downloaded list is refreshed on a timer: the owner presses "Update the list". **No list can block a name in `NEVER_ON_A_LIST`, or anything beneath one:** today that is `ntp-g7g.amazon.com`, which Amazon's devices set their clocks from. With it blocked the clock on an Echo Show stops, and a time server gives out nothing but the time. The owner's own block of it still works.
 - **Unblocking an advert-list name creates an allow.** `unblock()` removes your block; if the advert list would still block the name, it adds the name to the allowed list so the unblock sticks.
 - **Blocking a name removes allows beneath it.** `block("example.com")` deletes allows for `example.com` and anything under it.
 
@@ -561,6 +562,7 @@ Gaps in these defences are listed in [Known issues](KNOWN_ISSUES.md).
 | `quietnet.db` | SQLite database, described below |
 | `quietnet.db.before-devices` | Only on a household moved over from before the device tables: a copy of the database from just before that move, history included. See [One device, many addresses](#one-device-many-addresses) for how to go back to it. QuietNet deletes it 30 days after the move, or when everyone's history is forgotten; safe to delete by hand sooner |
 | `community_list.txt` | The downloaded community advert list, one address per line |
+| `amazon_list.txt` | The downloaded Amazon devices list, one address per line. Absent until it is downloaded, and deleted when it is removed |
 | `cloud.json` | Relay address, token and Pi id, once paired |
 
 Tables in `quietnet.db`:
@@ -599,7 +601,7 @@ The dashboard's history questions (today's totals in `/api/status`, the device l
 
 **Activity marker.** Each answer to `/api/activity` that was asked with `since` carries a marker (`activity_marker()`): a short hash of the device and time window, the row number of the device's newest entry and the time of its oldest inside the window (one index step each: `NEWEST_FOR_DEVICE_SQL`, `OLDEST_IN_WINDOW_SQL`), and everything that changes a block decision or label (the rules version, the pause, the advert switch, the schedules in force and the advert lists' sizes). When the page sends back the current marker, the answer is "unchanged" and the list is not built. "Newest" is found by time, so an entry saved with an earlier time than the newest already there would not change the marker until a newer one arrives. Asked with a device number, the marker is made from the device's own newest and oldest entries (`NEWEST_FOR_NUMBER_SQL`, `OLDEST_FOR_NUMBER_SQL`), the newest entry under each address it has now, and a count that goes up whenever waiting or older history is filed against devices (`S.history_filed`), since filing can move a lookup onto or off a device's list.
 
-**Advert count.** The number of names on both advert lists together is worked out when either list is loaded or downloaded (`count_junk()`), not on every status call.
+**Advert count.** The number of names on the advert lists together (built-in, community and Amazon devices) is worked out when a list is loaded, downloaded or removed (`count_junk()`), not on every status call.
 
 ### On the relay: `relay.db`
 
@@ -739,6 +741,8 @@ Fixed values worth knowing, all near the top of their files:
 | History kept | `KEEP_DAYS` = 30 | `server.py` |
 | Longest answer lifetime | `MAX_TTL` = 120 s | `server.py` |
 | Community list source | `COMMUNITY_URL` (StevenBlack hosts) | `server.py` |
+| Amazon devices list source, and the fewest names a download may hold | `AMAZON_URL` (HaGeZi's Amazon Tracker list), `AMAZON_FEWEST` | `server.py` |
+| Names no advert list may block | `NEVER_ON_A_LIST` | `server.py` |
 | Session length | `SESSION_HOURS` = 14 days | `relay.py` |
 | Browser wait for the Pi | `CALL_TIMEOUT` = 30 s | `relay.py` |
 | Pi poll wait | `POLL_TIMEOUT` = 25 s | `relay.py` |

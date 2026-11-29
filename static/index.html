@@ -1672,6 +1672,12 @@ function viewRules(){
     : 'Not downloaded yet. QuietNet is using its small built-in list.';
   if(c.state === 'downloading') listInfo = 'Downloading… this takes a few seconds.';
   if(c.state === 'error') listInfo = 'The download didn\'t work — check the internet connection and try again. (' + esc(c.error) + ')';
+  const a = (S.status || {}).amazon || {};
+  let amazonInfo = a.installed
+    ? `In use: ${num(a.count)} addresses, last updated ${esc(ago(a.updated))}.`
+    : 'Not downloaded. Nothing extra is blocked on Amazon devices.';
+  if(a.state === 'downloading') amazonInfo = 'Downloading… this takes a few seconds.';
+  if(a.state === 'error') amazonInfo = 'The download didn\'t work — check the internet connection and try again. (' + esc(a.error) + ')';
   return `
   ${controls('all', 'the whole house')}
   <div class="card"><h2>Block an address yourself</h2>
@@ -1686,7 +1692,18 @@ function viewRules(){
       (the StevenBlack list). Downloading it makes automatic blocking far more thorough.</p>
     <p class="small">${listInfo}</p>
     <button class="btn ${c.installed ? '' : 'primary'}" data-act="getlist" ${c.state === 'downloading' ? 'disabled' : ''}>
-      ${c.installed ? 'Update the list' : 'Download the full list'}</button></div>`;
+      ${c.installed ? 'Update the list' : 'Download the full list'}</button></div>
+  <div class="card"><h2>Amazon devices: adverts and tracking</h2>
+    <p class="meta">A free list of the addresses Amazon's own devices (Echo, Fire TV, Kindle) use to fetch the adverts
+      on their screens and to report what the device is doing, kept up to date by a volunteer (HaGeZi's Amazon list).
+      It applies to every device while advert blocking is on.</p>
+    <p class="meta">The address these devices set their clock from is never blocked by a list. Amazon changes its
+      addresses from time to time, so update the list now and then. If something on an Echo or Fire TV stops working,
+      open that device's page, find the blocked address and allow it, or remove the list here.</p>
+    <p class="small">${amazonInfo}</p>
+    <div class="row"><button class="btn ${a.installed ? '' : 'primary'}" data-act="getamazon" ${a.state === 'downloading' ? 'disabled' : ''}>
+      ${a.installed ? 'Update the list' : 'Download the Amazon list'}</button>
+      ${a.installed ? `<button class="btn" data-act="dropamazon" ${a.state === 'downloading' ? 'disabled' : ''}>Remove the list</button>` : ''}</div></div>`;
 }
 
 /* ---------- Set up a device ---------- */
@@ -2124,6 +2141,8 @@ const actions = {
     await api('/api/cloud', {action:'forget'}).catch(oops); refresh(true);
   },
   async getlist(){ await api('/api/update-list', {}).catch(oops); refresh(true); },
+  async getamazon(){ await api('/api/update-list', {list:'amazon'}).catch(oops); refresh(true); },
+  async dropamazon(){ await api('/api/remove-list', {list:'amazon'}).catch(oops); refresh(true); },
 };
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-act]');

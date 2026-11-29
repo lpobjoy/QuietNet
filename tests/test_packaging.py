@@ -519,6 +519,46 @@ class DashboardNeededNames(unittest.TestCase):
         self.assertIn("Needed by ${esc(x.needed)}", self.rules)
 
 
+class DashboardAmazonList(unittest.TestCase):
+    """The card for the optional Amazon devices list on the Blocked list page. Reads the page's
+    script only; nothing is run in a browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.page = page
+        cls.view = page[page.index("function viewRules()"):page.index("/* ---------- Set up a device ---------- */")]
+
+    def test_the_card_says_what_the_list_is_and_whose_it_is(self):
+        self.assertIn("<h2>Amazon devices: adverts and tracking</h2>", self.view)
+        self.assertIn("HaGeZi's Amazon list", self.view)
+
+    def test_the_card_says_the_clock_address_is_never_blocked_by_a_list(self):
+        self.assertIn("The address these devices set their clock from is never blocked by a list.", self.view)
+
+    def test_the_card_says_what_to_do_when_something_stops_working(self):
+        self.assertIn("find the blocked address and allow it, or remove the list here", self.view)
+
+    def test_the_card_says_to_update_the_list_now_and_then(self):
+        self.assertIn("Amazon changes its", self.view)
+        self.assertIn("so update the list now and then", self.view)
+
+    def test_the_count_and_the_error_are_escaped(self):
+        self.assertIn("${num(a.count)} addresses, last updated ${esc(ago(a.updated))}", self.view)
+        self.assertIn("' + esc(a.error) + ')'", self.view)
+
+    def test_the_download_button_asks_for_the_amazon_list(self):
+        self.assertIn('data-act="getamazon"', self.view)
+        self.assertIn("async getamazon(){ await api('/api/update-list', {list:'amazon'})", self.page)
+
+    def test_the_remove_button_is_shown_only_once_the_list_is_installed(self):
+        self.assertIn("${a.installed ? `<button class=\"btn\" data-act=\"dropamazon\"", self.view)
+        self.assertIn("async dropamazon(){ await api('/api/remove-list', {list:'amazon'})", self.page)
+
+    def test_both_buttons_are_disabled_during_a_download(self):
+        self.assertEqual(self.view.count("${a.state === 'downloading' ? 'disabled' : ''}"), 2)
+
+
 class DashboardContract(unittest.TestCase):
     """The dashboard page is served twice: by the Pi directly, and by the relay, which
     edits it on the way through. These checks protect the things each side relies on."""

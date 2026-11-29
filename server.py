@@ -182,6 +182,19 @@ DATA = os.environ.get("QUIETNET_DATA") or os.path.join(HERE, "data")   # where h
 STATIC = os.path.join(HERE, "static")
 COMMUNITY_FILE = os.path.join(DATA, "community_list.txt")
 COMMUNITY_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+# A second optional list: the addresses Amazon's own devices (Echo, Fire TV, Kindle) use for the
+# adverts on their screens and for reporting what the device does. HaGeZi's "Amazon Tracker" list,
+# one name to a line, each covering everything beneath it. Like the community list it is fetched
+# only when the owner asks, kept in the data folder, and is not part of QuietNet.
+AMAZON_FILE = os.path.join(DATA, "amazon_list.txt")
+AMAZON_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/native.amazon-onlydomains.txt"
+AMAZON_FEWEST = 50              # a download with fewer names than this is taken to be broken (the list holds about 400)
+# Names no advert list may block, built-in or downloaded, nor anything beneath them: the address
+# Amazon's Echo and Fire devices set their clocks from. With it blocked the clock on an Echo Show
+# stops, and a device with the wrong time cannot make secure connections. A time server hands out
+# the time and nothing else, so leaving it open lets no advert through. The owner can still block
+# it by hand.
+NEVER_ON_A_LIST = frozenset({"ntp-g7g.amazon.com"})
 UPSTREAMS = [("1.1.1.1", 53), ("8.8.8.8", 53)]
 KEEP_DAYS = 30
 MAX_HISTORY_ROWS = 2_000_000   # history is also capped by size, so a chatty device can't fill the SD card
@@ -407,7 +420,8 @@ class State:
     allowed = set()         # addresses you chose to always allow
     junk_builtin = set()
     junk_community = set()
-    junk_count = 0          # names on both advert lists together, worked out when either list changes
+    junk_amazon = set()     # the optional Amazon devices list, once downloaded
+    junk_count = 0          # names on all the advert lists together, worked out when any list changes
     junk_on = True
     paused_until = 0.0
     dns_error = None
@@ -416,6 +430,8 @@ class State:
     local_ip = "127.0.0.1"
     list_state = "idle"     # idle | downloading | error
     list_error = ""
+    amazon_state = "idle"   # the same, for the Amazon devices list
+    amazon_error = ""
     hints = {}              # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
     services = []           # the catalogue from services.json
     svc_names = {}          # service id -> friendly name
@@ -2885,14 +2901,17 @@ def device_keeper():
 # ------------------------------------------------------------------ rules
 
 def load_lists():
-    """Load the built-in advert list, the downloaded community list (if present) and the
-    service catalogue from their files into S."""
+    """Load the built-in advert list, the downloaded community and Amazon devices lists (if
+    present) and the service catalogue from their files into S."""
     path = os.path.join(HERE, "junk_domains.txt")
     with open(path) as f:
         S.junk_builtin = {l.strip().lower() for l in f if l.strip() and not l.startswith("#")}
     if os.path.exists(COMMUNITY_FILE):
         with open(COMMUNITY_FILE) as f:
             S.junk_community = {l.strip() for l in f if l.strip()}
+    if os.path.exists(AMAZON_FILE):
+        with open(AMAZON_FILE) as f:
+            S.junk_amazon = {l.strip() for l in f if l.strip()}
     count_junk()
     with open(os.path.join(HERE, "services.json")) as f:
         S.services = json.load(f)
@@ -2901,11 +2920,11 @@ def load_lists():
 
 
 def count_junk():
-    """Work out how many names the two advert lists hold between them, for the dashboard.
+    """Work out how many names the advert lists hold between them, for the dashboard.
 
-    Done once when a list is loaded or downloaded, not on every status request: counting means
-    joining the two lists, which with a community list of 100,000+ names is a big set to build."""
-    S.junk_count = len(S.junk_builtin | S.junk_community)
+    Done once when a list is loaded, downloaded or removed, not on every status request: counting
+    means joining the lists, which with a community list of 100,000+ names is a big set to build."""
+    S.junk_count = len(S.junk_builtin | S.junk_community | S.junk_amazon)
 
 
 def suffixes(domain):
@@ -2925,8 +2944,14 @@ def is_other_dns_service(name):
 
 
 def is_junk(domain):
-    """Is this name, or a parent of it, on the built-in or community advert list?"""
-    return any(s in S.junk_builtin or s in S.junk_community for s in suffixes(domain))
+    """Is this name, or a parent of it, on the built-in advert list or a downloaded one?
+
+    Never for a name in NEVER_ON_A_LIST or beneath one, whatever the lists say: no list may stop
+    a device setting its clock."""
+    names = suffixes(domain)
+    if any(s in NEVER_ON_A_LIST for s in names):
+        return False
+    return any(s in S.junk_builtin or s in S.junk_community or s in S.junk_amazon for s in names)
 
 
 def load_schedules():
@@ -3200,6 +3225,16 @@ def forget(domain):
         rules_changed()
 
 
+def download_text(url):
+    """Fetch a list from the internet and return its text. Raises if it cannot be fetched."""
+    req = urllib.request.Request(url, headers={"User-Agent": "QuietNet"})
+    # The same secure-connection settings as the relay link: they add the system's certificate
+    # list when Python has none of its own (python.org's Python on a Mac), and still check
+    # every certificate.
+    with urllib.request.urlopen(req, timeout=45, context=cloud_agent.tls_context()) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
 def update_community_list():
     """Download the community advert list, check it, save it and start using it.
 
@@ -3208,12 +3243,7 @@ def update_community_list():
     broken and thrown away, so a bad download can never replace a good list."""
     S.list_state, S.list_error = "downloading", ""
     try:
-        req = urllib.request.Request(COMMUNITY_URL, headers={"User-Agent": "QuietNet"})
-        # The same secure-connection settings as the relay link: they add the system's certificate
-        # list when Python has none of its own (python.org's Python on a Mac), and still check
-        # every certificate.
-        with urllib.request.urlopen(req, timeout=45, context=cloud_agent.tls_context()) as r:
-            text = r.read().decode("utf-8", "ignore")
+        text = download_text(COMMUNITY_URL)
         found = set()
         for line in text.splitlines():
             if line.startswith("0.0.0.0 "):
@@ -3230,6 +3260,58 @@ def update_community_list():
         S.list_state = "idle"
     except Exception as e:
         S.list_state, S.list_error = "error", str(e)
+
+
+def names_one_to_a_line(text):
+    """The usable names in a list written one name to a line, in small letters. Comment lines
+    (starting with '#'), blank lines, bare numbers and anything that is not a plain name are left
+    out, so nothing a list says is ever used unchecked."""
+    found = set()
+    for line in text.splitlines():
+        d = line.strip().lower()
+        if d and not d.startswith("#") and VALID_NAME.fullmatch(d) and not d.replace(".", "").isdigit():
+            found.add(d)
+    return found
+
+
+def update_amazon_list():
+    """Download the Amazon devices list, check it, save it and start using it.
+
+    Runs in its own thread (started from the dashboard). Progress and errors are reported through
+    S.amazon_state and S.amazon_error. A download with fewer than AMAZON_FEWEST usable names is
+    treated as broken and thrown away, so a bad download can never replace a good list. The names
+    in NEVER_ON_A_LIST stay answered whatever the list holds (see is_junk)."""
+    S.amazon_state, S.amazon_error = "downloading", ""
+    try:
+        found = names_one_to_a_line(download_text(AMAZON_URL))
+        if len(found) < AMAZON_FEWEST:
+            raise ValueError("the list looked incomplete")
+        with open(AMAZON_FILE, "w") as f:
+            f.write("\n".join(sorted(found)))
+        S.junk_amazon = found
+        count_junk()
+        rules_changed()            # block decisions may differ even if the list is the same size
+        S.amazon_state = "idle"
+    except Exception as e:
+        S.amazon_state, S.amazon_error = "error", str(e)
+
+
+def remove_amazon_list():
+    """Stop using the Amazon devices list and delete the downloaded copy. For when it turns out to
+    block something a device needs and allowing single names is not enough. Does nothing while a
+    download is under way, and returns False then; True otherwise."""
+    if S.amazon_state == "downloading":
+        return False
+    S.junk_amazon = set()
+    try:
+        os.remove(AMAZON_FILE)
+    except FileNotFoundError:
+        pass
+    S.amazon_error = ""
+    S.amazon_state = "idle"
+    count_junk()
+    rules_changed()
+    return True
 
 
 # ------------------------------------------------------------------ DNS
@@ -6770,6 +6852,9 @@ def api_status():
         "community": {"installed": bool(S.junk_community), "count": len(S.junk_community),
                       "updated": os.path.getmtime(COMMUNITY_FILE) if os.path.exists(COMMUNITY_FILE) else None,
                       "state": S.list_state, "error": S.list_error},
+        "amazon": {"installed": bool(S.junk_amazon), "count": len(S.junk_amazon),
+                   "updated": os.path.getmtime(AMAZON_FILE) if os.path.exists(AMAZON_FILE) else None,
+                   "state": S.amazon_state, "error": S.amazon_error},
         "today": {"total": total, "blocked": blocked},
         "scan": dict(S.scan_info, state=S.scan_state, ts=S.scan_ts),
         "enforcer": dict(ENF.status() if ENF else {"available": False, "reason": "", "active": False},
@@ -7138,7 +7223,7 @@ def activity_marker(ip, hours, since, device=None):
         oldest = read_sql(OLDEST_FOR_NUMBER_SQL, (device, since))[0][0]
     parts = (ip, device, None if device is None else S.history_filed, float(hours), newest, oldest, S.rules_version,
              time.time() < S.paused_until, S.junk_on, tuple(sorted(x["id"] for x in active_schedules())),
-             S.junk_count, len(S.junk_community))
+             S.junk_count, len(S.junk_community), len(S.junk_amazon))
     return hashlib.sha256(repr(parts).encode()).hexdigest()[:24]
 
 
@@ -7860,8 +7945,21 @@ class Web(BaseHTTPRequestHandler):
             # the MAX_SCAN around this computer's own address are knocked on.
             return self.send_json(dict(S.scan_info, ok=True))
         if path == "/api/update-list":
-            if S.list_state != "downloading":
-                threading.Thread(target=update_community_list, daemon=True).start()
+            which = body.get("list", "community")
+            if which == "amazon":
+                if S.amazon_state != "downloading":
+                    threading.Thread(target=update_amazon_list, daemon=True).start()
+            elif which == "community":
+                if S.list_state != "downloading":
+                    threading.Thread(target=update_community_list, daemon=True).start()
+            else:
+                return self.send_error(400)
+            return self.send_json({"ok": True})
+        if path == "/api/remove-list":
+            if body.get("list") != "amazon":
+                return self.send_error(400)
+            if not remove_amazon_list():
+                return self.send_json({"error": "The list is being downloaded. Try again in a moment."}, 409)
             return self.send_json({"ok": True})
         if path == "/api/clear-history":
             ip = body.get("ip")

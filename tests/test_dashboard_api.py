@@ -1224,6 +1224,77 @@ class EnforceAndCloud(Api):
 HUB_LL, HUB_MAC = "fe80::1", "98:99:99:99:99:99"
 
 
+class ListDownloads(Api):
+    """The calls that fetch and remove the optional advert lists. The downloads themselves are
+    stand-ins that only note they were started; nothing is fetched."""
+
+    def setUp(self):
+        super().setUp()
+        self.started = []
+        for name in ("update_community_list", "update_amazon_list"):
+            p = mock.patch.object(server, name, lambda name=name: self.started.append(name))
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(server.count_junk)
+        self.addCleanup(setattr, server.S, "junk_amazon", server.S.junk_amazon)
+        self.addCleanup(setattr, server.S, "amazon_state", "idle")
+        self.addCleanup(setattr, server.S, "list_state", "idle")
+
+    def started_soon(self, what):
+        """Wait up to five seconds for the download named `what` to have been started."""
+        deadline = time.monotonic() + 5
+        while what not in self.started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return what in self.started
+
+    def test_asking_for_the_amazon_list_starts_its_download(self):
+        self.ok("/api/update-list", {"list": "amazon"})
+        self.assertTrue(self.started_soon("update_amazon_list"))
+        self.assertNotIn("update_community_list", self.started)
+
+    def test_asking_with_no_list_named_starts_the_community_download(self):
+        self.ok("/api/update-list")
+        self.assertTrue(self.started_soon("update_community_list"))
+        self.assertNotIn("update_amazon_list", self.started)
+
+    def test_asking_for_the_community_list_by_name_starts_its_download(self):
+        self.ok("/api/update-list", {"list": "community"})
+        self.assertTrue(self.started_soon("update_community_list"))
+
+    def test_a_list_quietnet_does_not_know_is_refused(self):
+        status, _ = self.post("/api/update-list", {"list": "https://example.com/list.txt"})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.started, [])
+
+    def test_a_second_amazon_download_is_not_started_while_one_is_under_way(self):
+        server.S.amazon_state = "downloading"
+        self.ok("/api/update-list", {"list": "amazon"})
+        self.ok("/api/update-list", {"list": "community"})       # started after it, so it shows the first never was
+        self.assertTrue(self.started_soon("update_community_list"))
+        self.assertNotIn("update_amazon_list", self.started)
+
+    def test_removing_the_amazon_list_stops_its_blocking(self):
+        server.S.junk_amazon = {"metrics.device.example.net"}
+        self.assertTrue(is_blocked("metrics.device.example.net", KID))
+        self.ok("/api/remove-list", {"list": "amazon"})
+        self.assertFalse(is_blocked("metrics.device.example.net", KID))
+
+    def test_only_the_amazon_list_can_be_removed(self):
+        for body in ({"list": "community"}, {"list": "everything"}, {}):
+            self.assertEqual(self.post("/api/remove-list", body)[0], 400, body)
+
+    def test_removing_the_list_during_its_download_is_refused_with_a_reason(self):
+        server.S.junk_amazon, server.S.amazon_state = {"metrics.device.example.net"}, "downloading"
+        status, out = self.post("/api/remove-list", {"list": "amazon"})
+        self.assertEqual((status, out), (409, {"error": "The list is being downloaded. Try again in a moment."}))
+        self.assertEqual(server.S.junk_amazon, {"metrics.device.example.net"})
+
+    def test_the_status_call_says_whether_the_amazon_list_is_installed(self):
+        server.S.junk_amazon = {"metrics.device.example.net"}
+        _, st = self.get("/api/status")
+        self.assertEqual((st["amazon"]["installed"], st["amazon"]["count"], st["amazon"]["state"]), (True, 1, "idle"))
+
+
 class Plan6(Base):
     """plan6() names the hub as the real router heard most recently, gives no redirect while IPv6
     DNS is down, and names no device while the setting is off. Which devices lose IPv6 is checked

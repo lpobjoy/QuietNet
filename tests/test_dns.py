@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, query, server
+from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, query, server
 
 # The real check of whether this computer could hear the router over IPv6. Base swaps it for a
 # stand-in in every test, so that no test reads the real machine's network cards; the tests of the
@@ -2498,6 +2498,188 @@ class CommunityList(Base):
         self.assertEqual(server.S.junk_community, {"kept.example.net"})
 
 
+class AmazonList(Base):
+    """The optional list of addresses Amazon's own devices use for adverts and for reporting what
+    the device does. Every download here is a stand-in; the names are made up."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(server.count_junk)                       # runs last: cleanups run in reverse order
+        self.addCleanup(setattr, server.S, "junk_amazon", server.S.junk_amazon)
+        self.addCleanup(setattr, server.S, "amazon_state", "idle")
+        self.addCleanup(setattr, server.S, "amazon_error", "")
+        self.addCleanup(lambda: os.path.exists(server.AMAZON_FILE) and os.remove(server.AMAZON_FILE))
+        server.S.junk_amazon = set()
+
+    def download(self, text=None, error=None):
+        """Run the download against a stand-in for the internet that gives `text` or raises `error`."""
+        page = mock.MagicMock()
+        page.__enter__.return_value.read.return_value = (text or "").encode()
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=error, return_value=page) as opened:
+            server.update_amazon_list()
+        return opened
+
+    def a_list(self, *more, names=60):
+        """The text of a list of `names` made-up names, one to a line under a comment, then `more`."""
+        return "\n".join(["# Title: a stand-in list", "# Number of entries: %d" % names]
+                         + ["metrics%d.device.example.net" % i for i in range(names)] + list(more))
+
+    def test_a_good_download_is_installed_and_saved(self):
+        self.download(self.a_list())
+        self.assertEqual((server.S.amazon_state, len(server.S.junk_amazon)), ("idle", 60))
+        with open(server.AMAZON_FILE) as f:
+            self.assertEqual(len(f.read().split()), 60)
+
+    def test_a_name_on_the_list_and_everything_beneath_it_is_blocked(self):
+        self.download(self.a_list())
+        self.assertTrue(is_blocked("metrics7.device.example.net", KID))
+        self.assertTrue(is_blocked("eu.metrics7.device.example.net", KID))
+
+    def test_a_name_not_on_the_list_is_still_answered(self):
+        self.download(self.a_list())
+        self.assertFalse(is_blocked("device.example.net", KID))
+
+    def test_the_list_is_fetched_from_hagezis_amazon_list(self):
+        opened = self.download(self.a_list())
+        self.assertEqual(opened.call_args[0][0].full_url, server.AMAZON_URL)
+        self.assertEqual(server.AMAZON_URL, "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/"
+                                            "wildcard/native.amazon-onlydomains.txt")
+
+    def test_comments_capitals_and_lines_that_are_not_names_are_dealt_with(self):
+        self.download(self.a_list("  Mixed.Case.Example.NET  ", "not a name", "0.0.0.0", "bad_host!", "", "#x.example.net"))
+        self.assertEqual(len(server.S.junk_amazon), 61)
+        self.assertIn("mixed.case.example.net", server.S.junk_amazon)
+
+    def test_a_suspiciously_short_list_is_refused_and_the_old_one_kept(self):
+        server.S.junk_amazon = {"kept.example.net"}
+        self.download(self.a_list(names=10))
+        self.assertEqual(server.S.amazon_state, "error")
+        self.assertIn("incomplete", server.S.amazon_error)
+        self.assertEqual(server.S.junk_amazon, {"kept.example.net"})
+        self.assertFalse(os.path.exists(server.AMAZON_FILE))
+
+    def test_a_failed_download_is_reported_and_the_old_list_kept(self):
+        server.S.junk_amazon = {"kept.example.net"}
+        self.download(error=OSError("no internet"))
+        self.assertEqual((server.S.amazon_state, server.S.amazon_error), ("error", "no internet"))
+        self.assertEqual(server.S.junk_amazon, {"kept.example.net"})
+
+    def test_a_failed_amazon_download_says_nothing_about_the_community_list(self):
+        self.download(error=OSError("no internet"))
+        self.assertEqual((server.S.list_state, server.S.list_error), ("idle", ""))
+
+    def test_the_download_uses_the_shared_secure_connection_settings(self):
+        settings = object()
+        with mock.patch.object(server.cloud_agent, "tls_context", return_value=settings):
+            opened = self.download(self.a_list())
+        self.assertIs(opened.call_args[1]["context"], settings)
+
+    def test_a_downloaded_list_is_counted_among_the_advert_addresses(self):
+        before = server.api_status()["junk_count"]
+        self.download(self.a_list())
+        self.assertEqual(server.api_status()["junk_count"], before + 60)
+
+    def test_a_new_list_changes_the_activity_marker(self):
+        before = server.activity_marker("192.168.1.23", 24, 0)
+        self.download(self.a_list())
+        self.assertNotEqual(server.activity_marker("192.168.1.23", 24, 0), before)
+
+    def test_a_new_list_forgets_remembered_answers(self):
+        with server.answer_cache_lock:
+            server.answer_cache[("x.example.net", 1, 1)] = (time.monotonic() + 60, time.monotonic(), b"")
+        self.download(self.a_list())
+        self.assertNotIn(("x.example.net", 1, 1), server.answer_cache)
+
+    def test_the_list_is_read_back_from_its_file_at_the_next_start(self):
+        self.download(self.a_list())
+        server.S.junk_amazon = set()
+        server.load_lists()
+        self.assertEqual(len(server.S.junk_amazon), 60)
+
+    def test_the_status_says_what_is_installed(self):
+        self.assertEqual(server.api_status()["amazon"], {"installed": False, "count": 0, "updated": None,
+                                                         "state": "idle", "error": ""})
+        self.download(self.a_list())
+        told = server.api_status()["amazon"]
+        self.assertEqual((told["installed"], told["count"], told["state"]), (True, 60, "idle"))
+        self.assertAlmostEqual(told["updated"], time.time(), delta=60)
+
+    def test_removing_the_list_stops_its_blocking_and_deletes_the_file(self):
+        self.download(self.a_list())
+        self.assertTrue(server.remove_amazon_list())
+        self.assertFalse(is_blocked("metrics7.device.example.net", KID))
+        self.assertFalse(os.path.exists(server.AMAZON_FILE))
+        self.assertFalse(server.api_status()["amazon"]["installed"])
+
+    def test_removing_the_list_takes_its_names_out_of_the_count(self):
+        before = server.api_status()["junk_count"]
+        self.download(self.a_list())
+        server.remove_amazon_list()
+        self.assertEqual(server.api_status()["junk_count"], before)
+
+    def test_removing_a_list_that_was_never_downloaded_is_no_error(self):
+        self.assertTrue(server.remove_amazon_list())
+
+    def test_the_list_is_not_removed_while_it_is_being_downloaded(self):
+        server.S.junk_amazon, server.S.amazon_state = {"kept.example.net"}, "downloading"
+        self.assertFalse(server.remove_amazon_list())
+        self.assertEqual(server.S.junk_amazon, {"kept.example.net"})
+
+    def test_your_own_always_allowed_name_beats_the_list(self):
+        self.download(self.a_list())
+        server.unblock("metrics7.device.example.net")
+        self.assertFalse(is_blocked("metrics7.device.example.net", KID))
+
+    def test_the_list_blocks_nothing_while_advert_blocking_is_off(self):
+        self.download(self.a_list())
+        self.addCleanup(setattr, server.S, "junk_on", True)
+        server.S.junk_on = False
+        self.assertFalse(is_blocked("metrics7.device.example.net", KID))
+
+
+class ClockAddress(Base):
+    """No advert list may block the address Amazon's Echo and Fire devices set their clocks from.
+    With it blocked the clock on an Echo Show stops."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(server.count_junk)
+        for name in ("junk_amazon", "junk_community", "junk_builtin"):
+            self.addCleanup(setattr, server.S, name, getattr(server.S, name))
+
+    def test_the_clock_address_is_the_one_amazon_devices_use(self):
+        self.assertEqual(server.NEVER_ON_A_LIST, {"ntp-g7g.amazon.com"})
+
+    def test_the_amazon_list_cannot_block_the_clock_address(self):
+        server.S.junk_amazon = {"ntp-g7g.amazon.com"}
+        self.assertFalse(is_blocked("ntp-g7g.amazon.com", KID))
+
+    def test_a_name_beneath_the_clock_address_is_kept_too(self):
+        server.S.junk_amazon = {"a.ntp-g7g.amazon.com", "ntp-g7g.amazon.com"}
+        self.assertFalse(is_blocked("a.ntp-g7g.amazon.com", KID))
+
+    def test_a_list_entry_for_a_name_above_the_clock_address_does_not_block_it(self):
+        server.S.junk_amazon = {"amazon.com"}
+        self.assertFalse(is_blocked("ntp-g7g.amazon.com", KID))
+        self.assertTrue(is_blocked("metrics.amazon.com", KID))
+
+    def test_the_community_list_cannot_block_the_clock_address(self):
+        server.S.junk_community = {"ntp-g7g.amazon.com"}
+        self.assertFalse(is_blocked("ntp-g7g.amazon.com", KID))
+
+    def test_the_built_in_list_cannot_block_the_clock_address(self):
+        server.S.junk_builtin = server.S.junk_builtin | {"ntp-g7g.amazon.com"}
+        self.assertFalse(is_blocked("ntp-g7g.amazon.com", KID))
+
+    def test_the_clock_address_is_not_labelled_as_an_advert_address(self):
+        server.S.junk_amazon = {"ntp-g7g.amazon.com"}
+        self.assertFalse(server.is_junk("ntp-g7g.amazon.com"))
+
+    def test_you_can_still_block_the_clock_address_yourself(self):
+        server.block("ntp-g7g.amazon.com")
+        self.assertTrue(is_blocked("ntp-g7g.amazon.com", KID))
+
+
 class Forwarding(unittest.TestCase):
     def test_an_answer_from_anyone_but_the_server_we_asked_is_ignored(self):
         # A pretend upstream that, on each question, first has a stranger send a forged answer
@@ -2594,13 +2776,23 @@ class LiveFilter(Base):
     @classmethod
     def setUpClass(cls):
         cls.upstream_asked = []
-        # One port number, opened for both UDP and TCP, to play the part of 1.1.1.1.
-        cls.up_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        cls.up_udp.bind(("127.0.0.1", 0))
-        up_port = cls.up_udp.getsockname()[1]
-        cls.up_tcp = socket.socket()
-        cls.up_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        cls.up_tcp.bind(("127.0.0.1", up_port))
+        # One port number, opened for both UDP and TCP, to play the part of 1.1.1.1. A port that
+        # is spare for UDP is now and then taken for TCP (seen once on Linux, as "Address already
+        # in use", which failed the whole class), so another is tried until one is spare for both.
+        for tries_left in range(19, -1, -1):
+            cls.up_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            cls.up_udp.bind(("127.0.0.1", 0))
+            up_port = cls.up_udp.getsockname()[1]
+            cls.up_tcp = socket.socket()
+            cls.up_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                cls.up_tcp.bind(("127.0.0.1", up_port))
+                break
+            except OSError:
+                cls.up_udp.close()
+                cls.up_tcp.close()
+                if not tries_left:
+                    raise
         cls.up_tcp.listen(5)
 
         def udp_loop():
