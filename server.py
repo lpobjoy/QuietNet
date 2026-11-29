@@ -3334,9 +3334,18 @@ def makers_in(text):
     lower-case hex digits to a name of at most MAKER_LONGEST printable characters. The register is
     a table with a line for each block of addresses: which register, the block, who it was given
     to, and their postal address (not kept). Lines that are not a plain block and a name are left
-    out, as are blocks whose holder asked not to be named ("Private")."""
+    out, as are blocks whose holder asked not to be named ("Private"). A line the table reader
+    cannot read is passed over, and so is every zero byte: older Pythons (before 3.11, Apple's 3.9
+    among them) refuse a whole table that holds one."""
     found = {}
-    for row in csv.reader(io.StringIO(text)):
+    rows = csv.reader(io.StringIO(text.replace("\x00", "")))
+    while True:
+        try:
+            row = next(rows)
+        except StopIteration:
+            break
+        except csv.Error:
+            continue
         if len(row) < 3 or not re.fullmatch(r"[0-9A-Fa-f]{6}", row[1].strip()):
             continue
         name = names.printable(row[2], MAKER_LONGEST)

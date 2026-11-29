@@ -2711,6 +2711,11 @@ class MakersRegister(Base):
         self.assertEqual(len(found["aabbcc"]), 60)
         self.assertEqual(found["aabbcd"], "Odd Name")
 
+    def test_a_zero_byte_in_the_register_does_not_stop_the_rest_being_read(self):
+        # Python before 3.11 refuses a whole table that holds one.
+        found = server.makers_in(self.a_register('MA-L,AABBCC,"Zero\x00 Ltd",x', 'MA-L,AABBCD,After It Ltd,x', lines=3))
+        self.assertEqual((found["aabbcc"], found["aabbcd"], len(found)), ("Zero Ltd", "After It Ltd", 5))
+
     def test_the_register_is_fetched_from_the_ieee(self):
         opened = self.download(self.a_register())
         self.assertEqual(opened.call_args[0][0].full_url, "https://standards-oui.ieee.org/oui/oui.csv")
