@@ -169,6 +169,18 @@ Three additions to device names, after a household's three Echo speakers showed 
 - **The register is not QuietNet's and is not shipped.** It is fetched from the IEEE's site when the owner asks, and stays on the Pi; about 4 MB to download, about 40,000 names in memory. There is no automatic refresh. If the IEEE moves the file or changes its layout the download fails with a message and the old register is kept.
 - **Through the relay the register's card and the makers appear only once the relay has been redeployed,** since the relay serves its own copy of the page.
 
+### 107. The commands for a fixed address: never run on a real Pi, and for NetworkManager only (30 November)
+
+The Set up a device page now gives two commands that fix the Pi's address and DNS servers, worked out from the Pi's network as it is.
+
+- **Tried against a real NetworkManager, but not on a Pi.** The commands and the undo pair were run against NetworkManager 1.52 in a Linux container, on a pretend network card whose connection had a colon, a space and a quote mark in its name: the address, router and DNS servers were saved, nothing changed until the second command, and the undo put it back to automatic. Reading the network (card, router, size) was run on a real Linux routing table in a container. None of it has run on a Raspberry Pi, over Wi-Fi, or over SSH. Manual steps 94 to 96 in [Testing](TESTING.md).
+- **A wrong address can cut the owner off from the Pi.** After the second command the Pi answers only at the new address. If that address clashes with another device, or the router later hands it to one, the Pi and every device pointed at it stop working until someone signs in at the Pi itself (a screen and keyboard) and runs the undo pair. QuietNet refuses an address in use right now, but it cannot see which addresses the router may hand out; the card says to choose a reserved address or one outside the router's range.
+- **NetworkManager only.** Raspberry Pi OS 11 and earlier (dhcpcd), Ubuntu Server (netplan) and others set the network up another way, and QuietNet cannot tell from inside its container which is in use. The card says which systems the commands are for and what the first one prints when they don't fit.
+- **IPv4 only.** The commands leave the Pi's IPv6 as it was.
+- **The DNS servers named are 1.1.1.1 and 8.8.8.8,** where QuietNet itself forwards lookups. The Pi's own lookups (updates, the optional lists, the relay link) then go straight out, not through QuietNet, and do not appear in the history. An owner who would rather the Pi used the router or itself must edit the command.
+- **Nothing tells devices about the new address.** The router's DNS setting, a reservation, and each device set by hand must be changed by the owner; until then those devices cannot look anything up.
+- **Through the relay the card appears only once the relay has been redeployed,** since the relay serves its own copy of the page. An older Pi behind a newer relay has no such call, and then there is no card.
+
 ## Open: design decisions for the owner
 
 ### 5. IPv6: the enforcer, and devices known by two addresses

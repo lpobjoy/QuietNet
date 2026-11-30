@@ -6906,6 +6906,133 @@ def home_subnet(local_ip):
         return None
 
 
+# Giving this computer an address that stays put. QuietNet never changes the computer's network
+# settings itself (a container cannot, and a wrong one would cut the owner off from it). It works
+# out the commands from the network as it is right now and the owner runs them on the computer.
+NETWORK_CARD = re.compile(r"[A-Za-z0-9_.-]{1,15}")   # a network card's name that is safe to put in a command
+LAST_NUMBER = re.compile(r"\d{1,3}")                 # just the last part of an address, such as "229"
+ADDRESS_LONGEST = 40                                 # characters of an asked-for address that are looked at
+FIXED_NOT_HERE = ("QuietNet can work these commands out only when it runs on a Raspberry Pi or another "
+                  "Linux computer.")
+FIXED_NO_ADDRESS = "This computer has no address on your home network yet. Try again in a minute."
+FIXED_NOT_ADDRESS = ("That is not an address QuietNet can use. Type one like %s, or just its last number.")
+
+
+def network_now():
+    """How this computer is joined to the home network right now, read afresh each time:
+    {"available": True, "interface", "address", "prefix", "network", "first", "last", "gateway",
+    "dns"}, or {"available": False, "reason": a plain sentence} when it can't be worked out.
+
+    The network card and the router come from the routing table and the size of the home network
+    from the card's own route (enforcer.interface_and_gateway, enforcer.local_subnet), so nothing
+    is assumed: no "usual" size is filled in, because these values go into commands that set the
+    computer's address. "dns" is where QuietNet itself sends lookups (UPSTREAMS); see
+    fixed_address_commands for why the commands use it."""
+    iface, gateway = enforcer.interface_and_gateway()
+    if not iface or not gateway:
+        return {"available": False, "reason": FIXED_NOT_HERE}
+    if not NETWORK_CARD.fullmatch(iface):
+        return {"available": False,
+                "reason": "This computer's network card has a name QuietNet will not put in a command."}
+    subnet = enforcer.local_subnet(iface)
+    try:
+        me, router = ipaddress.IPv4Address(S.local_ip), ipaddress.IPv4Address(gateway)
+    except ValueError:
+        return {"available": False, "reason": FIXED_NO_ADDRESS}
+    if me.is_loopback:
+        return {"available": False, "reason": FIXED_NO_ADDRESS}
+    if subnet is None or subnet.prefixlen > 30 or me not in subnet or router not in subnet:
+        return {"available": False,
+                "reason": "QuietNet could not work out the size of your home network from this computer's "
+                          "network card (%s)." % iface}
+    return {"available": True, "interface": iface, "address": str(me), "prefix": subnet.prefixlen,
+            "network": str(subnet), "first": str(subnet.network_address + 1),
+            "last": str(subnet.broadcast_address - 1), "gateway": str(router),
+            "dns": [host for host, _ in UPSTREAMS]}
+
+
+def wanted_address(text, now, in_use=None):
+    """The address the owner asked this computer to have, checked against the network as it is
+    (`now`, from network_now). Nothing typed means the address it has already. A bare number such
+    as "229" means that last part on the home network, where the network is small enough for one
+    number to say it (256 addresses or fewer).
+
+    Raises ValueError, with a sentence for the owner, for anything that would not work or would
+    break something: not an address, not on the home network, the network's first or last number
+    (no device can have those), the router's own address, or an address another device is using
+    right now (`in_use`: {address: hardware address}, the neighbour table unless given)."""
+    text = (text or "").strip()[:ADDRESS_LONGEST]
+    subnet = ipaddress.IPv4Network(now["network"])
+    if not text:
+        return ipaddress.IPv4Address(now["address"])
+    if LAST_NUMBER.fullmatch(text):
+        if subnet.prefixlen < 24:
+            raise ValueError("Your home network is too big for one number to say which address. "
+                             "Type the whole address, like %s." % now["address"])
+        text = "%s.%d" % (now["address"].rsplit(".", 1)[0], int(text))
+    try:
+        address = ipaddress.IPv4Address(text)
+    except ValueError:
+        raise ValueError(FIXED_NOT_ADDRESS % now["address"])
+    if address not in subnet:
+        raise ValueError("%s is not on your home network, which runs from %s to %s."
+                         % (address, now["first"], now["last"]))
+    if address in (subnet.network_address, subnet.broadcast_address):
+        raise ValueError("%s can't be given to a device: it is the %s number of your home network. "
+                         "Choose one from %s to %s." % (
+                             address, "first" if address == subnet.network_address else "last",
+                             now["first"], now["last"]))
+    if str(address) == now["gateway"]:
+        raise ValueError("%s is your router's own address. Choose another." % address)
+    if str(address) != now["address"]:
+        taken = (neighbours() if in_use is None else in_use).get(str(address))
+        if taken:
+            raise ValueError("%s is being used by another device on your network right now (hardware "
+                             "address %s). Choose another number, or take that device off the network "
+                             "first." % (address, taken))
+    return address
+
+
+def fixed_address_commands(wanted="", in_use=None):
+    """GET /api/fixed-address: the commands that give this computer an address that stays put,
+    worked out from its network as it is right now. Changes nothing: the owner runs the commands
+    on the computer itself.
+
+    Returns network_now()'s answer and, when that is available, "wanted" (the address the
+    commands set), "changes" (is it different from the address now), "commands" (to set it) and
+    "undo" (to go back to getting an address from the router). Raises ValueError from
+    wanted_address for an address that won't do.
+
+    The commands are for NetworkManager (`nmcli`), which Raspberry Pi OS 12 and later use. Each
+    finds the connection's name on the computer itself, from the network card, so a name with
+    spaces or punctuation in it needs no care here ("-e no" stops nmcli putting a backslash before
+    a colon in the name). The first only writes the setting; nothing happens until the second
+    brings the connection up again.
+
+    Nothing the owner typed goes into a command as text: the address is built back from the checked
+    address, the card's name has matched NETWORK_CARD, and the rest comes from the routing table.
+
+    The DNS servers written are the ones QuietNet itself sends lookups to, not this computer. A
+    fixed address means the router no longer tells this computer which DNS server to use, so one
+    has to be named; naming the outside servers means the computer can still look names up while
+    QuietNet is stopped, which is when an update has to be downloaded."""
+    now = network_now()
+    if not now["available"]:
+        return now
+    address = wanted_address(wanted, now, in_use)
+    connection = '"$(nmcli -e no -g GENERAL.CONNECTION device show %s)"' % now["interface"]
+    return dict(now, wanted=str(address), changes=str(address) != now["address"], commands=[
+        'sudo nmcli connection modify %s ipv4.method manual ipv4.addresses %s/%d ipv4.gateway %s '
+        'ipv4.dns "%s" ipv4.ignore-auto-dns yes' % (connection, address, now["prefix"], now["gateway"],
+                                                    " ".join(now["dns"])),
+        "sudo nmcli connection up %s" % connection,
+    ], undo=[
+        'sudo nmcli connection modify %s ipv4.method auto ipv4.addresses "" ipv4.gateway "" ipv4.dns "" '
+        'ipv4.ignore-auto-dns no' % connection,
+        "sudo nmcli connection up %s" % connection,
+    ])
+
+
 def scan_targets(local_ip, subnet):
     """Which addresses a network scan knocks on: (the addresses, whether the list was cut short).
 
@@ -7791,6 +7918,12 @@ class Web(BaseHTTPRequestHandler):
         elif url.path == "/api/enforcer":
             self.send_json(dict(ENF.status() if ENF else {"available": False, "reason": "not started", "active": False},
                                 shared=dict(S.shared_left)))
+        elif url.path == "/api/fixed-address":
+            # The commands that give this computer an address that stays put. Nothing is changed.
+            try:
+                self.send_json(fixed_address_commands(qs.get("address", [""])[0]))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
         elif url.path == "/api/controls":
             scope = qs.get("scope", [""])[0]
             if not SCOPE.fullmatch(scope):
