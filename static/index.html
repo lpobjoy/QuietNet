@@ -298,6 +298,11 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 
 .bigcode{display:inline-block;font-family:var(--font-mono);font-size:24px;font-weight:600;letter-spacing:.04em;font-variant-numeric:tabular-nums;
   background:var(--surface-2);color:var(--ink);padding:10px 16px;border-radius:var(--r-md);margin:6px 0 12px;user-select:all;overflow-wrap:anywhere}
+.fixed .meta{margin:0 0 10px}
+.fixed .btn{margin:0 0 16px}
+.fixed .notice{margin:0}
+.cmd{display:block;font-family:var(--font-mono);font-size:var(--fs-small);background:var(--surface-2);color:var(--ink);
+  padding:10px 12px;border-radius:var(--r-md);margin:6px 0 10px;user-select:all;overflow-wrap:anywhere;white-space:pre-wrap}
 details{border-top:1px solid var(--line-2)}
 details:first-of-type{border-top:0}
 summary{min-height:44px;display:flex;align-items:center;justify-content:space-between;font-weight:600;cursor:pointer;list-style:none}
@@ -692,7 +697,8 @@ details li{margin:4px 0}
    The look (theme) comes from the qn_theme cookie, read by the small script before the style sheet; see setTheme(). */
 const S = {tab:'home', device:null, hours:24, filter:'all', search:'', sort:'n', open:new Set(),
            status:null, devices:[], activity:[], activityKey:'', activityMark:'', rules:null,
-           services:[], groups:[], ctl:{}, group:null, svcOpen:false, schedules:[], edit:null, cloud:null};
+           services:[], groups:[], ctl:{}, group:null, svcOpen:false, schedules:[], edit:null, cloud:null,
+           fixed:null, fixedWant:'', fixedError:''};
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num = n => Number(n || 0).toLocaleString();
@@ -1771,6 +1777,52 @@ function cloudCard(){
     <label class="fld">Pairing code<input type="text" id="clCode" placeholder="ABCD-1234"></label>
     <button class="btn primary" data-act="cloudpair">Link this QuietNet</button></div>`;
 }
+// "Give this computer an address that stays put". The commands come from the Pi itself
+// (GET /api/fixed-address), worked out from its network as it is at that moment: the network
+// card, the size of the home network and the router are never typed in or assumed here. S.fixed is
+// the Pi's last good answer, S.fixedWant the address the person asked for ('' = the one it has
+// now) and S.fixedError the Pi's reason when that address won't do; while there is one, no
+// commands are shown at all, so that commands for some other address can't be copied by mistake.
+// Nothing on this card changes anything: the person runs the commands on the Pi. An older QuietNet reached through the relay
+// has no such call, and then there is no card. Every part is escaped.
+function fixedAddressCard(){
+  const f = S.fixed;
+  if(!f) return '';
+  const head = '<h2>Give this computer an address that stays put</h2>';
+  if(!f.available) return `<div class="card fixed">${head}<p class="meta">${esc(f.reason || '')}</p></div>`;
+  const code = lines => (lines || []).map(c => `<code class="cmd">${esc(c)}</code>`).join('');
+  const moves = f.changes
+    ? `The second switches to it, and an SSH session to this computer stops answering: sign in again at <b>${esc(f.wanted)}</b>.`
+    : 'The second switches to it. An SSH session to this computer may pause for a few seconds.';
+  // What follows the button: the Pi's reason when the address won't do, else the commands.
+  const shown = S.fixedError ? `<div class="notice warn" role="alert">${esc(S.fixedError)}</div>` : `
+    <p>To give this computer <b>${esc(f.wanted)}</b>, run these two on it, one after the other:</p>
+    ${code(f.commands)}
+    <p class="meta">The first only saves the setting. ${moves}</p>
+    ${f.changes ? `<p class="meta"><b>Afterwards</b>, everything that names the old number must name the new one: the DNS
+      server set in your router, and any device you set by hand. This page shows the new number within a minute.</p>` : ''}
+    <p class="meta"><b>Choose a number your router will not hand to another device:</b> one it has reserved for this
+      computer, or one outside the range it gives out. Two devices with one number both stop working.</p>
+    <p class="meta">The DNS servers in the first command (${(f.dns || []).map(esc).join(', ')}) are for this computer's own
+      lookups only, so that it can still fetch an update while QuietNet is stopped. Every other device goes on using QuietNet.</p>
+    <p class="meta">The commands are for Raspberry Pi OS 12 (Bookworm) or later, which sets up its network with
+      NetworkManager. If the first one says <b>nmcli</b> can't be found, this computer sets up its network another way
+      and they will not work.</p>
+    <details><summary>To undo it</summary>
+      <p>These put this computer back to taking its address and DNS server from your router:</p>
+      ${code(f.undo)}</details>`;
+  return `<div class="card fixed">${head}
+    <p>Devices are told to use this computer's number for DNS, so it must not change. The surest way is in your router:
+      tell it to always give this computer the same number (often called a "DHCP reservation"). If your router can't,
+      or you want a different number, the commands below set it on this computer itself.</p>
+    <p class="meta">As it is now: this computer is at <b>${esc(f.address)}</b> on its network card <b>${esc(f.interface)}</b>,
+      your home network runs from <b>${esc(f.first)}</b> to <b>${esc(f.last)}</b>, and your router is at <b>${esc(f.gateway)}</b>.
+      QuietNet reads these from this computer afresh each time, so the commands always fit the network it is on.</p>
+    <label class="fld">The address to give it: a whole address, or just its last number (for example 229)
+      <input type="text" id="fxAddr" inputmode="decimal" autocomplete="off" value="${esc(S.fixedWant || f.wanted || f.address)}"></label>
+    <button class="btn" data-act="fixedaddress">Show the commands</button>
+    ${shown}</div>`;
+}
 // The Appearance chooser: last on this page, and reached from the Appearance button in the header.
 function appearanceCard(){
   const now = currentTheme();
@@ -1857,9 +1909,10 @@ function viewSetup(){
     <p><b>What QuietNet can and can't see.</b> It sees <i>which addresses</i> a device contacts (like <i>ads.example.com</i>), not the pages, messages or passwords — those stay private. It can't remove adverts that come from the same address as the real content (YouTube adverts are the well-known example).</p>
     <p><b>Blocks, schedules and the kill switch take a couple of minutes to bite.</b> They stop a device finding addresses, so something already playing — a video, a game in progress — can carry on for a short while. If an app still works long after, look in the device's list for what it's using and block that too.</p>
     <p><b>Devices are recognised by their hardware address</b>, the label of their network card, where QuietNet can see it. If your router gives a device a new number (like 192.168.1.23), its name, group and blocks follow it within a minute or so. They can't follow a device that connects through a Wi-Fi range extender, or a phone that changes its private Wi-Fi address; QuietNet asks you about those on the Devices page. One device that shows as two (a laptop on both cable and Wi-Fi, say) can be merged on its page, and separated again; QuietNet never merges devices by itself. "Reserving" each device's number in your router still helps.</p>
-    <p><b>The number above can change</b> if your router hands this computer a new one. If devices suddenly stop working, come back here and check it. Your router can usually "reserve" the number so it stays put.</p>
+    <p><b>The number above can change</b> if your router hands this computer a new one. If devices suddenly stop working, come back here and check it. Your router can usually "reserve" the number so it stays put; if it can't, see <b>Give this computer an address that stays put</b> below.</p>
     <p class="meta">Everyone in the house should know this is running — it records which services each device talks to. History is kept for 30 days on this computer only.</p>
   </div>
+  ${fixedAddressCard()}
   ${appearanceCard()}`;
 }
 
@@ -1886,6 +1939,18 @@ function softRender(){
 // for answers, and it fetches a device's activity list (the biggest answer) only every 30 seconds.
 // Anything a person does still fetches everything straight away. A refresh still waiting after
 // 30 seconds counts as stuck (a request that never finishes), so the timer goes ahead anyway.
+// Ask the Pi for the fixed-address commands, for the address asked for (S.fixedWant, or the one it
+// has now). A refusal (400) carries the Pi's reason; then the address it has now is asked about, so
+// the card is never left without the network's details. Any other failure means no card.
+async function fetchFixedAddress(){
+  const ask = want => api('/api/fixed-address' + (want ? '?address=' + encodeURIComponent(want) : ''));
+  try{ S.fixed = await ask(S.fixedWant); S.fixedError = ''; }
+  catch(e){
+    if(e.status !== 400){ S.fixed = null; S.fixedError = ''; return; }
+    S.fixedError = e.message;
+    if(!S.fixed || !S.fixed.available) S.fixed = await ask('').catch(() => null);
+  }
+}
 let inFlight = 0, inFlightSince = 0, activityAt = 0;
 const ACTIVITY_EVERY = 30000, STUCK_AFTER = 30000;
 const refreshFree = () => !inFlight || Date.now() - inFlightSince > STUCK_AFTER;
@@ -1900,6 +1965,9 @@ async function refresh(hard, tick){
     if(S.tab === 'schedules' || S.tab === 'rules' || (S.tab === 'home' && S.device) || (S.tab === 'groups' && S.group))
       jobs.push(api('/api/schedules').then(x => S.schedules = x));
     if(S.tab === 'setup') jobs.push(api('/api/cloud').then(x => S.cloud = x).catch(() => {}));
+    // The commands for a fixed address: asked for when the page is opened or the button pressed,
+    // never on the timer. An address that won't do keeps the last good commands and shows why.
+    if(S.tab === 'setup' && !tick) jobs.push(fetchFixedAddress());
     let devices = Promise.resolve();
     if(S.tab === 'home' || S.tab === 'groups' || S.tab === 'schedules'){
       // The Pi lists by device: one entry, so one card, for each. ?all=1 asks for the devices
@@ -2187,6 +2255,7 @@ const actions = {
     await api('/api/cloud', {action:'forget'}).catch(oops); refresh(true);
   },
   async getlist(){ await api('/api/update-list', {}).catch(oops); refresh(true); },
+  async fixedaddress(){ S.fixedWant = $('fxAddr').value.trim().slice(0, 40); refresh(true); },
   async getmakers(){ await api('/api/update-list', {list:'makers'}).catch(oops); refresh(true); },
   async dropmakers(){ await api('/api/remove-list', {list:'makers'}).catch(oops); refresh(true); },
   async getamazon(){ await api('/api/update-list', {list:'amazon'}).catch(oops); refresh(true); },

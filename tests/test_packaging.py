@@ -647,6 +647,83 @@ class DashboardTimeSwitch(unittest.TestCase):
         self.assertIn("if(e.target.id === 'timeSwitch'){ await api('/api/time-switch', {on:e.target.checked})", self.page)
 
 
+class DashboardFixedAddress(unittest.TestCase):
+    """The card "Give this computer an address that stays put" on the Set up a device page.
+    Reads the page's script only; nothing is run in a browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.page = page
+        cls.card = page[page.index("function fixedAddressCard(){"):page.index("// The Appearance chooser: last on this page")]
+        cls.fetch = page[page.index("async function fetchFixedAddress(){"):page.index("let inFlight = 0, inFlightSince = 0")]
+
+    def test_the_card_is_on_the_set_up_page_before_appearance(self):
+        self.assertIn("  ${fixedAddressCard()}\n  ${appearanceCard()}`;", self.page)
+
+    def test_it_says_the_router_is_the_surest_way(self):
+        self.assertIn("The surest way is in your router:", self.card)
+
+    def test_it_shows_the_network_as_the_pi_read_it_and_escapes_every_part(self):
+        self.assertIn("this computer is at <b>${esc(f.address)}</b> on its network card <b>${esc(f.interface)}</b>", self.card)
+        self.assertIn("runs from <b>${esc(f.first)}</b> to <b>${esc(f.last)}</b>, and your router is at <b>${esc(f.gateway)}</b>", self.card)
+
+    def test_it_says_the_details_are_read_afresh_each_time(self):
+        self.assertIn("QuietNet reads these from this computer afresh each time", self.card)
+
+    def test_the_box_takes_a_whole_address_or_its_last_number(self):
+        self.assertIn("a whole address, or just its last number (for example 229)", self.card)
+
+    def test_what_was_typed_goes_back_into_the_box_escaped(self):
+        self.assertIn('id="fxAddr" inputmode="decimal" autocomplete="off" value="${esc(S.fixedWant || f.wanted || f.address)}"', self.card)
+
+    def test_each_command_is_escaped_and_shown_whole(self):
+        self.assertIn('(lines || []).map(c => `<code class="cmd">${esc(c)}</code>`).join(\'\')', self.card)
+
+    def test_a_refused_address_shows_the_reason_and_no_commands(self):
+        self.assertIn('const shown = S.fixedError ? `<div class="notice warn" role="alert">${esc(S.fixedError)}</div>` : `', self.card)
+
+    def test_it_says_a_new_address_ends_the_ssh_session(self):
+        self.assertIn("an SSH session to this computer stops answering: sign in again at <b>${esc(f.wanted)}</b>.", self.card)
+
+    def test_it_says_what_else_must_be_told_the_new_number(self):
+        self.assertIn("everything that names the old number must name the new one", self.card)
+
+    def test_it_warns_against_a_number_the_router_may_hand_out(self):
+        self.assertIn("Choose a number your router will not hand to another device:", self.card)
+
+    def test_it_says_what_the_dns_servers_in_the_command_are_for(self):
+        self.assertIn("are for this computer's own\n      lookups only", self.card)
+        self.assertIn("Every other device goes on using QuietNet.", self.card)
+
+    def test_it_says_which_systems_the_commands_are_for(self):
+        self.assertIn("Raspberry Pi OS 12 (Bookworm) or later", self.card)
+
+    def test_it_gives_the_way_back(self):
+        self.assertIn("<details><summary>To undo it</summary>", self.card)
+        self.assertIn("${code(f.undo)}</details>", self.card)
+
+    def test_where_the_pi_cannot_work_it_out_only_its_reason_is_shown(self):
+        self.assertIn("if(!f.available) return `<div class=\"card fixed\">${head}<p class=\"meta\">${esc(f.reason || '')}</p></div>`;", self.card)
+
+    def test_an_older_quietnet_with_no_such_call_gets_no_card(self):
+        self.assertIn("if(!f) return '';", self.card)
+        self.assertIn("if(e.status !== 400){ S.fixed = null; S.fixedError = ''; return; }", self.fetch)
+
+    def test_the_address_asked_for_is_encoded_into_the_call(self):
+        self.assertIn("api('/api/fixed-address' + (want ? '?address=' + encodeURIComponent(want) : ''))", self.fetch)
+
+    def test_the_commands_are_not_asked_for_on_the_timer(self):
+        self.assertIn("if(S.tab === 'setup' && !tick) jobs.push(fetchFixedAddress());", self.page)
+
+    def test_the_button_asks_again_with_what_was_typed(self):
+        self.assertIn("async fixedaddress(){ S.fixedWant = $('fxAddr').value.trim().slice(0, 40); refresh(true); },", self.page)
+
+    def test_a_command_can_be_wrapped_and_picked_up_whole(self):
+        style = self.page[self.page.index(".cmd{"):self.page.index(".cmd{") + 300]
+        self.assertIn("user-select:all;overflow-wrap:anywhere;white-space:pre-wrap", style)
+
+
 class DashboardContract(unittest.TestCase):
     """The dashboard page is served twice: by the Pi directly, and by the relay, which
     edits it on the way through. These checks protect the things each side relies on."""

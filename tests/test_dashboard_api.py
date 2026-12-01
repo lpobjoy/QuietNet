@@ -1410,5 +1410,298 @@ class Plan6(Base):
         self.assertNotIn("fe80::dead", server.plan6()["servers"])
 
 
+HOME_CARD, HOME_ROUTER, HOME_ADDRESS = "wlan0", "192.168.1.254", "192.168.1.107"
+FIND_NAME = '"$(nmcli -e no -g GENERAL.CONNECTION device show wlan0)"'
+
+
+class HomeNetwork:
+    """A stand-in home network for the fixed-address tests: this computer at 192.168.1.107 on
+    wlan0, the router at 192.168.1.254, 256 addresses. Nothing is read from the real computer.
+    A test changes `self.card`, `self.router`, `self.subnet` or the address to try another."""
+
+    def stand_in_network(self):
+        """Put the stand-ins in place for one test and take them away afterwards."""
+        self.card, self.router = HOME_CARD, HOME_ROUTER
+        self.subnet = server.ipaddress.IPv4Network("192.168.1.0/24")
+        for name, stand_in in (("interface_and_gateway", lambda: (self.card, self.router)),
+                               ("local_subnet", lambda iface: self.subnet)):
+            p = mock.patch.object(server.enforcer, name, stand_in)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(setattr, server.S, "local_ip", server.S.local_ip)
+        server.S.local_ip = HOME_ADDRESS
+
+
+class NetworkAsItIs(HomeNetwork, unittest.TestCase):
+    """What QuietNet reads about this computer's place on the home network (network_now)."""
+
+    def setUp(self):
+        self.stand_in_network()
+
+    def test_it_gives_the_card_the_address_and_the_router(self):
+        now = server.network_now()
+        self.assertEqual((now["available"], now["interface"], now["address"], now["gateway"]),
+                         (True, "wlan0", "192.168.1.107", "192.168.1.254"))
+
+    def test_it_gives_the_size_of_the_home_network(self):
+        now = server.network_now()
+        self.assertEqual((now["network"], now["prefix"]), ("192.168.1.0/24", 24))
+
+    def test_it_gives_the_first_and_last_numbers_a_device_can_have(self):
+        now = server.network_now()
+        self.assertEqual((now["first"], now["last"]), ("192.168.1.1", "192.168.1.254"))
+
+    def test_a_bigger_home_network_is_read_as_it_is(self):
+        self.subnet = server.ipaddress.IPv4Network("192.168.4.0/22")
+        server.S.local_ip, self.router = "192.168.5.20", "192.168.4.1"
+        now = server.network_now()
+        self.assertEqual((now["prefix"], now["first"], now["last"]), (22, "192.168.4.1", "192.168.7.254"))
+
+    def test_the_dns_servers_are_the_ones_quietnet_sends_lookups_to(self):
+        self.assertEqual(server.network_now()["dns"], [host for host, _ in server.UPSTREAMS])
+
+    def test_a_computer_with_no_routing_table_is_told_it_needs_a_pi(self):
+        self.card, self.router = None, None
+        self.assertEqual(server.network_now(), {"available": False, "reason": server.FIXED_NOT_HERE})
+
+    def test_a_card_whose_name_could_run_something_gives_no_commands(self):
+        self.card = "wl0;reboot"
+        self.assertFalse(server.network_now()["available"])
+
+    def test_a_card_name_with_a_space_gives_no_commands(self):
+        self.card = "wlan 0"
+        self.assertFalse(server.network_now()["available"])
+
+    def test_an_ordinary_card_name_with_a_dot_is_accepted(self):
+        self.card = "eth0.10"
+        self.assertTrue(server.network_now()["available"])
+
+    def test_before_this_computer_knows_its_address_it_says_so(self):
+        server.S.local_ip = "127.0.0.1"
+        self.assertEqual(server.network_now(), {"available": False, "reason": server.FIXED_NO_ADDRESS})
+
+    def test_no_size_is_assumed_when_the_card_does_not_say_one(self):
+        self.subnet = None
+        self.assertFalse(server.network_now()["available"])
+
+    def test_a_router_outside_the_cards_network_gives_no_commands(self):
+        self.router = "10.0.0.1"
+        self.assertFalse(server.network_now()["available"])
+
+    def test_an_address_outside_the_cards_network_gives_no_commands(self):
+        server.S.local_ip = "10.0.0.5"
+        self.assertFalse(server.network_now()["available"])
+
+    def test_a_network_too_small_to_hold_a_router_and_a_device_gives_no_commands(self):
+        self.subnet = server.ipaddress.IPv4Network("192.168.1.106/31")
+        self.assertFalse(server.network_now()["available"])
+
+
+class AddressAskedFor(HomeNetwork, unittest.TestCase):
+    """Checking the address the owner asks this computer to have (wanted_address)."""
+
+    def setUp(self):
+        self.stand_in_network()
+        self.now = server.network_now()
+
+    def wanted(self, text, in_use=None):
+        """The checked address for what was typed, as text."""
+        return str(server.wanted_address(text, self.now, in_use or {}))
+
+    def refused(self, text, in_use=None):
+        """The sentence the owner is given when what was typed won't do."""
+        with self.assertRaises(ValueError) as caught:
+            server.wanted_address(text, self.now, in_use or {})
+        return str(caught.exception)
+
+    def test_nothing_typed_means_the_address_it_has_now(self):
+        self.assertEqual(self.wanted(""), "192.168.1.107")
+
+    def test_just_the_last_number_is_enough(self):
+        self.assertEqual(self.wanted("229"), "192.168.1.229")
+
+    def test_a_whole_address_is_taken_as_typed(self):
+        self.assertEqual(self.wanted("192.168.1.229"), "192.168.1.229")
+
+    def test_spaces_round_it_are_ignored(self):
+        self.assertEqual(self.wanted("  229 "), "192.168.1.229")
+
+    def test_a_last_number_too_big_for_an_address_is_refused(self):
+        self.assertIn("not an address QuietNet can use", self.refused("300"))
+
+    def test_words_are_refused(self):
+        self.assertIn("not an address QuietNet can use", self.refused("the kitchen"))
+
+    def test_an_address_with_a_command_after_it_is_refused(self):
+        self.assertIn("not an address QuietNet can use", self.refused("192.168.1.229; reboot"))
+
+    def test_an_ipv6_address_is_refused(self):
+        self.assertIn("not an address QuietNet can use", self.refused("fe80::1"))
+
+    def test_the_refusal_shows_what_an_address_looks_like(self):
+        self.assertIn("Type one like 192.168.1.107, or just its last number.", self.refused("x"))
+
+    def test_only_the_start_of_something_very_long_is_looked_at(self):
+        self.assertIn("not an address QuietNet can use", self.refused("1" * 5000))
+
+    def test_an_address_on_another_network_is_refused_and_the_range_is_given(self):
+        self.assertEqual(self.refused("10.0.0.5"),
+                         "10.0.0.5 is not on your home network, which runs from 192.168.1.1 to 192.168.1.254.")
+
+    def test_the_first_number_of_the_network_is_refused(self):
+        self.assertIn("it is the first number of your home network", self.refused("0"))
+
+    def test_the_last_number_of_the_network_is_refused(self):
+        self.assertIn("it is the last number of your home network", self.refused("192.168.1.255"))
+
+    def test_the_routers_own_address_is_refused(self):
+        self.assertEqual(self.refused("254"), "192.168.1.254 is your router's own address. Choose another.")
+
+    def test_an_address_another_device_is_using_is_refused(self):
+        said = self.refused("229", {"192.168.1.229": "aa:bb:cc:00:11:22"})
+        self.assertIn("192.168.1.229 is being used by another device on your network right now", said)
+
+    def test_the_refusal_names_the_other_devices_hardware_address(self):
+        self.assertIn("aa:bb:cc:00:11:22", self.refused("229", {"192.168.1.229": "aa:bb:cc:00:11:22"}))
+
+    def test_the_address_it_has_now_never_counts_as_taken(self):
+        self.assertEqual(self.wanted("107", {"192.168.1.107": "aa:bb:cc:00:11:22"}), "192.168.1.107")
+
+    def test_with_nothing_given_the_neighbour_table_says_what_is_taken(self):
+        with mock.patch.object(server, "neighbours", lambda: {"192.168.1.229": "aa:bb:cc:00:11:22"}):
+            with self.assertRaises(ValueError):
+                server.wanted_address("229", self.now)
+
+    def test_on_a_bigger_network_one_number_is_not_enough(self):
+        self.subnet = server.ipaddress.IPv4Network("192.168.4.0/22")
+        server.S.local_ip, self.router = "192.168.5.20", "192.168.4.1"
+        self.now = server.network_now()
+        self.assertIn("too big for one number", self.refused("229"))
+
+    def test_on_a_bigger_network_a_whole_address_in_another_part_of_it_is_taken(self):
+        self.subnet = server.ipaddress.IPv4Network("192.168.4.0/22")
+        server.S.local_ip, self.router = "192.168.5.20", "192.168.4.1"
+        self.now = server.network_now()
+        self.assertEqual(self.wanted("192.168.7.9"), "192.168.7.9")
+
+
+class FixedAddressCommands(HomeNetwork, unittest.TestCase):
+    """The commands that give this computer an address that stays put (fixed_address_commands)."""
+
+    def setUp(self):
+        self.stand_in_network()
+
+    def answer(self, text=""):
+        """The answer for what was typed, with nothing else on the network."""
+        return server.fixed_address_commands(text, {})
+
+    def test_the_first_command_sets_the_address_the_router_and_the_dns_servers(self):
+        self.assertEqual(self.answer("229")["commands"][0],
+                         "sudo nmcli connection modify " + FIND_NAME + " ipv4.method manual "
+                         "ipv4.addresses 192.168.1.229/24 ipv4.gateway 192.168.1.254 "
+                         'ipv4.dns "1.1.1.1 8.8.8.8" ipv4.ignore-auto-dns yes')
+
+    def test_the_second_command_switches_to_it(self):
+        self.assertEqual(self.answer("229")["commands"][1], "sudo nmcli connection up " + FIND_NAME)
+
+    def test_there_are_two_commands_to_set_it(self):
+        self.assertEqual(len(self.answer("229")["commands"]), 2)
+
+    def test_the_commands_find_the_connection_from_the_card_in_use(self):
+        self.card = "eth0"
+        for command in self.answer("229")["commands"]:
+            self.assertIn("device show eth0)", command)
+
+    def test_the_size_of_a_bigger_network_goes_into_the_command(self):
+        self.subnet = server.ipaddress.IPv4Network("192.168.4.0/22")
+        server.S.local_ip, self.router = "192.168.5.20", "192.168.4.1"
+        self.assertIn("ipv4.addresses 192.168.6.9/22 ipv4.gateway 192.168.4.1 ",
+                      self.answer("192.168.6.9")["commands"][0])
+
+    def test_the_router_in_the_command_is_the_one_in_use_now(self):
+        self.router = "192.168.1.1"
+        self.assertIn(" ipv4.gateway 192.168.1.1 ", self.answer("229")["commands"][0])
+
+    def test_nothing_typed_gives_commands_for_the_address_it_has_now(self):
+        self.assertIn("ipv4.addresses 192.168.1.107/24", self.answer()["commands"][0])
+
+    def test_the_answer_says_which_address_the_commands_set(self):
+        self.assertEqual(self.answer(" 229 ")["wanted"], "192.168.1.229")
+
+    def test_the_answer_says_when_the_address_would_change(self):
+        self.assertTrue(self.answer("229")["changes"])
+
+    def test_the_answer_says_when_the_address_would_stay_the_same(self):
+        self.assertFalse(self.answer("107")["changes"])
+
+    def test_the_undo_goes_back_to_taking_everything_from_the_router(self):
+        self.assertEqual(self.answer("229")["undo"], [
+            "sudo nmcli connection modify " + FIND_NAME + ' ipv4.method auto ipv4.addresses "" '
+            'ipv4.gateway "" ipv4.dns "" ipv4.ignore-auto-dns no',
+            "sudo nmcli connection up " + FIND_NAME])
+
+    def test_the_answer_carries_the_network_as_it_is(self):
+        out = self.answer("229")
+        self.assertEqual((out["address"], out["interface"], out["first"], out["last"]),
+                         ("192.168.1.107", "wlan0", "192.168.1.1", "192.168.1.254"))
+
+    def test_where_it_cannot_be_worked_out_there_are_no_commands(self):
+        self.card = None
+        out = self.answer("229")
+        self.assertEqual((out["available"], "commands" in out, "undo" in out), (False, False, False))
+
+    def test_an_address_that_will_not_do_gives_no_commands(self):
+        with self.assertRaises(ValueError):
+            self.answer("254")
+
+    def test_no_command_holds_anything_but_expected_characters(self):
+        # Whatever is typed, a command is made only of the checked address, the card's checked
+        # name and QuietNet's own words.
+        for command in self.answer("229")["commands"] + self.answer("229")["undo"]:
+            self.assertRegex(command, r'\A[A-Za-z0-9 ./"$()_-]+\Z')
+
+
+class FixedAddressCall(HomeNetwork, Api):
+    """GET /api/fixed-address over real HTTP."""
+
+    def setUp(self):
+        super().setUp()
+        self.stand_in_network()
+
+    def test_asked_plainly_it_gives_commands_for_the_address_it_has_now(self):
+        status, out = self.get("/api/fixed-address")
+        self.assertEqual((status, out["wanted"], out["changes"]), (200, "192.168.1.107", False))
+
+    def test_asked_for_an_address_it_gives_commands_for_that_one(self):
+        status, out = self.get("/api/fixed-address?address=229")
+        self.assertEqual((status, out["wanted"]), (200, "192.168.1.229"))
+        self.assertIn("ipv4.addresses 192.168.1.229/24", out["commands"][0])
+
+    def test_an_address_that_will_not_do_is_refused_with_the_reason(self):
+        status, out = self.get("/api/fixed-address?address=254")
+        self.assertEqual((status, out), (400, {"error": "192.168.1.254 is your router's own address. Choose another."}))
+
+    def test_an_address_another_device_is_using_is_refused(self):
+        self.neighbours_now = {"192.168.1.229": "aa:bb:cc:00:11:22"}
+        status, out = self.get("/api/fixed-address?address=229")
+        self.assertEqual(status, 400)
+        self.assertIn("is being used by another device", out["error"])
+
+    def test_text_that_is_not_an_address_is_refused(self):
+        status, out = self.get("/api/fixed-address?address=229%3Breboot")
+        self.assertEqual(status, 400)
+        self.assertIn("not an address QuietNet can use", out["error"])
+
+    def test_where_it_cannot_be_worked_out_the_answer_says_why(self):
+        self.card = None
+        self.assertEqual(self.get("/api/fixed-address?address=229"),
+                         (200, {"available": False, "reason": server.FIXED_NOT_HERE}))
+
+    def test_asking_changes_no_setting(self):
+        before = server.read_sql("SELECT key, value FROM settings ORDER BY key")
+        self.get("/api/fixed-address?address=229")
+        self.assertEqual(server.read_sql("SELECT key, value FROM settings ORDER BY key"), before)
+
+
 if __name__ == "__main__":
     unittest.main()

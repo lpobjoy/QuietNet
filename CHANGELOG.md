@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+The commands for a fixed address (30 November):
+- **New: "Give this computer an address that stays put", on the Set up a device page.** Devices are pointed at the Pi's address, so it must not change. Where the router can't reserve it, or you want another address, the card gives two commands to run on the Pi (`GET /api/fixed-address`). The network card, the size of the home network and the router are read from the Pi each time, so the commands fit the network it is on. Type the address you want, or just its last number (229).
+- **The address is checked first.** One that is not on your home network, is the router's, is the network's first or last number, or is in use by another device right now is refused with the reason, and no commands are shown.
+- **QuietNet changes nothing itself.** The commands set the address, the router and, for the Pi's own lookups, the DNS servers QuietNet forwards to (so the Pi can still fetch an update while QuietNet is stopped). The card also gives the two that undo it, and says that a new address ends an SSH session and that the router's DNS setting must then name the new address.
+- For Raspberry Pi OS 12 (Bookworm) or later, which uses NetworkManager. Tried against a real NetworkManager in a container, not yet on a Pi: known issue 107, and manual steps 94 to 96 in `docs/TESTING.md`.
+
 Saying what a device is when it won't say its name (29 November). Found in a real household, where three Echo speakers were listed as "none", "none-2" and "none-3":
 - **Fixed: a device that calls itself "none" was shown under that name.** Echo speakers do, over Bonjour, and a second and third become "none-2" and "none-3". Such a name, with or without the number, now counts as no name, like "unknown" and "localhost".
 - **New: what a device probably is, from the ports it answers on.** Every few hours QuietNet tries each device on a short list of 18 ports that only certain kinds of device answer on, closing each connection the moment it opens and sending nothing. An unnamed card then reads, for example, "Probably an Amazon Echo or Fire device", "Probably a Sonos speaker" or "Probably an iPhone, iPad or Apple headset". It is a description, worded as a guess, never a name, and anything the device said about itself comes first. A description is now shown for a device even when no name was found for it.
