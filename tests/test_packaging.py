@@ -677,8 +677,12 @@ class DashboardConnections(unittest.TestCase):
     def test_it_says_lookups_are_answered_at_each_address(self):
         self.assertIn("It answers lookups at each address", self.notice)
 
-    def test_it_says_to_keep_one_connection(self):
-        self.assertIn("keep one connection\n    and turn the other off", self.notice)
+    def test_it_says_to_fix_each_connection_kept_or_turn_the_other_off(self):
+        self.assertIn("fix the address of each\n    connection you keep", self.notice)
+        self.assertIn("or turn the other off.", self.notice)
+
+    def test_it_says_a_router_can_name_both_fixed_addresses(self):
+        self.assertIn("With both fixed, your router can name one as its first DNS server and the other as its second.", self.notice)
 
 
 class DashboardFixedAddress(unittest.TestCase):
@@ -713,7 +717,7 @@ class DashboardFixedAddress(unittest.TestCase):
         self.assertIn("The commands below are for <b>${esc(f.interface)}</b> only, the\n      connection it is using.", self.card)
 
     def test_with_another_connection_it_says_a_fixed_address_does_not_move_across(self):
-        self.assertIn("An address that is fixed on one connection does not move to the other", self.card)
+        self.assertIn("An address that is fixed on one connection does not move to the other: fix each connection\n      you mean to keep, or turn the other off", self.card)
 
     def test_the_box_takes_a_whole_address_or_its_last_number(self):
         self.assertIn("a whole address, or just its last number (for example 229)", self.card)

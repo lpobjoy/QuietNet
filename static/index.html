@@ -1297,8 +1297,9 @@ function connectionsNotice(){
   return `<div class="notice warn"><b>This computer is joined to your home network more than once:</b>
     ${all.map(connectionWords).join(' and ')}. It answers lookups at each address, and uses the ${esc(all[0].kind)}
     connection for everything else, "Cut live connections" included, so <b>${esc(all[0].address)}</b> is the address these
-    pages show. Point your router and your devices at one address that stays put. When you can, keep one connection
-    and turn the other off: otherwise the address shown here may not be the one you fixed.</div>`;
+    pages show. Point your router and your devices only at an address that stays put: fix the address of each
+    connection you keep (the card on "Set up a device" gives the commands for the one in use), or turn the other off.
+    With both fixed, your router can name one as its first DNS server and the other as its second.</div>`;
 }
 
 /* ---------- Devices that change address, or come back with a new hardware address ---------- */
@@ -1839,8 +1840,8 @@ function fixedAddressCard(){
       QuietNet reads these from this computer afresh each time, so the commands always fit the network it is on.</p>
     ${(f.others || []).length ? `<div class="notice warn">This computer is also joined to your home network
       ${f.others.map(connectionWords).join(' and ')}. The commands below are for <b>${esc(f.interface)}</b> only, the
-      connection it is using. An address that is fixed on one connection does not move to the other, so decide which
-      one to keep, and turn the other off, before you point your router at it.</div>` : ''}
+      connection it is using. An address that is fixed on one connection does not move to the other: fix each connection
+      you mean to keep, or turn the other off, before you point your router at it.</div>` : ''}
     <label class="fld">The address to give it: a whole address, or just its last number (for example 229)
       <input type="text" id="fxAddr" inputmode="decimal" autocomplete="off" value="${esc(S.fixedWant || f.wanted || f.address)}"></label>
     <button class="btn" data-act="fixedaddress">Show the commands</button>
