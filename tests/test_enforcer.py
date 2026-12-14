@@ -1050,6 +1050,220 @@ class Teardown(EnforcerCase):
         self.assertIn((["nft", "delete", "table", "inet", "quietnet"], None), self.commands)    # ...but still tidies
 
 
+WIFI_MAC = "bb:bb:bb:bb:bb:bb"
+
+
+class FollowingTheConnection(EnforcerCase):
+    """The enforcer starts on one network card. When this computer's connection to the home network
+    changes (a cable plugged in beside Wi-Fi, Wi-Fi switched off, a router at a new address), it
+    moves to the connection the system now uses, without a restart."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = enforcer.ipaddress.IPv4Network("192.168.1.0/24")
+        self.e.subnet = self.home
+        # What the system says about its network, which a test changes: the card, the router, the
+        # home network, and each card's hardware address.
+        self.card, self.router, self.net = "eth0", GATEWAY, self.home
+        self.macs = {"eth0": OUR_MAC, "wlan0": WIFI_MAC}
+        for name, fake in (("interface_and_gateway", lambda: (self.card, self.router)),
+                           ("local_subnet", lambda iface: self.net),
+                           ("mac_of_interface", lambda iface: self.macs.get(iface))):
+            p = mock.patch.object(enforcer, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+        self.opened, self.open_fails = [], False
+
+        def open_socket(iface=None):
+            if self.open_fails:
+                raise OSError("no such card")
+            sock = FakeSocket()
+            self.opened.append((iface, sock))
+            return sock
+
+        self.e._open_socket = open_socket
+        self.sysctl["net.ipv4.conf.wlan0.send_redirects"] = "1"
+        p = mock.patch.object(enforcer.threading, "Thread")     # no real listener is started
+        self.thread = p.start()
+        self.addCleanup(p.stop)
+
+    def look(self, times):
+        """Have the enforcer look at its connection this many times; say whether it moved on any."""
+        return any([self.e._follow_network() for _ in range(times)])
+
+    def test_the_same_connection_changes_nothing(self):
+        self.assertFalse(self.look(10))
+        self.assertEqual((self.e.iface, self.opened), ("eth0", []))
+
+    def test_a_new_connection_is_not_moved_to_at_the_first_look(self):
+        self.card = "wlan0"
+        self.assertFalse(self.look(enforcer.Enforcer.MOVE_AFTER_LOOKS - 1))
+        self.assertEqual(self.e.iface, "eth0")
+
+    def test_a_new_connection_seen_three_times_running_is_moved_to(self):
+        self.card = "wlan0"
+        self.assertTrue(self.look(3))
+        self.assertEqual((self.e.iface, self.e.our_mac), ("wlan0", WIFI_MAC))
+
+    def test_the_status_names_the_card_in_use(self):
+        self.assertEqual(self.e.status()["interface"], "eth0")
+        self.card = "wlan0"
+        self.look(3)
+        self.assertEqual(self.e.status()["interface"], "wlan0")
+
+    def test_a_connection_that_flickers_and_comes_back_is_not_moved_to(self):
+        for _ in range(4):                       # two looks at Wi-Fi, then the cable again, over and over
+            self.card = "wlan0"
+            self.look(2)
+            self.card = "eth0"
+            self.look(1)
+        self.assertEqual((self.e.iface, self.opened), ("eth0", []))
+
+    def test_a_network_that_has_gone_is_never_moved_to(self):
+        self.card, self.router = None, None
+        self.assertFalse(self.look(10))
+        self.assertEqual((self.e.iface, self.e.gateway_ip, self.e.our_mac), ("eth0", GATEWAY, OUR_MAC))
+
+    def test_a_card_with_no_hardware_address_is_never_moved_to(self):
+        self.card = "wlan9"                      # the route names it, but nothing is known about it
+        self.assertFalse(self.look(10))
+        self.assertEqual(self.e.iface, "eth0")
+
+    def test_a_router_at_a_new_address_is_followed(self):
+        self.router = "192.168.1.1"
+        self.assertTrue(self.look(3))
+        self.assertEqual((self.e.iface, self.e.gateway_ip), ("eth0", "192.168.1.1"))
+
+    def test_a_new_home_network_is_followed(self):
+        self.net, self.router = enforcer.ipaddress.IPv4Network("10.0.0.0/24"), "10.0.0.1"
+        self.look(3)
+        self.assertEqual(self.e.subnet, self.net)
+
+    def test_the_new_card_is_the_one_opened_and_the_old_socket_is_closed(self):
+        self.card = "wlan0"
+        self.look(3)
+        self.assertEqual([iface for iface, _ in self.opened], ["wlan0"])
+        self.assertTrue(self.sock.closed)
+        self.assertIs(self.e._sock, self.opened[0][1])
+
+    def test_after_a_move_a_device_is_steered_to_the_new_cards_hardware_address(self):
+        self.plan = {KID: {"off": False, "ips": {"203.0.113.5"}}}
+        self.card = "wlan0"
+        self.look(3)
+        self.e._tick()
+        self.assertEqual([claims(f) for f in self.opened[0][1].frames], [(KID_MAC, GATEWAY, WIFI_MAC)])
+
+    def test_a_steered_device_is_not_handed_back_to_the_router_by_a_move(self):
+        self.plan = {KID: {"off": False, "ips": {"203.0.113.5"}}}
+        self.e._tick()
+        self.card = "wlan0"
+        self.look(3)
+        self.e._tick()
+        every = self.sock.frames + self.opened[0][1].frames
+        self.assertNotIn((KID_MAC, GATEWAY, GATEWAY_MAC), [claims(f) for f in every])
+        self.assertEqual(self.e._spoofed, {KID: KID_MAC})
+
+    def test_a_device_off_the_new_home_network_is_handed_back(self):
+        self.plan = {KID: {"off": False, "ips": {"203.0.113.5"}}}
+        self.e._tick()
+        self.net, self.router = enforcer.ipaddress.IPv4Network("10.0.0.0/24"), "10.0.0.1"
+        self.hosts["10.0.0.1"] = GATEWAY_MAC
+        self.look(3)
+        self.e._tick()
+        self.assertEqual(self.e._spoofed, {})
+
+    def test_after_a_move_redirect_hints_are_switched_off_on_the_new_card(self):
+        self.plan = {KID: {"off": False, "ips": {"203.0.113.5"}}}
+        self.card = "wlan0"
+        self.look(3)
+        self.e._tick()
+        self.assertEqual(self.sysctl["net.ipv4.conf.wlan0.send_redirects"], "0")
+
+    def test_the_old_cards_setting_is_put_back_when_nobody_is_steered_any_more(self):
+        self.plan = {KID: {"off": False, "ips": {"203.0.113.5"}}}
+        self.e._tick()
+        self.card = "wlan0"
+        self.look(3)
+        self.e._tick()
+        self.plan = {}
+        self.e._tick()
+        self.assertEqual((self.sysctl["net.ipv4.conf.eth0.send_redirects"],
+                          self.sysctl["net.ipv4.conf.wlan0.send_redirects"]), ("1", "1"))
+
+    def test_the_check_for_another_firewall_is_made_afresh_after_a_move(self):
+        self.e._fw_checked = enforcer.time.time()
+        self.card = "wlan0"
+        self.look(3)
+        self.assertEqual(self.e._fw_checked, 0.0)
+
+    def test_a_new_listener_for_devices_questions_is_started_on_the_new_card(self):
+        self.card = "wlan0"
+        self.look(3)
+        self.thread.assert_called_once_with(target=self.e._answer_questions, daemon=True)
+        self.thread.return_value.start.assert_called_once_with()
+
+    def test_the_move_is_written_to_the_log_in_plain_words(self):
+        self.card = "wlan0"
+        self.look(3)
+        self.assertIn("the enforcer moved from eth0 to wlan0 (router 192.168.1.254).", self.log[-1])
+
+    def test_a_card_that_cannot_be_opened_leaves_everything_as_it_was(self):
+        self.card, self.open_fails = "wlan0", True
+        self.assertFalse(self.look(3))
+        self.assertEqual((self.e.iface, self.e.our_mac, self.e._sock, self.sock.closed),
+                         ("eth0", OUR_MAC, self.sock, False))
+        self.assertIn("Could not move the enforcer to wlan0", self.log[-1])
+
+    def test_a_card_that_could_not_be_opened_is_tried_again(self):
+        self.card, self.open_fails = "wlan0", True
+        self.look(3)
+        self.open_fails = False
+        self.assertTrue(self.look(3))
+        self.assertEqual(self.e.iface, "wlan0")
+
+    def test_the_old_listener_ends_once_the_enforcer_has_moved(self):
+        new = FakeSocket()
+
+        class Heard(FakeSocket):
+            """A socket that hears nothing once, by which time the enforcer has moved on."""
+            calls = 0
+
+            def settimeout(sock, _):
+                pass
+
+            def recv(sock, _n):
+                Heard.calls += 1
+                if Heard.calls > 1:
+                    raise AssertionError("the old listener went on listening after the move")
+                self.e._sock = new
+                raise socket.timeout()
+
+        self.e._sock = Heard()
+        self.e._answer_questions()
+        self.assertEqual(Heard.calls, 1)
+
+    def test_every_tick_of_the_loop_looks_at_the_connection(self):
+        looks = []
+        self.e._follow_network = lambda: looks.append(1)
+        self.e._tick = lambda: (self.e._stop.set(), self.e._wake.set())    # one tick, then stop at once
+        self.e._wake.set()
+        self.e._run()
+        self.assertEqual(looks, [1])
+
+    def test_a_fault_while_looking_does_not_stop_the_tick(self):
+        ticks = []
+
+        def broken():
+            raise RuntimeError("no table")
+
+        self.e._follow_network = broken
+        self.e._tick = lambda: (ticks.append(1), self.e._stop.set(), self.e._wake.set())
+        self.e._wake.set()
+        self.e._run()
+        self.assertEqual(ticks, [1])
+        self.assertIn("Could not check this computer's connection: no table", self.log)
+
+
 class Availability(unittest.TestCase):
     def make(self, linux=True, root=True, route=("eth0", GATEWAY), mac=OUR_MAC, tools=("nft",)):
         with mock.patch.object(enforcer, "IS_LINUX", linux), \
@@ -1065,7 +1279,8 @@ class Availability(unittest.TestCase):
         e = self.make()
         self.assertTrue(e.available())
         self.assertEqual(e.status(), {"available": True, "reason": "", "problem": "", "problems": {},
-                                      "active": False, "backend": "nft", "gateway": GATEWAY, "dns_redirect": False,
+                                      "active": False, "backend": "nft", "gateway": GATEWAY, "interface": "eth0",
+                                      "dns_redirect": False,
                                       "firewall": None, "ipv6_steering": {"offered": False}})
 
     def test_off_on_a_mac_with_a_plain_explanation(self):
@@ -1116,6 +1331,86 @@ class SystemFacts(unittest.TestCase):
         with mock.patch.object(enforcer, "open", mock.Mock(side_effect=OSError), create=True):
             self.assertEqual(enforcer.interface_and_gateway(), (None, None))
             self.assertIsNone(enforcer.mac_of_interface("eth0"))
+
+    # A Pi joined by cable (metric 100) and Wi-Fi (metric 600), with Docker's own network beside them.
+    # Wi-Fi is listed first on purpose: the order must not decide.
+    TWICE = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+             "wlan0\t00000000\tFE01A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+             "eth0\t00000000\tFE01A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+             "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+             "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+             "wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n"
+             "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n")
+    HOME = enforcer.ipaddress.IPv4Network("192.168.1.0/24")
+
+    def routes(self, text):
+        """Stand this routing table in for the real one, for one test."""
+        p = mock.patch.object(enforcer, "open", mock.mock_open(read_data=text), create=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_with_two_default_routes_the_one_the_system_sends_by_is_used(self):
+        self.routes(self.TWICE)
+        self.assertEqual(enforcer.interface_and_gateway(), ("eth0", "192.168.1.254"))
+
+    def test_two_default_routes_that_rank_the_same_keep_the_first(self):
+        self.routes(self.TWICE.replace("\t600\t", "\t100\t"))
+        self.assertEqual(enforcer.interface_and_gateway()[0], "wlan0")
+
+    def test_a_default_route_with_no_readable_rank_still_counts(self):
+        self.routes("Iface\tDestination\tGateway\n" "eth0\t00000000\tFE01A8C0\n")
+        self.assertEqual(enforcer.interface_and_gateway(), ("eth0", "192.168.1.254"))
+
+    def test_both_cards_joined_to_the_home_network_are_named(self):
+        self.routes(self.TWICE)
+        self.assertEqual(sorted(enforcer.cards_on(self.HOME)), ["eth0", "wlan0"])
+
+    def test_a_card_listed_twice_is_named_once(self):
+        self.routes(self.TWICE)
+        self.assertEqual(enforcer.cards_on(self.HOME).count("eth0"), 1)
+
+    def test_a_card_on_another_network_is_not_named(self):
+        self.routes(self.TWICE)
+        self.assertNotIn("docker0", enforcer.cards_on(self.HOME))
+
+    def test_one_card_on_the_home_network_is_the_ordinary_case(self):
+        self.routes(self.ROUTES)
+        self.assertEqual(enforcer.cards_on(self.HOME), ["eth0"])
+
+    def test_no_home_network_means_no_cards(self):
+        self.routes(self.TWICE)
+        self.assertEqual(enforcer.cards_on(None), [])
+
+    def test_a_missing_routing_table_means_no_cards(self):
+        with mock.patch.object(enforcer, "open", mock.Mock(side_effect=OSError), create=True):
+            self.assertEqual(enforcer.cards_on(self.HOME), [])
+
+    def test_a_cards_address_is_asked_of_the_system(self):
+        asked = []
+
+        def ioctl(fd, request, packed):
+            asked.append((request, packed[:16].rstrip(b"\0")))
+            return b"\0" * 20 + socket.inet_aton("192.168.1.226") + b"\0" * 232
+
+        fake = mock.Mock(ioctl=ioctl)
+        with mock.patch.dict(sys.modules, {"fcntl": fake}), \
+                mock.patch.object(enforcer.socket, "socket", mock.MagicMock()):
+            self.assertEqual(enforcer.address_of_interface("wlan0"), "192.168.1.226")
+        self.assertEqual(asked, [(enforcer.SIOCGIFADDR, b"wlan0")])
+
+    def test_a_card_with_no_address_gives_none(self):
+        fake = mock.Mock(ioctl=mock.Mock(side_effect=OSError(99, "Cannot assign requested address")))
+        with mock.patch.dict(sys.modules, {"fcntl": fake}), \
+                mock.patch.object(enforcer.socket, "socket", mock.MagicMock()):
+            self.assertIsNone(enforcer.address_of_interface("wlan0"))
+
+    def test_a_card_with_a_wireless_folder_is_wifi(self):
+        with mock.patch.object(enforcer.os.path, "isdir", lambda path: path == "/sys/class/net/wlan0/wireless"):
+            self.assertEqual(enforcer.card_kind("wlan0"), "Wi-Fi")
+
+    def test_any_other_card_is_taken_to_be_a_cable(self):
+        with mock.patch.object(enforcer.os.path, "isdir", lambda path: False):
+            self.assertEqual(enforcer.card_kind("eth0"), "cable")
 
     def test_hardware_addresses_become_six_bytes(self):
         self.assertEqual(enforcer.mac_to_bytes("AA:bb:0c:0D:1e:ff"), bytes.fromhex("aabb0c0d1eff"))

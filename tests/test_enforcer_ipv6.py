@@ -652,6 +652,40 @@ class ListenerSockets(unittest.TestCase):
         s.listen(stop)
         self.assertTrue(pkt.closed and join.closed)
 
+    def test_when_the_enforcer_moves_to_another_card_the_listener_moves_too(self):
+        s, sent = steerer()
+        s.steer()
+        stop = OnceStop()
+        first = FakeSock([], then=lambda: setattr(s, "iface", "eth0"))    # the move happens while it listens
+        second = FakeSock([], then=stop.set)
+        packet_sockets = [first, second]
+        self.patch((enforcer, "AF_PACKET"), 17)
+        self.patch((enforcer.socket, "socket"), lambda family, *a: packet_sockets.pop(0) if family == 17 else FakeSock())
+        self.patch((enforcer.socket, "if_nametoindex"), lambda n: 7)
+        s.listen(stop)
+        self.assertTrue(first.closed)
+        self.assertEqual((first.bound, second.bound), (("wlan0", enforcer.ETH_IPV6), ("eth0", enforcer.ETH_IPV6)))
+
+    def test_on_the_same_card_the_listener_keeps_its_socket(self):
+        opened = []
+        s, sent = steerer()
+        s.steer()
+        stop = OnceStop()
+        rounds = []
+        pkt = FakeSock([], then=lambda: rounds.append(1) if not rounds else stop.set())   # two rounds, then stop
+
+        def new_socket(family, *a):
+            if family == 17:
+                opened.append(1)
+                return pkt
+            return FakeSock()
+
+        self.patch((enforcer, "AF_PACKET"), 17)
+        self.patch((enforcer.socket, "socket"), new_socket)
+        self.patch((enforcer.socket, "if_nametoindex"), lambda n: 7)
+        s.listen(stop)
+        self.assertEqual(opened, [1])
+
     def test_the_listener_holds_no_socket_while_the_setting_is_off(self):
         opened = []
         self.patch((enforcer, "AF_PACKET"), 17)
