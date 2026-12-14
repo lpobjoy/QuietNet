@@ -6918,10 +6918,35 @@ FIXED_NO_ADDRESS = "This computer has no address on your home network yet. Try a
 FIXED_NOT_ADDRESS = ("That is not an address QuietNet can use. Type one like %s, or just its last number.")
 
 
+def home_connections():
+    """Every way this computer is joined to the home network right now, the one in use first:
+    [{"card", "kind" ('cable' or 'Wi-Fi'), "address", "used"}]. One entry is the ordinary case.
+    Two means it is joined twice, usually because a cable was plugged in while Wi-Fi stayed on:
+    the system then sends by one of them (lowest metric; "used"), which is the address QuietNet
+    reports as its own, while lookups are still answered at both. [] where it can't be read (not
+    Linux, or no network yet).
+
+    Read afresh each time from the routing table and the cards themselves (enforcer.cards_on,
+    enforcer.address_of_interface); nothing is sent. A card whose name QuietNet would not put in a
+    command, or whose address can't be read, is left out rather than shown half-known."""
+    iface, _ = enforcer.interface_and_gateway()
+    subnet = enforcer.local_subnet(iface) if iface else None
+    found = []
+    for card in enforcer.cards_on(subnet):
+        address = enforcer.address_of_interface(card)
+        if address and NETWORK_CARD.fullmatch(card):
+            found.append({"card": card, "kind": enforcer.card_kind(card), "address": address,
+                          "used": card == iface})
+    return sorted(found, key=lambda c: not c["used"])
+
+
 def network_now():
     """How this computer is joined to the home network right now, read afresh each time:
     {"available": True, "interface", "address", "prefix", "network", "first", "last", "gateway",
-    "dns"}, or {"available": False, "reason": a plain sentence} when it can't be worked out.
+    "dns", "kind", "others"}, or {"available": False, "reason": a plain sentence} when it can't
+    be worked out. "kind" is 'cable' or 'Wi-Fi' for the card in use, and "others" lists this
+    computer's other connections to the same network, if it has any (see home_connections): the
+    commands are for the card in use only, and the owner is told which that is.
 
     The network card and the router come from the routing table and the size of the home network
     from the card's own route (enforcer.interface_and_gateway, enforcer.local_subnet), so nothing
@@ -6948,7 +6973,8 @@ def network_now():
     return {"available": True, "interface": iface, "address": str(me), "prefix": subnet.prefixlen,
             "network": str(subnet), "first": str(subnet.network_address + 1),
             "last": str(subnet.broadcast_address - 1), "gateway": str(router),
-            "dns": [host for host, _ in UPSTREAMS]}
+            "dns": [host for host, _ in UPSTREAMS], "kind": enforcer.card_kind(iface),
+            "others": [c for c in home_connections() if not c["used"]]}
 
 
 def wanted_address(text, now, in_use=None):
@@ -6959,8 +6985,10 @@ def wanted_address(text, now, in_use=None):
 
     Raises ValueError, with a sentence for the owner, for anything that would not work or would
     break something: not an address, not on the home network, the network's first or last number
-    (no device can have those), the router's own address, or an address another device is using
-    right now (`in_use`: {address: hardware address}, the neighbour table unless given)."""
+    (no device can have those), the router's own address, the address this computer already has
+    on another of its connections (it is not in the neighbour table, and two cards with one
+    address both stop working), or an address another device is using right now (`in_use`:
+    {address: hardware address}, the neighbour table unless given)."""
     text = (text or "").strip()[:ADDRESS_LONGEST]
     subnet = ipaddress.IPv4Network(now["network"])
     if not text:
@@ -6984,6 +7012,11 @@ def wanted_address(text, now, in_use=None):
                              now["first"], now["last"]))
     if str(address) == now["gateway"]:
         raise ValueError("%s is your router's own address. Choose another." % address)
+    for other in now.get("others") or ():
+        if str(address) == other.get("address"):
+            raise ValueError("%s is the address this computer already has on its %s connection (%s). Two "
+                             "connections can't share one address: turn that connection off first, or "
+                             "choose another number." % (address, other.get("kind"), other.get("card")))
     if str(address) != now["address"]:
         taken = (neighbours() if in_use is None else in_use).get(str(address))
         if taken:
@@ -7150,6 +7183,9 @@ def api_status():
         "enforcer": dict(ENF.status() if ENF else {"available": False, "reason": "", "active": False},
                          shared=dict(S.shared_left)),
         "ipv6": ipv6_dns_view(now),
+        # Every connection this computer has to the home network; more than one is shown as a
+        # notice on the home page (see home_connections).
+        "connections": home_connections(),
         "dns_announce": AN.status() if AN else None,
         "new_device_group": S.new_device_group,
         "device_notices": list(S.device_notices),

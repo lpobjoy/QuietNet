@@ -554,14 +554,26 @@ def _hex_ip(text):
 
 
 def interface_and_gateway():
-    """Return (interface, gateway_ip) from the Linux routing table, or (None, None)."""
+    """Return (interface, gateway_ip) from the Linux routing table, or (None, None).
+
+    A machine joined to the home network twice (a cable and Wi-Fi) has two default routes. The one
+    with the lowest "metric" is the one the system itself sends by, so that is the one returned
+    (the first listed, when two are equal or a metric can't be read): the enforcer, the network
+    scan and this computer's own address (found by asking the system) must all mean the same
+    connection."""
+    best = None
     try:
         for c in _routes():
-            if len(c) >= 3 and c[1] == "00000000":          # the default route
-                return c[0], _hex_ip(c[2])
+            if len(c) >= 3 and c[1] == "00000000":          # a default route
+                try:
+                    metric = int(c[6])
+                except (IndexError, ValueError):
+                    metric = 0
+                if best is None or metric < best[0]:
+                    best = (metric, c[0], _hex_ip(c[2]))
     except ValueError:
         pass
-    return None, None
+    return (best[1], best[2]) if best else (None, None)
 
 
 def local_subnet(iface):
@@ -582,6 +594,48 @@ def mac_of_interface(iface):
             return f.read().strip()
     except OSError:
         return None
+
+
+def cards_on(subnet):
+    """The names of this machine's network cards that are joined directly to this home network
+    (each has its own route to it), in the routing table's order, each once. Two names mean the
+    machine is on the network twice, usually by cable and by Wi-Fi. [] when the table can't be
+    read or there is no network to look for. Docker's own cards are on other networks, so they
+    never appear."""
+    cards = []
+    if subnet is None:
+        return cards
+    try:
+        for c in _routes():
+            if len(c) >= 8 and c[2] == "00000000" and c[7] != "00000000" and c[0] not in cards and \
+                    ipaddress.IPv4Network("%s/%s" % (_hex_ip(c[1]), _hex_ip(c[7])), strict=False) == subnet:
+                cards.append(c[0])
+    except ValueError:
+        pass
+    return cards
+
+
+SIOCGIFADDR = 0x8915        # Linux: "what is this network card's IPv4 address?"
+
+
+def address_of_interface(iface):
+    """The IPv4 address one of this machine's network cards has now, or None. The system is asked
+    directly (nothing is sent on the network), because the routing table gives a card's network
+    but not its own address on it."""
+    try:
+        import fcntl                      # not on every system, and only needed here
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            answer = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", str(iface).encode()[:15]))
+        return socket.inet_ntoa(answer[20:24])
+    except (ImportError, OSError, ValueError, TypeError):
+        return None
+
+
+def card_kind(iface):
+    """'Wi-Fi' or 'cable', for telling the owner which of this machine's connections is meant.
+    Linux lists a wireless card with a folder called "wireless"; anything else is taken to be a
+    cable."""
+    return "Wi-Fi" if os.path.isdir("/sys/class/net/%s/wireless" % iface) else "cable"
 
 
 def _proc_path(key):
@@ -1037,6 +1091,7 @@ class IPv6Steerer:
         self._stop = stop
         pkt = join = None
         joined = None
+        card = None                       # the network card the sockets were opened on
         try:
             while not stop.is_set():
                 want = self.enabled or self._steered
@@ -1044,7 +1099,12 @@ class IPv6Steerer:
                     pkt, join, joined = self._close_listener(pkt, join)
                     stop.wait(1)
                     continue
+                if pkt is not None and card != self.iface:
+                    # The enforcer has moved to another network card (Enforcer._move_to): the checks
+                    # now arrive there, so listen there. The sockets are opened again just below.
+                    pkt, join, joined = self._close_listener(pkt, join)
                 if pkt is None:
+                    card = self.iface
                     pkt, join = self.open_listener()
                     joined = None
                     if pkt is None:
@@ -1144,6 +1204,7 @@ class Enforcer:
         self._v6_problem = ""          # a whole-feature IPv6 problem to show (forwarding on, nft missing)
         self._v6_load_failed = False   # the nft load with the ip6 chain was rejected, so stop claiming
         self._hosts = {}               # the neighbour table the last IPv4 tick read, reused by IPv6 steering
+        self._network_seen = (None, 0)  # a different connection seen, and for how many looks in a row
 
     # -- availability -------------------------------------------------------
 
@@ -1170,12 +1231,13 @@ class Enforcer:
 
     def status(self):
         """What the dashboard needs to know: available, why not, any problem stopping all steering,
-        problems with particular devices, active, tool and router, and whether a steered device's
+        problems with particular devices, active, tool, router and the network card in use
+        ("interface", which follows this machine's connection: see _follow_network), and whether a steered device's
         lookups sent to another DNS server are redirected to QuietNet ("dns_redirect"; only the
         nft tool does this, see iptables_rules)."""
         return {"available": self.available(), "reason": self.reason, "problem": self.problem,
                 "problems": dict(self.device_problems), "active": self._active,
-                "backend": self.backend, "gateway": self.gateway_ip,
+                "backend": self.backend, "gateway": self.gateway_ip, "interface": self.iface,
                 "dns_redirect": self.backend == "nft" and self.dns_port is not None,
                 "firewall": self.firewall_fix(), "ipv6_steering": self.ipv6_status()}
 
@@ -1236,11 +1298,89 @@ class Enforcer:
                 self._thread.start()
                 return
 
-    def _open_socket(self):
-        """Open the raw socket used to send and hear ARP frames. Needs admin rights or NET_RAW."""
+    def _open_socket(self, iface=None):
+        """Open the raw socket used to send and hear ARP frames, on the network card in use or the
+        one named. Needs admin rights or NET_RAW."""
         s = socket.socket(AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_ARP))
-        s.bind((self.iface, ETH_ARP))
+        try:
+            s.bind((iface or self.iface, ETH_ARP))
+        except OSError:
+            s.close()
+            raise
         return s
+
+    # -- following this machine's connection -----------------------------------
+
+    MOVE_AFTER_LOOKS = 3         # looks in a row (one each tick) that must agree before moving
+
+    def _network_now(self):
+        """This machine's home network as it is right now: (network card, the router's address, the
+        home network, the card's hardware address). Any of them is None while it can't be read."""
+        iface, gateway = interface_and_gateway()
+        return (iface, gateway, local_subnet(iface) if iface else None,
+                mac_of_interface(iface) if iface else None)
+
+    def _follow_network(self):
+        """Notice that this machine's connection to the home network is not the one the enforcer
+        started on, and move to it. Returns True when it moved.
+
+        The connection is chosen once, at start. But a cable plugged in beside Wi-Fi, Wi-Fi switched
+        off, or a router at a new address all change which network card the system sends by, and
+        an enforcer left on the old card steers devices to a card their traffic may no longer be
+        passed on from. So every tick reads the routing table again (two small files; nothing is
+        sent).
+
+        It moves only when a whole, different answer has been read MOVE_AFTER_LOOKS times running:
+        while an address is being changed the route can pass to the other card for a second or two
+        and back. A network that has gone (no card, no router) is never moved to: everything is kept
+        as it was, since it will very likely come back."""
+        now = self._network_now()
+        if now == (self.iface, self.gateway_ip, self.subnet, self.our_mac) or not (now[0] and now[1] and now[3]):
+            self._network_seen = (None, 0)
+            return False
+        seen, looks = self._network_seen
+        looks = looks + 1 if seen == now else 1
+        self._network_seen = (now, looks)
+        if looks < self.MOVE_AFTER_LOOKS:
+            return False
+        self._network_seen = (None, 0)
+        return self._move_to(now)
+
+    def _move_to(self, now):
+        """Start using another connection: `now` is what _network_now read. Returns False, with
+        everything left as it was, if the new card can't be opened (it is tried again after the
+        next few looks).
+
+        Nobody is handed back to the router first. Devices already steered stay listed, and the
+        tick that follows tells each one "the router is at" this card's hardware address, exactly
+        as every tick does, so they pass straight from the old card to the new one with their
+        rules in force throughout. A device that is no longer on the home network this card is
+        joined to drops out of the plan on that tick and is handed back then. The firewall rules
+        name no card, so they stay loaded; the check for another firewall in the way does name
+        one, so it is made afresh."""
+        iface, gateway, subnet, mac = now
+        try:
+            new_sock = self._open_socket(iface)
+        except OSError as e:
+            self.log("Could not move the enforcer to %s: %s" % (iface, e))
+            return False
+        with self._lock:
+            was, old_sock = self.iface, self._sock
+            self.iface, self.gateway_ip, self.subnet, self.our_mac = iface, gateway, subnet, mac
+            self._sock = new_sock
+            self._hosts = {}
+            self._fw_checked = 0.0
+            self.reason = self._why_unavailable()
+        if old_sock is not None:
+            try:
+                old_sock.close()              # the thread listening on it ends, and a new one is started
+            except OSError:
+                pass
+        threading.Thread(target=self._answer_questions, daemon=True).start()
+        self.log("This computer's connection to your home network changed, so the enforcer moved from %s to %s "
+                 "(router %s)." % (was, iface, gateway))
+        self._wake.set()                      # steer again at once, from the new card
+        return True
 
     def _send_frame(self, frame):
         """Put one whole Ethernet frame on the wire through the raw socket (used by IPv6 steering).
@@ -1265,6 +1405,10 @@ class Enforcer:
                 self._wake.clear()
                 if self._stop.is_set():
                     break
+                try:
+                    self._follow_network()        # first, so this tick steers from the card now in use
+                except Exception as e:
+                    self.log("Could not check this computer's connection: %s" % e)
                 if self._v6:
                     try:
                         self._tick_v6()           # before _tick, so its DNS redirect loads this tick
@@ -1555,7 +1699,9 @@ class Enforcer:
             sock.settimeout(1)
         except (OSError, AttributeError):
             return
-        while not self._stop.is_set():
+        # Until asked to stop, or until the enforcer moves to another network card: it then has a
+        # new socket and starts a new listener on it (_move_to), and this one must not go on.
+        while not self._stop.is_set() and self._sock is sock:
             try:
                 frame = sock.recv(128)
             except socket.timeout:

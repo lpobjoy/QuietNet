@@ -169,6 +169,17 @@ Three additions to device names, after a household's three Echo speakers showed 
 - **The register is not QuietNet's and is not shipped.** It is fetched from the IEEE's site when the owner asks, and stays on the Pi; about 4 MB to download, about 40,000 names in memory. There is no automatic refresh. If the IEEE moves the file or changes its layout the download fails with a message and the old register is kept.
 - **Through the relay the register's card and the makers appear only once the relay has been redeployed,** since the relay serves its own copy of the page.
 
+### 108. Following a change of connection: tried on a real kernel, not on a Pi (14 December)
+
+The enforcer now moves to the network card the Pi is using when that changes (a cable plugged in beside Wi-Fi, Wi-Fi switched off), and the home page says when the Pi is joined to the home network twice.
+
+- **Tried against a real Linux kernel, but not on a Pi and not with a steered device.** In a container, a second card was joined to the same network and the default route moved to it: the enforcer moved in about five seconds, its raw socket was bound to the new card, a route that passed back for a second moved nothing, and when the second card was removed it moved back. What a real phone or TV does when the claim "the router is here" starts coming from another hardware address has only been run against stand-ins. Manual steps 97 to 99 in [Testing](TESTING.md).
+- **The installer's `quietnet-forward` rule still names the old card.** It lets through traffic that comes in on the Pi's connection and goes back out on it, and works out which card that is when the service starts. After a move, Docker's firewall may drop passed-on traffic on the new card. The enforcer checks for exactly that and then refuses to steer rather than cut a device off, and the home page gives the command; `sudo systemctl restart quietnet-forward` (or restarting the Pi) makes the installer's rule name the new card.
+- **For about five seconds after the change a steered device is still told the old card.** If the old card has gone (the cable pulled out), that device's traffic goes nowhere until the move, then recovers by itself.
+- **Two connections at once need both addresses fixed.** Lookups are answered at both addresses, but the address the pages show, and the one "Cut live connections" works from, is the one the system prefers (the cable), which may be the one the router lends and can change. The notice says to fix the address of each connection kept, or turn the other off. QuietNet cannot tell from inside its container whether an address is fixed or lent, so the notice shows either way, and it does not switch a connection off itself. The fixed-address card gives commands for the connection in use only; the other is fixed by running the same commands with its card's name.
+- **A card is called a cable unless Linux lists it as wireless.** A USB phone tether or a bridge would be called a cable.
+- **Through the relay the notice appears only once the relay has been redeployed,** since the relay serves its own copy of the page.
+
 ### 107. The commands for a fixed address: never run on a real Pi, and for NetworkManager only (30 November)
 
 The Set up a device page now gives two commands that fix the Pi's address and DNS servers, worked out from the Pi's network as it is.
@@ -420,6 +431,17 @@ The Python security fixes published during 2026 were checked against the modules
 This check used the published release notes. It is not a scan of the built image, which needs a tool such as `docker scout` or `trivy` run against the image itself.
 
 ## Fixed
+
+### Found in a real household: a Pi on cable and Wi-Fi at once (14 December)
+
+A cable was plugged into a Pi that was on Wi-Fi with a fixed address. QuietNet then reported the cable's address, lent by the router, as its own, while the log still read "Enforcer ready on wlan0". What stays open is known issue 108.
+
+| Problem | What was done |
+| --- | --- |
+| **The enforcer stayed on the network card it started on.** It read its card, router and hardware address once, at start. When the system began sending by another card, devices went on being told the router was at the old card until QuietNet was restarted | Every tick reads the routing table again and, after three looks in a row that agree, moves to the connection in use (`Enforcer._follow_network()`, `_move_to()`): the socket is opened on the new card first, steered devices are kept and told the new card's hardware address on the next tick, the firewall check is made afresh, and both listeners move |
+| **With two default routes, the first one listed was taken as the connection,** whatever the system itself would send by | `enforcer.interface_and_gateway()` takes the one with the lowest metric |
+| **Nothing told the owner the Pi was on the network twice,** so the address the pages showed (the cable's, which can change) was taken for the one that had been fixed (the Wi-Fi's) | The home page lists each connection with its address and says which is in use (`home_connections()`, `connections` in `/api/status`) |
+| **The fixed-address card did not say which connection its commands were for, and accepted the address the Pi already had on its other connection,** because that address is not in the Pi's own neighbour table | The card names the connection and lists the other; `wanted_address()` refuses the other connection's address with the reason |
 
 ### Found in the check of the joined IPv6 build (24 November)
 

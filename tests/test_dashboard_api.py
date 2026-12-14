@@ -1423,13 +1423,64 @@ class HomeNetwork:
         """Put the stand-ins in place for one test and take them away afterwards."""
         self.card, self.router = HOME_CARD, HOME_ROUTER
         self.subnet = server.ipaddress.IPv4Network("192.168.1.0/24")
+        # Every card joined to the home network, with its address and kind. One, unless a test
+        # adds another (a cable plugged in beside Wi-Fi). None means "as many as self.card says".
+        self.cards, self.addresses, self.kinds = None, {HOME_CARD: HOME_ADDRESS}, {HOME_CARD: "Wi-Fi", "eth0": "cable"}
         for name, stand_in in (("interface_and_gateway", lambda: (self.card, self.router)),
-                               ("local_subnet", lambda iface: self.subnet)):
+                               ("local_subnet", lambda iface: self.subnet),
+                               ("cards_on", lambda subnet: ([] if subnet is None else
+                                                            [self.card] if self.cards is None else list(self.cards))),
+                               ("address_of_interface", lambda card: self.addresses.get(card)),
+                               ("card_kind", lambda card: self.kinds.get(card, "cable"))):
             p = mock.patch.object(server.enforcer, name, stand_in)
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(setattr, server.S, "local_ip", server.S.local_ip)
         server.S.local_ip = HOME_ADDRESS
+
+
+class HomeConnections(HomeNetwork, unittest.TestCase):
+    """Every way this computer is joined to the home network (home_connections): one is ordinary,
+    two means a cable and Wi-Fi at once."""
+
+    def setUp(self):
+        self.stand_in_network()
+
+    def cable_too(self):
+        """Plug a cable in beside the Wi-Fi: the system then sends by the cable."""
+        self.cards, self.card = ["wlan0", "eth0"], "eth0"
+        self.addresses = {"wlan0": "192.168.1.226", "eth0": "192.168.1.107"}
+
+    def test_one_connection_is_listed_as_the_one_in_use(self):
+        self.assertEqual(server.home_connections(),
+                         [{"card": "wlan0", "kind": "Wi-Fi", "address": "192.168.1.107", "used": True}])
+
+    def test_a_cable_beside_wifi_is_two_connections(self):
+        self.cable_too()
+        self.assertEqual([(c["card"], c["address"]) for c in server.home_connections()],
+                         [("eth0", "192.168.1.107"), ("wlan0", "192.168.1.226")])
+
+    def test_the_connection_in_use_is_listed_first(self):
+        self.cable_too()
+        self.assertEqual([c["used"] for c in server.home_connections()], [True, False])
+
+    def test_each_connection_says_whether_it_is_a_cable_or_wifi(self):
+        self.cable_too()
+        self.assertEqual([c["kind"] for c in server.home_connections()], ["cable", "Wi-Fi"])
+
+    def test_a_card_whose_address_cannot_be_read_is_left_out(self):
+        self.cable_too()
+        del self.addresses["wlan0"]
+        self.assertEqual([c["card"] for c in server.home_connections()], ["eth0"])
+
+    def test_a_card_whose_name_could_run_something_is_left_out(self):
+        self.cable_too()
+        self.cards, self.addresses["wl0;reboot"] = ["eth0", "wl0;reboot"], "192.168.1.226"
+        self.assertEqual([c["card"] for c in server.home_connections()], ["eth0"])
+
+    def test_with_no_network_there_are_no_connections(self):
+        self.card, self.router, self.subnet = None, None, None
+        self.assertEqual(server.home_connections(), [])
 
 
 class NetworkAsItIs(HomeNetwork, unittest.TestCase):
@@ -1459,6 +1510,19 @@ class NetworkAsItIs(HomeNetwork, unittest.TestCase):
 
     def test_the_dns_servers_are_the_ones_quietnet_sends_lookups_to(self):
         self.assertEqual(server.network_now()["dns"], [host for host, _ in server.UPSTREAMS])
+
+    def test_it_says_whether_the_card_in_use_is_a_cable_or_wifi(self):
+        self.assertEqual(server.network_now()["kind"], "Wi-Fi")
+
+    def test_with_one_connection_there_are_no_others(self):
+        self.assertEqual(server.network_now()["others"], [])
+
+    def test_a_second_connection_is_listed_beside_the_one_in_use(self):
+        self.cards, self.card = ["wlan0", "eth0"], "eth0"
+        self.addresses = {"wlan0": "192.168.1.226", "eth0": "192.168.1.107"}
+        now = server.network_now()
+        self.assertEqual((now["interface"], now["kind"], now["others"]),
+                         ("eth0", "cable", [{"card": "wlan0", "kind": "Wi-Fi", "address": "192.168.1.226", "used": False}]))
 
     def test_a_computer_with_no_routing_table_is_told_it_needs_a_pi(self):
         self.card, self.router = None, None
@@ -1516,6 +1580,17 @@ class AddressAskedFor(HomeNetwork, unittest.TestCase):
 
     def test_nothing_typed_means_the_address_it_has_now(self):
         self.assertEqual(self.wanted(""), "192.168.1.107")
+
+    def test_the_address_of_this_computers_other_connection_is_refused(self):
+        self.now["others"] = [{"card": "eth0", "kind": "cable", "address": "192.168.1.226", "used": False}]
+        self.assertEqual(self.refused("226"),
+                         "192.168.1.226 is the address this computer already has on its cable connection (eth0). "
+                         "Two connections can't share one address: turn that connection off first, or choose "
+                         "another number.")
+
+    def test_with_another_connection_a_free_address_is_still_accepted(self):
+        self.now["others"] = [{"card": "eth0", "kind": "cable", "address": "192.168.1.226", "used": False}]
+        self.assertEqual(self.wanted("229"), "192.168.1.229")
 
     def test_just_the_last_number_is_enough(self):
         self.assertEqual(self.wanted("229"), "192.168.1.229")
@@ -1686,6 +1761,28 @@ class FixedAddressCall(HomeNetwork, Api):
         status, out = self.get("/api/fixed-address?address=229")
         self.assertEqual(status, 400)
         self.assertIn("is being used by another device", out["error"])
+
+    def test_the_answer_names_this_computers_other_connection(self):
+        self.cards, self.card = ["wlan0", "eth0"], "eth0"
+        self.addresses = {"wlan0": "192.168.1.226", "eth0": "192.168.1.107"}
+        _, out = self.get("/api/fixed-address")
+        self.assertEqual((out["interface"], out["kind"], [(c["card"], c["address"]) for c in out["others"]]),
+                         ("eth0", "cable", [("wlan0", "192.168.1.226")]))
+
+    def test_asked_for_its_other_connections_address_it_is_refused(self):
+        self.cards, self.card = ["wlan0", "eth0"], "eth0"
+        self.addresses = {"wlan0": "192.168.1.226", "eth0": "192.168.1.107"}
+        status, out = self.get("/api/fixed-address?address=226")
+        self.assertEqual(status, 400)
+        self.assertIn("already has on its Wi-Fi connection (wlan0)", out["error"])
+
+    def test_the_status_lists_every_connection_to_the_home_network(self):
+        self.cards, self.card = ["wlan0", "eth0"], "eth0"
+        self.addresses = {"wlan0": "192.168.1.226", "eth0": "192.168.1.107"}
+        _, st = self.get("/api/status")
+        self.assertEqual(st["connections"],
+                         [{"card": "eth0", "kind": "cable", "address": "192.168.1.107", "used": True},
+                          {"card": "wlan0", "kind": "Wi-Fi", "address": "192.168.1.226", "used": False}])
 
     def test_text_that_is_not_an_address_is_refused(self):
         status, out = self.get("/api/fixed-address?address=229%3Breboot")

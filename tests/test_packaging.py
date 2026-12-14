@@ -647,6 +647,44 @@ class DashboardTimeSwitch(unittest.TestCase):
         self.assertIn("if(e.target.id === 'timeSwitch'){ await api('/api/time-switch', {on:e.target.checked})", self.page)
 
 
+class DashboardConnections(unittest.TestCase):
+    """The home page's notice that this computer is joined to the home network more than once
+    (a cable plugged in while Wi-Fi stayed on). Reads the page's script only."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.page = page
+        cls.notice = page[page.index("function connectionWords(c){"):page.index("/* ---------- Devices that change address")]
+
+    def test_the_notice_is_on_the_home_page(self):
+        home = self.page[self.page.index("function viewHome(){"):self.page.index("function connectionWords(c){")]
+        self.assertIn("  ${firewallNotice()}\n  ${connectionsNotice()}\n", home)
+
+    def test_one_connection_shows_nothing(self):
+        self.assertIn("if(all.length < 2) return '';", self.notice)
+
+    def test_an_older_pi_that_sends_no_list_shows_nothing(self):
+        self.assertIn("const all = (S.status || {}).connections || [];", self.notice)
+
+    def test_each_connection_is_named_with_every_part_escaped(self):
+        self.assertIn("return `by ${esc(c.kind)} at <b>${esc(c.address)}</b> (${esc(c.card)})`;", self.notice)
+
+    def test_it_says_which_connection_and_address_quietnet_is_using(self):
+        self.assertIn("uses the ${esc(all[0].kind)}\n    connection for everything else", self.notice)
+        self.assertIn("so <b>${esc(all[0].address)}</b> is the address these\n    pages show", self.notice)
+
+    def test_it_says_lookups_are_answered_at_each_address(self):
+        self.assertIn("It answers lookups at each address", self.notice)
+
+    def test_it_says_to_fix_each_connection_kept_or_turn_the_other_off(self):
+        self.assertIn("fix the address of each\n    connection you keep", self.notice)
+        self.assertIn("or turn the other off.", self.notice)
+
+    def test_it_says_a_router_can_name_both_fixed_addresses(self):
+        self.assertIn("With both fixed, your router can name one as its first DNS server and the other as its second.", self.notice)
+
+
 class DashboardFixedAddress(unittest.TestCase):
     """The card "Give this computer an address that stays put" on the Set up a device page.
     Reads the page's script only; nothing is run in a browser."""
@@ -665,11 +703,21 @@ class DashboardFixedAddress(unittest.TestCase):
         self.assertIn("The surest way is in your router:", self.card)
 
     def test_it_shows_the_network_as_the_pi_read_it_and_escapes_every_part(self):
-        self.assertIn("this computer is at <b>${esc(f.address)}</b> on its network card <b>${esc(f.interface)}</b>", self.card)
+        self.assertIn("this computer is at <b>${esc(f.address)}</b> on its ${f.kind ? esc(f.kind) + ' ' : ''}network card <b>${esc(f.interface)}</b>", self.card)
         self.assertIn("runs from <b>${esc(f.first)}</b> to <b>${esc(f.last)}</b>, and your router is at <b>${esc(f.gateway)}</b>", self.card)
 
     def test_it_says_the_details_are_read_afresh_each_time(self):
         self.assertIn("QuietNet reads these from this computer afresh each time", self.card)
+
+    def test_it_warns_when_this_computer_has_another_connection_too(self):
+        self.assertIn("${(f.others || []).length ? `<div class=\"notice warn\">This computer is also joined to your home network", self.card)
+        self.assertIn("${f.others.map(connectionWords).join(' and ')}", self.card)
+
+    def test_with_another_connection_it_says_which_one_the_commands_are_for(self):
+        self.assertIn("The commands below are for <b>${esc(f.interface)}</b> only, the\n      connection it is using.", self.card)
+
+    def test_with_another_connection_it_says_a_fixed_address_does_not_move_across(self):
+        self.assertIn("An address that is fixed on one connection does not move to the other: fix each connection\n      you mean to keep, or turn the other off", self.card)
 
     def test_the_box_takes_a_whole_address_or_its_last_number(self):
         self.assertIn("a whole address, or just its last number (for example 229)", self.card)

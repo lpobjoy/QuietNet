@@ -1004,6 +1004,7 @@ function viewHome(){
   ${v6Warning(true)}
   ${v6NeighbourNotice()}
   ${firewallNotice()}
+  ${connectionsNotice()}
   ${devicesNotice()}
   ${movedNotices(null)}
   ${deviceEvents()}
@@ -1280,6 +1281,25 @@ function firewallNotice(){
     A command run like this lasts until the next restart.
     ${fw.installer ? 'Re-running the install command sets this up permanently.'
       : 'To make it permanent, add the same rule to that firewall\'s own saved settings.'}</div>`;
+}
+
+/* ---------- This computer joined to the home network twice ---------- */
+// st.connections lists every connection this computer has to the home network, the one it is using
+// first (home_connections in server.py): the card's name, 'cable' or 'Wi-Fi', and its address. Two
+// is usually a cable plugged in while Wi-Fi stayed on. The address these pages show is then the one
+// in use, which may not be the one the owner fixed, so the home page says so. Every part is escaped.
+function connectionWords(c){
+  return `by ${esc(c.kind)} at <b>${esc(c.address)}</b> (${esc(c.card)})`;
+}
+function connectionsNotice(){
+  const all = (S.status || {}).connections || [];
+  if(all.length < 2) return '';
+  return `<div class="notice warn"><b>This computer is joined to your home network more than once:</b>
+    ${all.map(connectionWords).join(' and ')}. It answers lookups at each address, and uses the ${esc(all[0].kind)}
+    connection for everything else, "Cut live connections" included, so <b>${esc(all[0].address)}</b> is the address these
+    pages show. Point your router and your devices only at an address that stays put: fix the address of each
+    connection you keep (the card on "Set up a device" gives the commands for the one in use), or turn the other off.
+    With both fixed, your router can name one as its first DNS server and the other as its second.</div>`;
 }
 
 /* ---------- Devices that change address, or come back with a new hardware address ---------- */
@@ -1815,9 +1835,13 @@ function fixedAddressCard(){
     <p>Devices are told to use this computer's number for DNS, so it must not change. The surest way is in your router:
       tell it to always give this computer the same number (often called a "DHCP reservation"). If your router can't,
       or you want a different number, the commands below set it on this computer itself.</p>
-    <p class="meta">As it is now: this computer is at <b>${esc(f.address)}</b> on its network card <b>${esc(f.interface)}</b>,
+    <p class="meta">As it is now: this computer is at <b>${esc(f.address)}</b> on its ${f.kind ? esc(f.kind) + ' ' : ''}network card <b>${esc(f.interface)}</b>,
       your home network runs from <b>${esc(f.first)}</b> to <b>${esc(f.last)}</b>, and your router is at <b>${esc(f.gateway)}</b>.
       QuietNet reads these from this computer afresh each time, so the commands always fit the network it is on.</p>
+    ${(f.others || []).length ? `<div class="notice warn">This computer is also joined to your home network
+      ${f.others.map(connectionWords).join(' and ')}. The commands below are for <b>${esc(f.interface)}</b> only, the
+      connection it is using. An address that is fixed on one connection does not move to the other: fix each connection
+      you mean to keep, or turn the other off, before you point your router at it.</div>` : ''}
     <label class="fld">The address to give it: a whole address, or just its last number (for example 229)
       <input type="text" id="fxAddr" inputmode="decimal" autocomplete="off" value="${esc(S.fixedWant || f.wanted || f.address)}"></label>
     <button class="btn" data-act="fixedaddress">Show the commands</button>
