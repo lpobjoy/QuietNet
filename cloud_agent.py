@@ -104,9 +104,13 @@ class CloudAgent:
 
     State lives in `cfg` (relay address, token, Pi id), saved in data/cloud.json. `state` and
     `detail` are for the dashboard: off, connecting, online or error, and a sentence of explanation."""
-    def __init__(self, local_port, data_dir, log=print):
+    def __init__(self, local_port, data_dir, log=print, note=None):
         """`local_port` is where this Pi's own dashboard listens; `data_dir` is where
-        cloud.json is kept. Starts nothing; see start()."""
+        cloud.json is kept. Starts nothing; see start(). `log` is for what should always be said;
+        note(text) is given a line of detail for the server's full log (each change in the state of
+        the link, each request the relay passes on), and None keeps none."""
+        self.note = note or (lambda text: None)
+        self._noted_state = None
         self.local_port = local_port
         self.path = os.path.join(data_dir, "cloud.json")
         self.log = log
@@ -258,6 +262,7 @@ class CloudAgent:
         with https://."""
         backoff = 1
         while not self._stop.is_set():
+            self._note_state()
             try:
                 if not (self.cfg.get("relay") and self.cfg.get("token")):
                     if self._pending_code and self.cfg.get("relay"):
@@ -312,6 +317,13 @@ class CloudAgent:
                 self._stop.wait(min(backoff, 30))
                 backoff = min(backoff * 2, 30)
 
+    def _note_state(self):
+        """Give the detail a line when the state of the link has changed since the last one."""
+        now = (self.state, self.detail)
+        if now != self._noted_state:
+            self._noted_state = now
+            self.note("The link to the relay is now %s%s." % (self.state, ": " + self.detail if self.detail else ""))
+
     def _handle_and_release(self, call):
         """Handle one call, then free its slot for the next."""
         try:
@@ -323,7 +335,11 @@ class CloudAgent:
         """Run one relayed request against our own local dashboard and send the answer back.
         An answer too big for the relay to accept is replaced by a short message saying so, so the
         browser hears straight away rather than waiting until it gives up."""
+        began = time.monotonic()
         status, body = self._local(call.get("method", "GET"), call.get("path", "/"), call.get("body"))
+        self.note("The relay passed on %s %s: answered %s, %d bytes, in %.0f ms." % (
+            str(call.get("method", "GET"))[:8], str(call.get("path", "/"))[:200], status, len(body),
+            (time.monotonic() - began) * 1000))
         if len(body) > MAX_ANSWER:
             status, body = 502, json.dumps({"error": "That's too much to send remotely. Try a shorter time range."})
         try:

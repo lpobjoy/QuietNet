@@ -1156,7 +1156,7 @@ class Enforcer:
     callback that returns {ip: mac}. Call start() once; it does nothing until plan() is non-empty."""
 
     def __init__(self, local_ip, plan, neighbours, log=print, data_dir=None, learn_mac=None, dns_port=None,
-                 plan6=None):
+                 plan6=None, note=None):
         """Work out this machine's network (interface, router, own hardware address) and which
         firewall tool is installed. Touches nothing on the network; start() does that.
 
@@ -1165,7 +1165,12 @@ class Enforcer:
         device the first time it is seen, if the plan didn't already say. dns_port: the port QuietNet
         answers lookups on; a steered device's lookups sent to another server are redirected there
         (None: no redirect). plan6(): returns what IPv6 steering should do (see IPv6Steerer and the
-        server's plan6); None leaves IPv6 steering out entirely."""
+        server's plan6); None leaves IPv6 steering out entirely. note(text): given a line of detail
+        each time something changes (a device steered or handed back, new firewall rules, a tick that
+        was slow), for the server's full log; None keeps no detail. `log` is for what should always
+        be said."""
+        self.note = note or (lambda text: None)
+        self._noted_problem = ""
         self.local_ip = local_ip
         self.dns_port = dns_port
         self.plan = plan
@@ -1388,6 +1393,10 @@ class Enforcer:
         if self._sock is not None:
             self._sock.send(frame)
 
+    # A tick that takes longer than this many seconds is noted in the detail: ticks are due every
+    # two seconds, and a slow one means rule changes and hand-backs are running late.
+    SLOW_TICK = 1.0
+
     def _run(self):
         """The background thread: undo any leftovers, tick every 2 seconds until asked to stop,
         then clean up. A tick that fails is reported and the next one tries again."""
@@ -1414,14 +1423,23 @@ class Enforcer:
                         self._tick_v6()           # before _tick, so its DNS redirect loads this tick
                     except Exception as e:
                         self.log("IPv6 steering problem: %s" % e)
-                try:
-                    self._tick()
-                except Exception as e:
-                    self.log("Enforcer tick problem: %s" % e)
+                self._timed_tick()
         except Exception as e:
             self.log("Enforcer stopped unexpectedly: %s" % e)
         finally:
             self._teardown()
+
+    def _timed_tick(self):
+        """Run one tick. One that fails is reported, and the next tries again; one that took
+        longer than SLOW_TICK is noted in the detail."""
+        began = time.monotonic()
+        try:
+            self._tick()
+        except Exception as e:
+            self.log("Enforcer tick problem: %s" % e)
+        took = time.monotonic() - began
+        if took > self.SLOW_TICK:
+            self.note("A tick took %.1f seconds; one is due every 2." % took)
 
     def _tick_v6(self):
         """One pass of IPv6 steering. Kept apart from _tick so a fault in one does not stop the other;
@@ -1639,6 +1657,7 @@ class Enforcer:
                 for ip in gone:
                     self._spoofed.pop(ip, None)
                 self._save_state()
+                self.note("Handed back to the router: %s." % ", ".join(sorted(gone)))
             # (If the hand-back couldn't be sent, they stay listed and we try again next tick,
             # keeping forwarding on meanwhile so they still have internet.)
 
@@ -1650,6 +1669,10 @@ class Enforcer:
                 return
 
             self.problem = self._routing_ready()
+            if self.problem != self._noted_problem:
+                self._noted_problem = self.problem
+                self.note("Not steering anyone: %s" % self.problem if self.problem
+                          else "Nothing stands in the way of steering any more.")
             if self.problem:
                 self.device_problems = {}
                 if self._spoofed and self._heal(dict(self._spoofed), rounds=3):
@@ -1685,6 +1708,7 @@ class Enforcer:
             if self._spoofed.get(victim) != mac:
                 self._spoofed[victim] = mac
                 self._save_state()
+                self.note("Now steering %s: it is told the router is at this computer, on %s." % (victim, self.iface))
         return problems
 
     def _answer_questions(self):
@@ -1813,6 +1837,7 @@ class Enforcer:
                     self.log("nft load failed: %s" % p.stderr.strip())
                 else:
                     self._applied = text
+                    self.note("Loaded new firewall rules, for %d steered device(s)." % len(plan))
         elif self.backend == "iptables":
             if not plan and not self._ipt_loaded:
                 return
@@ -1832,6 +1857,8 @@ class Enforcer:
                 self._applied = key if ok else ""
                 if not ok:
                     self.log("iptables update failed; will try again.")
+                else:
+                    self.note("Loaded new firewall rules, for %d steered device(s)." % len(plan))
             if not plan and self._applied == key:
                 self._ipt_loaded = False          # emptied: nothing more to clear until a plan returns
 

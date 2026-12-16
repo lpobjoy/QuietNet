@@ -301,6 +301,51 @@ class LocalCalls(AgentCase):
         self.assertIn("error", json.loads(body))
 
 
+class Detail(AgentCase):
+    """The lines the relay link gives for the server's full log."""
+
+    def setUp(self):
+        super().setUp()
+        self.notes = []
+        self.a = cloud_agent.CloudAgent(self.dash.server_address[1], self.data, log=self.log.append,
+                                        note=self.notes.append)
+        self.a.cfg = {"relay": self.relay_url, "token": "kept"}
+
+    def test_a_request_the_relay_passes_on_is_noted_with_its_answer(self):
+        self.a._handle({"id": "c1", "method": "GET", "path": "/api/status"})
+        self.assertRegex(self.notes[0], r"^The relay passed on GET /api/status: answered 200, \d+ bytes, in \d+ ms\.$")
+
+    def test_what_was_sent_with_a_passed_on_change_is_not_noted(self):
+        self.a._handle({"id": "c1", "method": "POST", "path": "/api/block", "body": '{"domain": "secret.example"}'})
+        self.assertNotIn("secret.example", self.notes[0])
+
+    def test_a_change_in_the_state_of_the_link_is_noted(self):
+        self.a.state = "online"
+        self.a._note_state()
+        self.assertEqual(self.notes, ["The link to the relay is now online."])
+
+    def test_the_reason_for_a_fault_is_noted_with_it(self):
+        self.a.state, self.a.detail = "error", "Relay error 500"
+        self.a._note_state()
+        self.assertEqual(self.notes, ["The link to the relay is now error: Relay error 500."])
+
+    def test_a_state_that_has_not_changed_is_not_noted_again(self):
+        self.a.state = "online"
+        self.a._note_state()
+        self.a._note_state()
+        self.assertEqual(len(self.notes), 1)
+
+    def test_the_loop_notes_the_link_coming_up(self):
+        PretendRelay.answers = [{}]
+        self.run_until(self.a, lambda: "The link to the relay is now online." in self.notes)
+
+    def test_a_link_given_nowhere_to_put_detail_still_answers(self):
+        a = self.agent()
+        a.cfg = {"relay": self.relay_url, "token": "kept"}
+        a._handle({"id": "c1", "method": "GET", "path": "/api/status"})
+        self.assertEqual(PretendDashboard.requests[0]["path"], "/api/status")
+
+
 class RunLoop(AgentCase):
     def test_unpaired_it_waits_and_contacts_nobody(self):
         a = self.agent()

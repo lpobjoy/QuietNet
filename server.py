@@ -157,6 +157,8 @@ import names
 #   at the very top      StopRequest, which notes a request to stop. It comes before the imports
 #                        so that the program can listen for one while they are still loading
 #   settings and State   the values you might tune, and S, everything held in memory
+#   the log              what QuietNet says about its own work, kept in memory for GET /api/log; and
+#                        the full log, the line-by-line detail the owner can switch on for a while
 #   database             the SQLite connection, the tables, saved settings, the history writer
 #   devices              one device is one hardware address: the device tables, which device has which
 #                        address now (S.addr_device) and whose rules a lookup from each address gets
@@ -630,6 +632,243 @@ def rules_changed():
         answer_cache.clear()
 
 
+# ------------------------------------------------------------------ the log
+#
+# What QuietNet says about its own work, kept in memory so that the owner can read it from the
+# dashboard's port (GET /api/log) without signing in to the computer. Two kinds of line:
+#   - the ordinary ones, which are also printed as they always were (say(), voice()): start-up,
+#     problems, a change of address;
+#   - the detail (LOG.note()), kept only while the owner has the full log switched on
+#     (POST /api/full-log): a line for every lookup saying who asked, what was answered and why,
+#     a line for every dashboard request, what the enforcer and the relay link do, and a summary
+#     each minute.
+# Nothing here is written to disk, so it is gone at a restart, and the full log switches itself
+# off after the time asked for: it is a tool for watching QuietNet at work, not a second history.
+# Its lookup lines name what each device asked for, as the history does, so they go when history
+# is forgotten (clear_history).
+
+# How many lines are kept. The oldest is dropped as each new one arrives.
+LOG_KEEP = 20000
+# The longest a line may be. A longer one is cut, so one odd message can't fill the memory.
+LOG_LINE = 500
+# How long the full log stays on when no time is given, and the longest that may be asked for.
+FULL_LOG_HOURS = 24
+FULL_LOG_MOST_HOURS = 168
+# How many lines one GET /api/log gives when none is asked for, and the most it will give.
+LOG_GIVEN = 500
+LOG_MOST_GIVEN = 5000
+
+
+class LogBook:
+    """The lines QuietNet has said, newest last, each with a number that only ever goes up.
+
+    The number is what lets a reader ask for "everything after the last line I saw" and know
+    whether any were dropped in between. keep() is for ordinary lines; note() is for the detail,
+    and keeps nothing unless the full log is on. Both are safe to call from any thread, and
+    neither waits for anything but a small lock of its own: note() is called for every lookup."""
+
+    def __init__(self, keep=LOG_KEEP, clock=time.time):
+        """An empty log with the full log off. `keep` is how many lines to hold; `clock` gives the
+        time of day in seconds (a stand-in, in tests)."""
+        self.lines = collections.deque(maxlen=keep)
+        self.newest = 0                 # the number of the last line kept; 0 before the first
+        self.until = 0.0                # the full log is on until this time of day; 0 is off
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._tally = self._fresh_tally()
+
+    @staticmethod
+    def _fresh_tally():
+        """The counts the minute's summary is made from, all at nothing."""
+        return {"since": time.monotonic(), "lookups": 0, "blocked": 0, "failed": 0, "ms": 0.0, "slowest": 0.0}
+
+    def full(self):
+        """Is the full log on right now? It goes off by itself when its time is up."""
+        return self._clock() < self.until
+
+    def keep(self, part, text):
+        """Keep one line. `part` says which part of QuietNet it is about ("lookup", "enforcer",
+        "page" and so on). The text is made one line and cut at LOG_LINE; an empty one is not kept."""
+        text = " ".join(str(text).split())[:LOG_LINE]
+        if not text:
+            return
+        with self._lock:
+            self.newest += 1
+            self.lines.append((self.newest, self._clock(), str(part), text))
+
+    def note(self, part, text):
+        """Keep one line of detail, but only while the full log is on."""
+        if self.full():
+            self.keep(part, text)
+
+    def since(self, after=None, most=LOG_GIVEN):
+        """The lines numbered above `after`, oldest first, at most `most` of them; with no `after`,
+        the newest `most`. Returns (lines, missed): `missed` is how many lines after `after` were
+        dropped before they could be read, because the log had moved on."""
+        with self._lock:
+            lines = list(self.lines)
+        if after is None:
+            return lines[-most:] if most > 0 else [], 0
+        later = [x for x in lines if x[0] > after]
+        oldest = later[0][0] if later else self.newest + 1
+        return later[:max(most, 0)], max(oldest - after - 1, 0)
+
+    def forget(self, part):
+        """Drop every line about one part. The numbers of the rest stay as they were."""
+        with self._lock:
+            kept = [x for x in self.lines if x[2] != part]
+            self.lines.clear()
+            self.lines.extend(kept)
+
+    def count_lookup(self, ms, blocked, failed):
+        """Add one answered lookup to the counts for the minute's summary."""
+        with self._lock:
+            t = self._tally
+            t["lookups"] += 1
+            t["blocked"] += 1 if blocked else 0
+            t["failed"] += 1 if failed else 0
+            t["ms"] += ms
+            t["slowest"] = max(t["slowest"], ms)
+
+    def take_tally(self):
+        """The counts since they were last taken, with "seconds" for how long that was, and a
+        fresh start for the next."""
+        with self._lock:
+            t, self._tally = self._tally, self._fresh_tally()
+        t["seconds"] = time.monotonic() - t.pop("since")
+        return t
+
+
+LOG = LogBook()
+# The few words about the lookup a thread is answering right now, gathered by why() while the
+# full log is on and written as one line when the answer is ready (answer_query).
+TRAIL = threading.local()
+
+
+def say(*words, **how):
+    """Print a line exactly as print() would, and keep it in the log as well, so that what the
+    program says can be read from the dashboard's port and not only where it was started."""
+    LOG.keep("QuietNet", " ".join(str(w) for w in words))
+    print(*words, **how)
+
+
+def voice(part):
+    """A function for another part of the program (the enforcer, the relay link, the
+    announcement trial) to report with: it prints the line, as that part always did, and keeps
+    it in the log under the part's name."""
+    def tell(text):
+        """Print one line and keep it in the log."""
+        LOG.keep(part, text)
+        print(text)
+    return tell
+
+
+def detail(part):
+    """A function for another part of the program to give its detail with: lines kept only while
+    the full log is on, and never printed."""
+    return lambda text: LOG.note(part, text)
+
+
+def why(text):
+    """Add a few words to the full log's line for the lookup this thread is answering. Does
+    nothing when no such line is being written, which is whenever the full log is off."""
+    notes = getattr(TRAIL, "notes", None)
+    if notes is not None:
+        notes.append(text)
+
+
+def asked_by(who):
+    """Note, for the full log's line, which device the lookup in hand is being judged as."""
+    if getattr(TRAIL, "notes", None) is not None:
+        TRAIL.who = who
+
+
+def full_log_switch(on, hours=FULL_LOG_HOURS):
+    """Switch the full log on for `hours`, or off, and save that so it survives a restart.
+    Returns the time of day it now runs until (0 when off)."""
+    LOG.until = time.time() + hours * 3600 if on else 0.0
+    set_setting("full_log_until", repr(LOG.until))
+    if on:
+        say("The full log is on until %s." % time.strftime("%H:%M on %A", time.localtime(LOG.until)))
+    else:
+        say("The full log is off.")
+    return LOG.until
+
+
+def api_log(after=None, most=LOG_GIVEN):
+    """What GET /api/log answers with: whether the full log is on and until when, the time now,
+    the number of the newest line, how many lines the reader missed, and the lines themselves."""
+    lines, missed = LOG.since(after, most)
+    on = LOG.full()
+    return {"full": on, "until": LOG.until if on else 0, "now": time.time(), "newest": LOG.newest,
+            "missed": missed,
+            "lines": [{"n": n, "at": at, "part": part, "text": text} for n, at, part, text in lines]}
+
+
+# What the full log calls each kind of question. Others are given by their number.
+QUESTION_KINDS = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA",
+                  33: "SRV", 64: "SVCB", 65: "HTTPS"}
+# Why a name was blocked or let through, in the full log's words, by decision()'s reason.
+DECISION_WORDS = {"kill": "blocked: the kill switch is on", "off": "blocked: its internet is switched off",
+                  "schedule": "blocked: the schedule \"%s\" is in force", "you": "blocked: an address you blocked",
+                  "service": "blocked: the service %s is blocked for it", "list": "blocked: on the advert and tracker list",
+                  "allowed": "let through: an address you allowed"}
+# What the full log says for each kind of answer that carries no addresses.
+ANSWER_WORDS = {0: "answered with no addresses", 2: "answered \"could not be looked up\"",
+                3: "answered \"no such name\"", 5: "refused"}
+
+
+def decision_words(verdict):
+    """decision()'s answer as a few words for the full log, or '' when there is nothing to say (a
+    name nothing blocks and nobody allowed)."""
+    reason = verdict[1] if len(verdict) > 1 else None
+    words = DECISION_WORDS.get(reason, "blocked" if verdict[0] else "")
+    return words % verdict[2] if "%s" in words and len(verdict) > 2 else words
+
+
+def lookup_line(data, source, resp, notes, who, ms, over_tcp=False):
+    """The full log's line for one lookup: who asked, for what, what was answered, why, and how
+    long it took. `source` is the address it came from, `who` the device it was judged as (None if
+    it never got that far), `notes` the words gathered by why()."""
+    q = parse_question(data)
+    asked = "something unreadable" if not q else "%s (%s)" % (q[0], QUESTION_KINDS.get(q[1], "type %d" % q[1]))
+    name = "" if who is None else "this computer" if is_this_computer(who) else device_label(who)
+    asker = "%s (%s)" % (source, name) if name and name != source else str(source)
+    if not resp:
+        answer = "no answer sent"
+    else:
+        ips = answer_ips(resp) if len(resp) > 3 and not resp[3] & 0x0F else []
+        if ips:
+            answer = "answered %s" % ips[0] + (" and %d more" % (len(ips) - 1) if len(ips) > 1 else "")
+        else:
+            code = resp[3] & 0x0F if len(resp) > 3 else -1
+            answer = ANSWER_WORDS.get(code, "answered with error %d" % code)
+    reasons = "; ".join(n for n in notes if n)
+    return "%s asked for %s%s: %s%s. %.1f ms" % (asker, asked, " over TCP" if over_tcp else "", answer,
+                                                " (%s)" % reasons if reasons else "", ms)
+
+
+def log_pulse():
+    """While the full log is on, keep one line summing up the time since the last: how many
+    lookups, how many blocked or failed, how long they took, and how the program itself is
+    doing. Called once a minute by address_watcher()."""
+    if not LOG.full():
+        LOG.take_tally()                # so a summary never covers time when nothing was counted
+        return
+    t = LOG.take_tally()
+    line = "In the last %d seconds: %d lookups" % (round(t["seconds"]), t["lookups"])
+    if t["lookups"]:
+        line += " (%d blocked, %d failed), %.1f ms each on average, the slowest %.0f ms" % (
+            t["blocked"], t["failed"], t["ms"] / t["lookups"], t["slowest"])
+    line += ". Lookups waiting to be saved: %d. Threads: %d." % (log_q.qsize(), threading.active_count())
+    line += " Addresses with a known device: %d." % len(S.addr_device)
+    if ENF:
+        status = ENF.status()
+        line += " Enforcer: %s." % ("steering" if status.get("active") else
+                                    "ready" if status.get("available") else "off")
+    LOG.note("summary", line)
+
+
 # ------------------------------------------------------------------ database
 
 def sql(statement, args=(), commit=False):
@@ -749,6 +988,10 @@ def init_db():
     S.device_warnings, S.device_notices = {}, []
     S.junk_on = get_setting("junk_on", "1") == "1"
     S.paused_until = float(get_setting("paused_until", "0"))
+    try:
+        LOG.until = float(get_setting("full_log_until", "0"))   # the full log, if it was left on
+    except ValueError:
+        LOG.until = 0.0
     if new_household:
         make_device_tables()
         db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('devices_version', ?)", (str(DEVICES_VERSION),))
@@ -833,7 +1076,7 @@ def log_writer():
                 prune_history()
                 last_prune = time.time()
         except sqlite3.Error as e:
-            print("Could not save history:", e)
+            say("Could not save history:", e)
 
 
 def history_row(item):
@@ -921,7 +1164,11 @@ def clear_history(ip=None, device=None):
     device's is deleted PRUNE_BATCH rows at a time, letting go of db_lock between steps as
     prune_history does, so clearing a busy device's month of history does not hold up the history
     writer or other dashboard calls. Only rows already there when the clear began are deleted.
-    Call it without holding db_lock."""
+    Call it without holding db_lock.
+
+    The log's lines about lookups go too, whoever's history it is: they name what devices asked
+    for, and a line does not say whose history it belongs to closely enough to pick some out."""
+    LOG.forget("lookup")
     if device is not None:
         steps = [(CLEAR_BY_NUMBER_SQL, device)] + [(CLEAR_UNFILED_SQL, addr) for addr in device_addresses(device)]
     elif ip:
@@ -1382,7 +1629,7 @@ def look_soon():
         try:
             note_ipv4_addresses()
         except Exception as e:
-            print("Could not look at which device has which address:", e, flush=True)
+            say("Could not look at which device has which address:", e, flush=True)
 
     threading.Thread(target=look, daemon=True).start()
 
@@ -2261,7 +2508,7 @@ def forget_old_copy(now=None, at_once=False):
                 os.remove(name)
                 continue
         except OSError as e:
-            print("Could not delete the copy of the data kept from before the device tables (%s):" % name, e,
+            say("Could not delete the copy of the data kept from before the device tables (%s):" % name, e,
                   flush=True)
         if name == path:
             gone = False                        # still there: not old enough yet, or it could not be deleted
@@ -2703,7 +2950,7 @@ def move_old_rules():
             db.commit()
         except Exception as e:
             db.rollback()
-            print("Could not bring in the rules an older QuietNet left:", e, flush=True)
+            say("Could not bring in the rules an older QuietNet left:", e, flush=True)
             return "QuietNet could not bring them in (%s). Nothing was changed." % (str(e) or type(e).__name__)
         load_device_rows()
         load_rules()
@@ -2800,7 +3047,7 @@ def move_to_devices():
             if first_half:
                 S.moved_steady = time.monotonic()   # the fill waits FILL_SETTLE from here before it may finish
             load_devices()
-        print("Moved the household's data to the device tables in %.1f seconds: %d devices, %d addresses "
+        say("Moved the household's data to the device tables in %.1f seconds: %d devices, %d addresses "
               "(%d matched on a best guess); the rules of %d went with their device, %d stayed with a number, "
               "%d are for the owner to decide."
               % (time.monotonic() - started, report["devices"], report["addresses"], report["uncertain"],
@@ -2812,7 +3059,7 @@ def move_to_devices():
                             "changed. Until it is done, each device's rules stay with its number and do not follow "
                             "it to a new one. It will try again the next time it starts."
                             % (str(e) or type(e).__name__))
-        print("Could not move the household's data to the device tables:", e, flush=True)
+        say("Could not move the household's data to the device tables:", e, flush=True)
     if S.copy_unwanted:
         # Everyone's history was forgotten while the copy was being made: the copy may hold it.
         S.copy_unwanted = False
@@ -2872,7 +3119,7 @@ def fill_old_history():
         if fill_step(moved, finish=settled):
             time.sleep(FILL_PAUSE)
         elif settled:
-            print("Every older history row now has its device.", flush=True)
+            say("Every older history row now has its device.", flush=True)
             return
         else:
             time.sleep(1)                       # nothing waiting just now; the history writer may still bring some
@@ -2912,7 +3159,7 @@ def device_keeper():
                 filling = threading.Thread(target=fill_old_history, daemon=True)
                 filling.start()
         except Exception as e:
-            print("Could not move the household's data to the device tables:", e, flush=True)
+            say("Could not move the household's data to the device tables:", e, flush=True)
         try:
             if S.devices_ready:
                 note_ipv4_addresses()
@@ -2924,7 +3171,7 @@ def device_keeper():
                 forget_old_copy()                   # whether or not the move has been done
                 forget_old_devices()                # does nothing until the device tables are in use
         except Exception as e:
-            print("Could not keep the record of which device has which address:", e, flush=True)
+            say("Could not keep the record of which device has which address:", e, flush=True)
         time.sleep(ADDRESS_LOOK)
 
 
@@ -4318,14 +4565,42 @@ def matched_ipv6_device(client):
 
 
 def answer_query(data, client, forwarder, over_tcp=False):
+    """Answer one lookup (answer_lookup does the work) and, while the full log is on, keep a line
+    saying who asked, what was answered, why and how long it took.
+
+    With the full log off this adds one comparison of two times to a lookup. With it on, the
+    words why() gathers along the way become the line. Writing the line must never cost anyone
+    their answer, so a fault in it is swallowed."""
+    if not LOG.full():
+        return answer_lookup(data, client, forwarder, over_tcp)
+    TRAIL.notes, TRAIL.who = [], None
+    started = time.monotonic()
+    try:
+        resp = answer_lookup(data, client, forwarder, over_tcp)
+    finally:
+        notes, who, TRAIL.notes = TRAIL.notes, TRAIL.who, None
+    try:
+        ms = (time.monotonic() - started) * 1000
+        LOG.count_lookup(ms, any(n.startswith("blocked") for n in notes),
+                         bool(resp) and len(resp) > 3 and resp[3] & 0x0F == 2)
+        LOG.note("lookup", lookup_line(data, device_address(client), resp, notes, who, ms, over_tcp))
+    except Exception:
+        pass
+    return resp
+
+
+def answer_lookup(data, client, forwarder, over_tcp=False):
     """The whole life of one lookup: read it, decide, record it, answer it.
 
     `forwarder` is forward_udp or forward_tcp (or a stand-in, in tests); `over_tcp` says the
     question came over TCP, where an answer may be any size. Returns the reply bytes, or None when
     nothing should be sent back.
-    The steps are described in docs/ARCHITECTURE.md under 'What happens to one lookup'."""
+    The steps are described in docs/ARCHITECTURE.md under 'What happens to one lookup'.
+    The calls to why() and asked_by() are for the full log's line (answer_query); they do nothing
+    while it is off."""
     q = parse_question(data)
     if not q:
+        why("it could not be read")
         return unreadable_reply(data)
     name, qtype, qend = q
     loggable = bool(VALID_NAME.fullmatch(name)) and not name.endswith(IGNORED_ENDINGS)
@@ -4351,6 +4626,7 @@ def answer_query(data, client, forwarder, over_tcp=False):
             if who is None:
                 who = matched_ipv6_device(client)
                 if who is None and device_rules_exist():
+                    why("an IPv6 address that can't be matched to a device, while some devices have rules of their own")
                     return reply(data, qend, 5)
             client = S.v6_devices.get(client, client)   # the history still files it under its IPv4 address
         else:
@@ -4365,15 +4641,18 @@ def answer_query(data, client, forwarder, over_tcp=False):
         if mapped:
             client = mapped
         elif device_rules_exist():
+            why("an IPv6 address that can't be matched to a device, while some devices have rules of their own")
             return reply(data, qend, 5)
         who = client
     else:
         who = client
+    asked_by(who)
     if name in NO_SUCH_NAME_SIGNALS or name in BLOCKED_SIGNALS:
         # The 'use the network's DNS' signals (see NO_SUCH_NAME_SIGNALS): the same answer for every
         # device, paused or not, whatever the rules say. They are written to the history as blocked,
         # because they were, so the owner can see which devices tried to bypass QuietNet.
         note_lookup(client, name, 1, source)
+        why("blocked: a name devices ask about to see whether to use another DNS service")
         if name in NO_SUCH_NAME_SIGNALS:
             return reply(data, qend, 3)
         return blocked_reply(data, qtype, qend)
@@ -4382,6 +4661,7 @@ def answer_query(data, client, forwarder, over_tcp=False):
         # device, if the owner chose that): blocked, paused or not, whatever else the rules say,
         # and noted so the device's page can say it tried.
         note_lookup(client, name, 1, source)
+        why("blocked: another DNS service")
         if who in S.other_dns or len(S.other_dns) < MAX_OTHER_DNS_DEVICES:
             S.other_dns[who] = time.time()
         return blocked_reply(data, qtype, qend)
@@ -4390,13 +4670,18 @@ def answer_query(data, client, forwarder, over_tcp=False):
         # If this device's internet is off they get the blocked answer, so they can't be used
         # to tunnel out. Otherwise home-network names go to the router, the rest to the internet.
         if internet_cut(who):
+            why("blocked: its internet is off")
             return blocked_reply(data, qtype, qend)
         if is_home_name(name, qtype):
+            why("a home-network name, asked of the router; not put in the history")
             return ask_router(data, client, qend, forwarder)
+        why("a name that skips the checks, passed on; not put in the history")
         resp = forwarder(data)
         return cap_ttls(resp) if resp else reply(data, qend, 2)
-    blocked = decision(name, who, time.time() < S.paused_until)[0]
+    verdict = decision(name, who, time.time() < S.paused_until)
+    blocked = verdict[0]
     note_lookup(client, name, 1 if blocked else 0, source)
+    why(decision_words(verdict))
     if blocked:
         return blocked_reply(data, qtype, qend)
     if qtype in NO_IPV6_TYPES and (live_cut_on(who) or no_ipv6_for_everyone(name, qtype, who)):
@@ -4406,6 +4691,7 @@ def answer_query(data, client, forwarder, over_tcp=False):
         # remembered, so the answer cache can't hand this empty answer to other devices, or their
         # real IPv6 answers to this one. The optional whole-house switch does the same for every
         # device (see no_ipv6_for_everyone).
+        why("given no IPv6 addresses, so that it connects over IPv4")
         return reply(data, qend, 0)
     if S.time_elsewhere and qtype in TIME_TYPES and is_clock_address(name):
         # The optional switch: a device asking where to set its clock is sent to TIME_SOURCE. Made
@@ -4413,6 +4699,7 @@ def answer_query(data, client, forwarder, over_tcp=False):
         # at once here. If TIME_SOURCE's addresses can't be had, the lookup carries on below.
         resp = time_from_elsewhere(data, qtype, qend, forwarder)
         if resp:
+            why("a clock address, given the time source's addresses")
             record_resolved(name, resp)
             return resp
     # Only now, with the device's own rules already checked, may a remembered answer stand in for
@@ -4420,11 +4707,15 @@ def answer_query(data, client, forwarder, over_tcp=False):
     key = cache_key(data, q)
     resp = cached_answer(data, key, qend, over_tcp=over_tcp)
     if resp:
+        why("an answer remembered from earlier")
         record_resolved(name, resp)
         return resp
+    asked_at = time.monotonic()
     resp = forwarder(data)
     if not resp:
+        why("the internet's DNS servers did not answer")
         return reply(data, qend, 2)
+    why("asked the internet, %.0f ms" % ((time.monotonic() - asked_at) * 1000))
     record_resolved(name, resp)
     resp = cap_ttls(resp)
     remember_answer(key, resp)
@@ -4635,7 +4926,7 @@ class Workers:
             try:
                 job(*args)
             except Exception as e:
-                print("Background job problem:", e, flush=True)
+                say("Background job problem:", e, flush=True)
             with self._lock:
                 self._spare += 1
 
@@ -4674,7 +4965,7 @@ def udp_server(sock, shares=None):
             if resp:
                 send_answer(sock, resp, addr, source)
         except Exception as e:
-            print("Lookup problem:", e)
+            say("Lookup problem:", e)
         finally:
             give_back(who)
 
@@ -4808,7 +5099,7 @@ def start_dns(port):
         if sock is not None:
             sock.close()
         S.dns_error = str(e)
-        print("Could not start the filter on port %d: %s" % (port, e))
+        say("Could not start the filter on port %d: %s" % (port, e))
     else:
         threading.Thread(target=udp_server, args=(sock, UDP_SHARES), daemon=True).start()
         threading.Thread(target=tcp.serve_forever, daemon=True).start()
@@ -4824,7 +5115,7 @@ def start_dns6(port):
     if the port can't be opened: the dashboard's "IPv6 is off on your hub" check needs to know
     whether this computer holds a public IPv6 address, listening or not."""
     if not socket.has_ipv6 or not hasattr(socket, "IPV6_V6ONLY"):
-        print("This computer has no IPv6, so the filter listens on IPv4 only.")
+        say("This computer has no IPv6, so the filter listens on IPv4 only.")
         return False
     threading.Thread(target=ipv6_watcher, daemon=True).start()
     sock = None
@@ -4838,7 +5129,7 @@ def start_dns6(port):
     except OSError as e:
         if sock is not None:
             sock.close()
-        print("Could not listen for lookups over IPv6 on port %d (%s). %s" % (
+        say("Could not listen for lookups over IPv6 on port %d (%s). %s" % (
             port, e, "IPv4 lookups still work." if S.dns_error is None else "The filter is not listening at all."))
         return False
     threading.Thread(target=udp_server, args=(sock, UDP_SHARES), daemon=True).start()
@@ -4910,7 +5201,7 @@ def refresh_local_ip():
     if ENF is not None:
         ENF.local_ip = new
     rules_changed()                     # 'this computer' is exempt from some rules
-    print("This computer's address is now %s (type this into a device's DNS setting)." % new, flush=True)
+    say("This computer's address is now %s (type this into a device's DNS setting)." % new, flush=True)
     return True
 
 
@@ -4926,11 +5217,15 @@ def address_watcher():
         try:
             refresh_local_ip()
         except Exception as e:
-            print("Could not check this computer's address:", e, flush=True)
+            say("Could not check this computer's address:", e, flush=True)
         try:
             refresh_devices()
         except Exception as e:
-            print("Could not check which device has which address:", e, flush=True)
+            say("Could not check which device has which address:", e, flush=True)
+        try:
+            log_pulse()
+        except Exception as e:
+            say("Could not write the full log's summary:", e, flush=True)
 
 
 # How fresh a neighbour-table entry is, from the state `ip neigh` gives it. "fresh": the device
@@ -6406,7 +6701,7 @@ def ipv6_look():
     try:
         refresh_ipv6_view()
     except Exception as e:
-        print("Could not check this computer's IPv6 addresses:", e, flush=True)
+        say("Could not check this computer's IPv6 addresses:", e, flush=True)
     finally:
         with v6_looked:
             S.v6_round += 1
@@ -6416,7 +6711,7 @@ def ipv6_look():
     try:
         note_ipv6_addresses()
     except Exception as e:
-        print("Could not note which device has which IPv6 address:", e, flush=True)
+        say("Could not note which device has which IPv6 address:", e, flush=True)
 
 
 def ipv6_watcher():
@@ -6626,7 +6921,7 @@ def router_advert_listener(sock=None):
             try:
                 data, ancillary, _, addr = sock.recvmsg(RA_READ_BYTES, socket.CMSG_SPACE(4))
             except OSError as e:
-                print("Stopped listening for the router's IPv6 announcements:", e, flush=True)
+                say("Stopped listening for the router's IPv6 announcements:", e, flush=True)
                 return
             now = time.monotonic()
             if now - window >= 1:
@@ -6837,7 +7132,7 @@ def make_announcer():
     is given the two things it asks the filter: whether lookups are taken over IPv6 on port 53,
     and whether there is a reason to hold back (announce_hold_reason)."""
     return announcer.Announcer(ipv6_dns_listening, on=get_setting("dns_announce", "0") == "1",
-                               hold_reason=announce_hold_reason)
+                               hold_reason=announce_hold_reason, log=voice("announcement trial"))
 
 
 def hint_refresher():
@@ -6850,7 +7145,7 @@ def hint_refresher():
             devices = {ip: mac for ip, mac in neighbours().items() if ip != S.local_ip}
             S.hints = hints_by_device(NAMER.round(devices), devices)
         except Exception as e:
-            print("Could not look for device names:", e, flush=True)
+            say("Could not look for device names:", e, flush=True)
         NAMES_WANTED.wait(120)
         NAMES_WANTED.clear()
 
@@ -7151,7 +7446,7 @@ def scan_network():
             db.commit()
         NAMES_WANTED.set()          # ask the devices just found for their names now, not in two minutes
     except Exception as e:
-        print("Scan problem:", e, flush=True)
+        say("Scan problem:", e, flush=True)
     finally:
         S.scan_ts = time.time()
         S.scan_state = "idle"
@@ -7857,6 +8152,15 @@ class Web(BaseHTTPRequestHandler):
         """Say nothing: the default would print a line for every request."""
         pass
 
+    def log_request(self, code="-", size="-"):
+        """While the full log is on, keep a line for each request and the status it was answered
+        with. Only the address asked for is kept, never what was sent with it (a pairing code, say).
+        Reading the log is left out, or watching it would fill it."""
+        if LOG.full() and not str(self.path).startswith("/api/log"):
+            through = " through the relay" if self.headers.get("X-QuietNet") else ""
+            LOG.note("page", "%s %s%s: answered %s" % (self.command, str(self.path)[:200], through,
+                                                      getattr(code, "value", code)))
+
     def end_headers(self):
         # Sent with every answer, including errors:
         #  - the two frame lines stop another website showing this dashboard inside itself and
@@ -7960,6 +8264,14 @@ class Web(BaseHTTPRequestHandler):
                 self.send_json(fixed_address_commands(qs.get("address", [""])[0]))
             except ValueError as e:
                 self.send_json({"error": str(e)}, 400)
+        elif url.path == "/api/log":
+            # What QuietNet has said, and the full log's detail while that is on (see LogBook).
+            try:
+                after = int(qs["after"][0]) if "after" in qs else None
+                most = min(max(int(qs.get("most", [LOG_GIVEN])[0]), 1), LOG_MOST_GIVEN)
+            except ValueError:
+                return self.send_error(400)
+            self.send_json(api_log(after, most))
         elif url.path == "/api/controls":
             scope = qs.get("scope", [""])[0]
             if not SCOPE.fullmatch(scope):
@@ -8265,6 +8577,14 @@ class Web(BaseHTTPRequestHandler):
             set_setting("dns_announce", "1" if body.get("on") is True else "0")
             AN.switch(body.get("on") is True)
             return self.send_json(dict(AN.status(), ok=True))
+        if path == "/api/full-log":
+            # The full log: detail about every lookup and request, kept in memory for a while.
+            hours = body.get("hours", FULL_LOG_HOURS)
+            if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours != hours:
+                return self.send_error(400)
+            hours = min(max(hours, 0.1), FULL_LOG_MOST_HOURS)
+            until = full_log_switch(body.get("on") is True, hours)
+            return self.send_json({"ok": True, "full": LOG.full(), "until": until})
         if path == "/api/junk-switch":
             S.junk_on = bool(body.get("on"))
             set_setting("junk_on", "1" if S.junk_on else "0")
@@ -8383,7 +8703,7 @@ def start_up(args, stop):
         return None
     ENF = enforcer.Enforcer(S.local_ip, enforcement_plan, plan_neighbours, data_dir=DATA,
                             learn_mac=learn_enforced_mac, dns_port=None if S.dns_error else S.dns_port,
-                            plan6=plan6)
+                            plan6=plan6, log=voice("enforcer"), note=detail("enforcer"))
     ENF.start()
     threading.Thread(target=address_watcher, daemon=True).start()
     if stop.asked:
@@ -8396,19 +8716,19 @@ def start_up(args, stop):
     threading.Thread(target=device_keeper, daemon=True).start()
     if stop.asked:
         return None
-    CA = cloud_agent.CloudAgent(args.web_port, DATA)
+    CA = cloud_agent.CloudAgent(args.web_port, DATA, log=voice("relay link"), note=detail("relay link"))
     CA.start()
     if not ENF.available():
-        print("  Live-connection enforcer: off (%s)" % ENF.reason)
+        say("  Live-connection enforcer: off (%s)" % ENF.reason)
     else:
-        print("  Live-connection enforcer: ready")
+        say("  Live-connection enforcer: ready")
 
     web = ThreadingHTTPServer(("127.0.0.1", args.web_port), Web)
     url = "http://localhost:%d" % args.web_port
-    print("\nQuietNet is running.")
-    print("  Dashboard:        %s" % url)
-    print("  This computer is: %s  (type this into a device's DNS setting)" % S.local_ip)
-    print("\nLeave this window open. Close it to stop QuietNet.\n")
+    say("\nQuietNet is running.")
+    say("  Dashboard:        %s" % url)
+    say("  This computer is: %s  (type this into a device's DNS setting)" % S.local_ip)
+    say("\nLeave this window open. Close it to stop QuietNet.\n")
     if not args.no_browser and not stop.asked:
         BROWSER = open_browser_soon(url)
     # The trial announcer starts last of all: the dashboard's port (its off switch) is open, and
@@ -8485,7 +8805,7 @@ def clean_up():
         CA.stop()
     if AN:
         AN.stop()                       # waits until the goodbyes have gone
-    print("\nQuietNet stopped.", flush=True)
+    say("\nQuietNet stopped.", flush=True)
 
 
 def run(args, stop=None):
