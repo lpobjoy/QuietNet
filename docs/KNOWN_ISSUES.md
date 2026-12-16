@@ -169,6 +169,20 @@ Three additions to device names, after a household's three Echo speakers showed 
 - **The register is not QuietNet's and is not shipped.** It is fetched from the IEEE's site when the owner asks, and stays on the Pi; about 4 MB to download, about 40,000 names in memory. There is no automatic refresh. If the IEEE moves the file or changes its layout the download fails with a message and the old register is kept.
 - **Through the relay the register's card and the makers appear only once the relay has been redeployed,** since the relay serves its own copy of the page.
 
+### 112. Asking the spare DNS server early: tried with stand-in servers, not on a Pi (16 December)
+
+When the first of the internet's DNS servers (1.1.1.1) has not answered a lookup within 0.4 seconds, QuietNet now asks the spare (8.8.8.8) as well and takes the first answer; and a server that has not answered two lookups running is asked last for 30 seconds, then tried first again. See [Architecture](ARCHITECTURE.md), "Asking the internet's servers". All of it was tried with pretend servers on one computer, none of it on a Pi or a real line: manual step 113 in [Testing](TESTING.md).
+
+- **It does nothing when the house's whole internet is down.** With neither server reachable every new name still fails; the device is told "server failure" after 2.9 seconds where it used to be 5, and names looked up in the last two minutes are still answered from memory until their time runs out. Expired answers are not kept and not given out: that was considered and left out, because it would cut across the promise that a block or a bedtime bites within two minutes, for an outage (both companies unreachable while the line works) that is close to never.
+- **During trouble the second company sees every lookup.** While 1.1.1.1 is being asked last, every lookup that goes to the internet goes to 8.8.8.8 (Google), and on an ordinary day so does any lookup that 1.1.1.1 takes more than 0.4 seconds over, as well as to 1.1.1.1. Before, Google saw a lookup only after 2.5 seconds of silence from Cloudflare. The names a household looks up are private; both companies were already trusted with them, but the share Google sees goes up. How often that is on a real line has not been measured.
+- **A server that answers every lookup with a refusal or "server failure" is still used.** The first answer to arrive is the answer, whatever it says, exactly as before this change: QuietNet does not ask the spare because the first server said it could not help, and such an answer does not count against the server. Both companies check DNS signatures, so for a name that is really broken the spare would say the same; but in an outage where one of them answers "server failure" to everything, quickly, the house gets those failures and the spare is never tried. Telling the two cases apart was left for the owner to decide.
+- **Two slow answers running move the first server back for 30 seconds, though it is not down.** A server is counted as not answering when the spare had to be asked and answered first. Two such lookups one after the other (two rarely used names that Cloudflare had to go and fetch, with nothing answered by it in between) put 8.8.8.8 first for 30 seconds and write a line in the log (at most one such line an hour for each server). Nothing is lost by it.
+- **While a server is out, lookups at the moment it is tried again wait 0.4 seconds.** Every 30 seconds the server being asked last is tried first once more; the lookups that start in that moment wait 0.4 seconds for it before the spare is asked. One failure is enough to put it back, so it is a moment, twice a minute.
+- **Lookups over TCP gain only the order.** They are few (an answer too big for UDP). The servers are still asked in turn there, 4 seconds each, without the early spare, and a failure over TCP is not remembered; a TCP lookup during trouble goes straight to the working server only because the UDP lookups have already found the other silent.
+- **The record is lost at a restart, and is one record for the pair.** After a restart the first two lookups find a server that is out again (0.4 seconds each). There is no third server, no way to choose the servers on the dashboard, and no DNS over TLS or HTTPS to them.
+- **A server coming and going is said once an hour.** The first time a server is put behind the other is said at once, and its return is said; after that, for an hour, further times are only counted, and the next line gives the count. If the trouble stops for good inside that hour the count is never said (a restart loses it too). `GET /api/status` (`internet_dns`) always says how things stand now. Nothing is shown on the page yet.
+- **Each lookup in hand uses one more file number while it waits** (the watcher that waits on the sockets), and a second socket once the spare is asked: with 64 workers, at most about 200 at once, far below any limit. If the computer could not make one, the lookup fails as if no server had answered, and no server is blamed.
+
 ### 111. Keeping on answering when something breaks: tried with made-up faults, not on a Pi (16 December)
 
 QuietNet now starts, and answers lookups, when it cannot read its saved data; its history writer, its DNS listener and its handling of lookups over TCP carry on after an error they did not expect, without a line or a traceback for every lookup; and Docker's copy of what it prints has a size limit. See [Architecture](ARCHITECTURE.md), "A start that cannot read its data" and "Loops that must carry on". None of it has run on a Pi.
@@ -476,6 +490,15 @@ The Python security fixes published during 2026 were checked against the modules
 This check used the published release notes. It is not a scan of the built image, which needs a tool such as `docker scout` or `trivy` run against the image itself.
 
 ## Fixed
+
+### One slow DNS server slowed the whole house (16 December)
+
+Found by reading the code, not from a fault seen in a household. See issue 112 for what is left and what is untried.
+
+| Fault | What was done |
+| --- | --- |
+| **Every lookup waited 2.5 seconds on the first server before the spare was asked, and nothing was remembered between lookups.** `forward_udp()` asked 1.1.1.1, waited, and only then asked 8.8.8.8, afresh for every lookup. One lost packet cost that lookup 2.5 seconds. While 1.1.1.1 was in trouble (it has had outages of an hour), every new name in the house started 2.5 seconds late, and with 64 workers and 256 places the waiting lookups could fill them, so busy devices had lookups dropped, though the spare was answering all along. | The spare is asked as well after 0.4 seconds, on a socket of its own, and the first good answer wins (`ask_servers()`). A server that has not answered two lookups running is asked last for 30 seconds, then tried first again (`ServerNotes`). With both silent a lookup now fails after 2.9 seconds, not 5. |
+| **A server that kept sending answers that were not the answer could keep a lookup waiting beyond its 2.5 seconds.** Each packet that arrived started the wait again. Only the server asked could do it (the socket takes packets from no one else). | A server's time is counted from the moment it is asked and never starts again. |
 
 ### Keeping on answering when something breaks (16 December)
 

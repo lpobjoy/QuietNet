@@ -2978,6 +2978,11 @@ class TimeFromElsewhere(Base):
 
 
 class Forwarding(unittest.TestCase):
+    def setUp(self):
+        """Nothing is held against any server: a port number here may have been a silent
+        server's in an earlier test."""
+        server.HOUSE_SERVERS.forget()
+
     def test_an_answer_from_anyone_but_the_server_we_asked_is_ignored(self):
         # A pretend upstream that, on each question, first has a stranger send a forged answer
         # (right id, wrong address) and only then sends the real one. The forgery must lose.
@@ -3065,6 +3070,993 @@ class Forwarding(unittest.TestCase):
         with mock.patch.object(server, "UPSTREAMS", [dead_port, spare.getsockname()]):
             resp = server.forward_udp(query("www.bbc.co.uk"))
         self.assertEqual(resp[-4:], bytes([93, 184, 216, 34]))
+
+
+def answer_it(pretend, data, addr):
+    """What an ordinary pretend server does with a question: answer it."""
+    pretend.send(fake_answer(data), addr)
+
+
+class PretendServer:
+    """A pretend DNS server on this computer, for the forwarding tests: a UDP port, and a thread
+    that notes every question sent to it and hands it to `answer` (a function of this server, the
+    question and where it came from). With no `answer` the server stays silent, like one that is
+    down. Closed at the end of the test, after which `asked` holds every question it was sent."""
+
+    def __init__(self, test, answer=None):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.address = self.sock.getsockname()
+        self.answer = answer
+        self.asked = []                         # the names asked about, in the order they came
+        self.came_from = []                     # where each question came from
+        self.heard = threading.Event()          # set once a question has arrived
+        self.closed = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        test.addCleanup(self.close)
+
+    def serve(self):
+        """Take questions until the empty packet that close() sends."""
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except OSError:
+                return
+            if not data:
+                return
+            self.asked.append(server.parse_question(data)[0])
+            self.came_from.append(addr)
+            self.heard.set()
+            if self.answer:
+                try:
+                    self.answer(self, data, addr)
+                except OSError:
+                    pass                        # the lookup has ended and closed its socket
+
+    def send(self, packet, addr):
+        """Send a packet from this server's own address."""
+        self.sock.sendto(packet, addr)
+
+    def close(self):
+        """Stop the thread once it has dealt with everything already sent to it, so that `asked`
+        is complete: an empty packet goes to the back of the queue, and the thread ends there."""
+        if self.closed:
+            return
+        self.closed = True
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(b"", self.address)
+        self.thread.join(30)
+        self.sock.close()
+
+    def all_asked(self):
+        """Every name this server was asked about, for good: the server is closed first, so a
+        question still on its way in is counted too."""
+        self.close()
+        return list(self.asked)
+
+
+class TwoServers(unittest.TestCase):
+    """Two pretend servers standing in for 1.1.1.1 and 8.8.8.8, a record of the servers of its
+    own with a clock the test holds, and what would have been printed kept in `said`.
+
+    The two waits are set so that no test rests on a length of time. The spare is brought in
+    after a hundredth of a second, and a server gets half a minute to answer: a lookup that
+    wrongly waited for a silent server would take half a minute, not pass by luck. A test that
+    needs the spare left alone makes the first wait half a minute too."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.said = []
+        self.notes = server.ServerNotes(clock=lambda: self.now)
+        self.first, self.spare = PretendServer(self), PretendServer(self)
+        self.given(HOUSE_SERVERS=self.notes, UPSTREAMS=[self.first.address, self.spare.address],
+                 say=lambda *words, **how: self.said.append(" ".join(str(w) for w in words)),
+                 SPARE_AFTER=0.01, UPSTREAM_WAIT=30)
+
+    def given(self, **values):
+        """Give the program these values for the rest of the test."""
+        for name, value in values.items():
+            patch = mock.patch.object(server, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def look_up(self, name="www.bbc.co.uk"):
+        """Send one question to the internet's servers as a lookup would."""
+        return server.forward_udp(query(name))
+
+    def the_first_fails_twice(self):
+        """Two lookups that the first server stays silent for and the spare answers."""
+        self.first.answer, self.spare.answer = None, answer_it
+        for name in ("one.example.com", "two.example.com"):
+            self.assertEqual(self.look_up(name)[-4:], bytes([93, 184, 216, 34]))
+
+
+class AskingTheSpareEarly(TwoServers):
+    """forward_udp(): the spare is asked as well when the first server is slow to answer."""
+
+    def test_the_spare_answers_after_the_short_wait_when_the_first_server_is_silent(self):
+        self.spare.answer = answer_it
+        started = time.monotonic()
+        resp = self.look_up()
+        self.assertEqual(resp[-4:], bytes([93, 184, 216, 34]))
+        # The first server never answers: had the lookup waited out its half minute before
+        # turning to the spare, as it used to, this would have taken that long.
+        self.assertLess(time.monotonic() - started, server.UPSTREAM_WAIT)
+
+    def test_the_spare_is_not_asked_while_the_first_server_answers_in_time(self):
+        self.given(SPARE_AFTER=30)
+        self.first.answer = self.spare.answer = answer_it
+        self.look_up()
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["www.bbc.co.uk"], []))
+
+    def test_the_first_servers_answer_is_still_taken_after_the_spare_has_been_asked(self):
+        def once_the_spare_was_asked(pretend, data, addr):
+            self.spare.heard.wait(30)
+            pretend.send(fake_answer(data)[:-4] + bytes([1, 2, 3, 4]), addr)
+        self.first.answer = once_the_spare_was_asked            # the spare stays silent
+        self.assertEqual(self.look_up()[-4:], bytes([1, 2, 3, 4]))
+
+    def test_the_first_answer_to_arrive_wins_whichever_server_sent_it(self):
+        def once_the_first_was_asked(pretend, data, addr):
+            self.first.heard.wait(30)
+            pretend.send(fake_answer(data)[:-4] + bytes([5, 6, 7, 8]), addr)
+        self.spare.answer = once_the_first_was_asked            # the first stays silent
+        self.assertEqual(self.look_up()[-4:], bytes([5, 6, 7, 8]))
+
+    def test_with_both_servers_silent_there_is_no_answer_as_before(self):
+        self.given(UPSTREAM_WAIT=0.02)
+        self.assertIsNone(self.look_up())
+
+    def test_with_both_servers_silent_each_was_asked_once(self):
+        self.given(UPSTREAM_WAIT=0.02)
+        self.look_up()
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["www.bbc.co.uk"], ["www.bbc.co.uk"]))
+
+    def test_a_refusal_from_the_first_server_is_the_answer_and_the_spare_is_not_asked(self):
+        """As before this change: a server that says it will not or cannot help has still
+        answered, and its word is passed to the device."""
+        self.given(SPARE_AFTER=30)
+        self.first.answer = lambda pretend, data, addr: pretend.send(server.reply(data, len(data), 5), addr)
+        self.spare.answer = answer_it
+        self.assertEqual(self.look_up()[3] & 15, 5)
+        self.assertEqual(self.spare.all_asked(), [])
+
+    def test_a_server_failure_from_the_first_server_is_the_answer_too(self):
+        self.given(SPARE_AFTER=30)
+        self.first.answer = lambda pretend, data, addr: pretend.send(server.reply(data, len(data), 2), addr)
+        self.assertEqual(self.look_up()[3] & 15, 2)
+
+    def test_a_server_that_answers_with_a_refusal_is_not_counted_as_failing(self):
+        self.given(SPARE_AFTER=30)
+        self.first.answer = lambda pretend, data, addr: pretend.send(server.reply(data, len(data), 5), addr)
+        for _ in range(3):
+            self.look_up()
+        self.assertEqual(self.notes.in_order(server.UPSTREAMS)[0], self.first.address)
+
+    def test_the_house_servers_are_asked_with_the_short_wait_for_the_spare(self):
+        with mock.patch.object(server, "ask_servers", return_value=(None, None, [])) as asked:
+            self.look_up()
+        self.assertEqual(asked.call_args[0][1:], (server.UPSTREAMS, 0.01, 30))
+
+
+class TheWaitsThemselves(unittest.TestCase):
+    """The real lengths of time, as the program is given them."""
+
+    def test_the_spare_is_asked_after_four_tenths_of_a_second(self):
+        self.assertEqual(server.SPARE_AFTER, 0.4)
+
+    def test_the_longest_a_lookup_can_wait_is_no_longer_than_it_was(self):
+        """Before, each of the two servers was waited on for two and a half seconds in turn."""
+        self.assertLessEqual(server.SPARE_AFTER + server.UPSTREAM_WAIT, 2 * 2.5)
+
+    def test_each_server_still_gets_as_long_to_answer_as_it_did(self):
+        self.assertGreaterEqual(server.UPSTREAM_WAIT, 2.5)
+
+
+class TheWaitOnTwoServers(unittest.TestCase):
+    """ask_servers(): how long each server is waited for, tried with a clock and a wait that the
+    test holds, so that no time really passes. The servers are two ports on this computer that
+    nothing reads from."""
+
+    def setUp(self):
+        self.now = 0.0
+        self.waits = []                         # (the time, how many sockets were waited on) at each wait
+        self.ports = []
+        for _ in range(2):
+            port = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            port.bind(("127.0.0.1", 0))
+            self.addCleanup(port.close)
+            self.ports.append(port)
+        self.servers = [port.getsockname() for port in self.ports]
+
+    def nothing_comes(self, socks, seconds):
+        """A wait in which no answer arrives: the whole time asked for goes by."""
+        self.waits.append((self.now, len(socks)))
+        self.now += seconds
+        return []
+
+    def ask(self, gap, wait, readable=None):
+        """Ask both servers one question, with the held clock."""
+        return server.ask_servers(query("www.bbc.co.uk"), self.servers, gap, wait,
+                                  clock=lambda: self.now, readable=readable or self.nothing_comes)
+
+    def test_with_both_silent_the_lookup_ends_after_the_short_wait_and_one_whole_wait(self):
+        self.ask(0.5, 2.0)
+        self.assertEqual(self.now, 2.5)
+
+    def test_with_both_silent_that_is_sooner_than_asking_them_in_turn_used_to_take(self):
+        self.ask(0.5, 2.0)
+        self.assertLess(self.now, 2 * 2.0)
+
+    def test_with_both_silent_no_reply_is_given_and_both_are_said_to_have_failed(self):
+        self.assertEqual(self.ask(0.5, 2.0), (None, None, self.servers))
+
+    def test_the_spare_is_asked_as_well_once_the_short_wait_is_over(self):
+        self.ask(0.5, 2.0)
+        self.assertEqual(self.waits[:2], [(0.0, 1), (0.5, 2)])
+
+    def test_the_first_server_is_given_up_on_when_its_own_wait_is_over_and_the_spare_waited_for_alone(self):
+        self.ask(0.5, 2.0)
+        self.assertEqual(self.waits[2:], [(2.0, 1)])
+
+    def test_a_list_asked_with_a_gap_as_long_as_the_wait_is_asked_strictly_in_turn(self):
+        """As the router's list is, and as every list was before the spare was asked early."""
+        self.ask(2.0, 2.0)
+        self.assertEqual((self.waits, self.now), ([(0.0, 1), (2.0, 1)], 4.0))
+
+    def test_a_socket_said_to_be_ready_that_has_nothing_to_read_does_not_hold_the_lookup_up(self):
+        def ready_but_empty(socks, seconds):
+            self.now += 0.25
+            return socks
+        self.assertEqual(self.ask(0.5, 2.0, ready_but_empty), (None, None, self.servers))
+        self.assertEqual(self.now, 2.5)
+
+    def with_sockets(self, kind):
+        """Have the lookup make its sockets of this kind for the rest of the test."""
+        patch = mock.patch.object(socket, "socket", kind)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_server_that_cannot_be_sent_to_is_passed_by_without_any_wait(self):
+        cannot_reach = self.servers[0]
+
+        class NoRoute(socket.socket):
+            """A socket that cannot be pointed at the first server."""
+
+            def connect(self, address):
+                """Fail for the first server, as when there is no way to it."""
+                if address == cannot_reach:
+                    raise OSError(51, "Network is unreachable")
+                super().connect(address)
+
+        self.with_sockets(NoRoute)
+        self.assertEqual(self.ask(0.5, 2.0), (None, None, self.servers))
+        self.assertEqual((self.waits, self.now), ([(0.0, 1)], 2.0))
+
+    def test_a_server_that_refuses_the_packet_is_passed_by_without_any_wait(self):
+        refusing = self.servers[0]
+
+        class Refused(socket.socket):
+            """A socket that finds, on reading, that the first server refused the packet."""
+
+            def recv(self, size):
+                """Fail for the first server, as when nothing listens at its port."""
+                if self.getpeername() == refusing:
+                    raise ConnectionRefusedError(61, "Connection refused")
+                return super().recv(size)
+
+        def an_error_waits_then_nothing_comes(socks, seconds):
+            if not self.waits:
+                self.waits.append((self.now, len(socks)))
+                return socks                                    # an error counts as something to read
+            return self.nothing_comes(socks, seconds)
+
+        self.with_sockets(Refused)
+        self.assertEqual(self.ask(0.5, 2.0, an_error_waits_then_nothing_comes), (None, None, self.servers))
+        self.assertEqual((self.waits, self.now), ([(0.0, 1), (0.0, 1)], 2.0))
+
+    def test_a_server_that_keeps_sending_wrong_answers_is_given_up_on_when_its_time_is_over(self):
+        """Each wrong answer used to start the server's two and a half seconds again."""
+        def a_wrong_answer_every_quarter_second(socks, seconds):
+            sent_from = dict((s.getpeername(), s.getsockname()) for s in socks)
+            for port, address in zip(self.ports, self.servers):
+                if address in sent_from:
+                    port.sendto(b"\x00\x00" + fake_answer(query("www.bbc.co.uk"))[2:], sent_from[address])
+            for s in socks:
+                server.sockets_with_answers([s], 30)             # until the packet is there to be read
+            self.now += 0.25
+            return socks
+        self.assertEqual(self.ask(0.5, 2.0, a_wrong_answer_every_quarter_second), (None, None, self.servers))
+        self.assertEqual(self.now, 2.5)
+
+    def test_a_lookup_that_cannot_wait_fails_and_blames_no_server(self):
+        """Out of file numbers, say: no server's fault."""
+        def cannot_wait(socks, seconds):
+            raise OSError(24, "Too many open files")
+        self.assertEqual(self.ask(0.5, 2.0, cannot_wait), (None, None, []))
+
+    def test_a_server_asked_only_a_moment_before_the_others_answer_came_is_not_said_to_have_failed(self):
+        def the_first_answers_just_after_the_spare_is_asked(socks, seconds):
+            if len(socks) == 1:
+                self.now += seconds
+                return []
+            sent_from = dict((s.getpeername(), s.getsockname()) for s in socks)
+            self.ports[0].sendto(fake_answer(query("www.bbc.co.uk")), sent_from[self.servers[0]])
+            self.now += 0.1
+            return server.sockets_with_answers([s for s in socks if s.getpeername() == self.servers[0]], 30)
+        resp, answered, failed = self.ask(0.5, 2.0, the_first_answers_just_after_the_spare_is_asked)
+        self.assertEqual((resp[-4:], answered, failed), (bytes([93, 184, 216, 34]), self.servers[0], []))
+
+    def test_a_server_silent_for_the_short_wait_when_the_others_answer_came_is_said_to_have_failed(self):
+        def the_spare_answers_later(socks, seconds):
+            if len(socks) == 1:
+                self.now += seconds
+                return []
+            sent_from = dict((s.getpeername(), s.getsockname()) for s in socks)
+            self.ports[1].sendto(fake_answer(query("www.bbc.co.uk")), sent_from[self.servers[1]])
+            self.now += 0.1
+            return server.sockets_with_answers([s for s in socks if s.getpeername() == self.servers[1]], 30)
+        resp, answered, failed = self.ask(0.5, 2.0, the_spare_answers_later)
+        self.assertEqual((answered, failed), (self.servers[1], [self.servers[0]]))
+
+
+class TrackedSocket(socket.socket):
+    """A socket that is remembered in `made`, so a test can see that every one was closed."""
+    made = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        TrackedSocket.made.append(self)
+
+
+class SocketsAreClosed(TwoServers):
+    """A lookup closes every socket it opened, so that an answer which comes late from a server
+    it gave up on reaches nobody."""
+
+    def looked_up_with_tracked_sockets(self):
+        """One lookup, and the sockets it made."""
+        del TrackedSocket.made[:]
+        self.addCleanup(TrackedSocket.made.clear)
+        with mock.patch.object(socket, "socket", TrackedSocket):
+            self.look_up()
+        return list(TrackedSocket.made)
+
+    def test_the_socket_of_the_server_given_up_on_is_closed_when_the_others_answer_is_taken(self):
+        self.spare.answer = answer_it
+        made = self.looked_up_with_tracked_sockets()
+        self.assertEqual([s.fileno() for s in made], [-1, -1])
+
+    def test_both_sockets_are_closed_when_neither_server_answers(self):
+        self.given(UPSTREAM_WAIT=0.02)
+        made = self.looked_up_with_tracked_sockets()
+        self.assertEqual([s.fileno() for s in made], [-1, -1])
+
+    def test_a_late_answer_to_an_earlier_lookup_is_never_given_to_a_different_lookup(self):
+        """The first server stays silent for one lookup, which the spare answers. When the next
+        lookup's question reaches it, it sends its late answer to the first question, to the
+        socket of the second (as would happen if the second were given the same port number),
+        and only then the answer to the second. The late answer must be thrown away."""
+        earlier = query("earlier.example.com")
+        self.spare.answer = answer_it
+        self.assertTrue(server.same_question(earlier, server.forward_udp(earlier)))
+        self.notes.forget()                                     # the first server is asked first again
+
+        def late_then_right(pretend, data, addr):
+            pretend.send(fake_answer(earlier)[:-4] + bytes([6, 6, 6, 6]), addr)
+            pretend.send(fake_answer(data), addr)
+        self.first.answer, self.spare.answer = late_then_right, None
+        resp = self.look_up("later.example.com")
+        self.assertEqual((server.parse_question(resp)[0], resp[-4:]), ("later.example.com", bytes([93, 184, 216, 34])))
+
+
+class ForgedAnswersOnEitherSocket(TwoServers):
+    """The defence against forged answers holds on both sockets of a lookup: an answer is taken
+    only from the server that socket asked, with the id and the question that were sent. In each
+    test the bad answer is sent first and the true one after it, to the same socket, so the bad
+    one is always looked at first; were it taken, the lookup would give its address, 6.6.6.6."""
+
+    def bad_then_true(self, bad):
+        """What a pretend server does to try one kind of bad answer: `bad` sends it, then the
+        true answer follows."""
+        def answer(pretend, data, addr):
+            bad(pretend, data, addr)
+            pretend.send(fake_answer(data), addr)
+        return answer
+
+    def on_the_spares_socket(self, bad):
+        """The first server is silent, and the spare sends the bad answer and then the true one."""
+        self.spare.answer = self.bad_then_true(bad)
+        return self.look_up()[-4:]
+
+    def on_the_first_socket_with_both_asked(self, bad):
+        """The spare is silent; the first server waits until the spare has been asked too, then
+        sends the bad answer and the true one."""
+        def answer(pretend, data, addr):
+            self.spare.heard.wait(30)
+            self.bad_then_true(bad)(pretend, data, addr)
+        self.first.answer = answer
+        return self.look_up()[-4:]
+
+    def from_a_stranger(self, pretend, data, addr):
+        """The right id and question, from an address that was not asked."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger:
+            stranger.bind(("127.0.0.1", 0))
+            stranger.sendto(fake_answer(data)[:-4] + bytes([6, 6, 6, 6]), addr)
+
+    def with_the_wrong_id(self, pretend, data, addr):
+        """From the server asked, but with another id."""
+        pretend.send(b"\x00\x00" + fake_answer(data)[2:-4] + bytes([6, 6, 6, 6]), addr)
+
+    def to_another_question(self, pretend, data, addr):
+        """From the server asked, with the right id, but answering some other name."""
+        pretend.send(fake_answer(data[:2] + query("evil.example.net")[2:])[:-4] + bytes([6, 6, 6, 6]), addr)
+
+    def test_an_answer_from_a_stranger_is_ignored_on_the_spares_socket(self):
+        self.assertEqual(self.on_the_spares_socket(self.from_a_stranger), bytes([93, 184, 216, 34]))
+
+    def test_an_answer_with_the_wrong_id_is_ignored_on_the_spares_socket(self):
+        self.assertEqual(self.on_the_spares_socket(self.with_the_wrong_id), bytes([93, 184, 216, 34]))
+
+    def test_an_answer_to_a_different_question_is_ignored_on_the_spares_socket(self):
+        self.assertEqual(self.on_the_spares_socket(self.to_another_question), bytes([93, 184, 216, 34]))
+
+    def test_an_answer_from_a_stranger_is_ignored_on_the_first_socket_once_both_are_asked(self):
+        self.assertEqual(self.on_the_first_socket_with_both_asked(self.from_a_stranger), bytes([93, 184, 216, 34]))
+
+    def test_an_answer_with_the_wrong_id_is_ignored_on_the_first_socket_once_both_are_asked(self):
+        self.assertEqual(self.on_the_first_socket_with_both_asked(self.with_the_wrong_id), bytes([93, 184, 216, 34]))
+
+    def test_an_answer_to_a_different_question_is_ignored_on_the_first_socket_once_both_are_asked(self):
+        self.assertEqual(self.on_the_first_socket_with_both_asked(self.to_another_question), bytes([93, 184, 216, 34]))
+
+    def test_the_spares_answer_sent_to_the_first_servers_socket_is_ignored(self):
+        """Each socket takes answers from its own server only: the spare is a stranger to the
+        socket that asked the first server. The spare sends its answer there, and the first
+        server's true answer follows it to the same socket."""
+        def to_the_wrong_socket(pretend, data, addr):
+            self.first.heard.wait(30)
+            pretend.send(fake_answer(data)[:-4] + bytes([6, 6, 6, 6]), self.first.came_from[0])
+            self.first.send(fake_answer(data), self.first.came_from[0])
+        self.spare.answer = to_the_wrong_socket
+        self.assertEqual(self.look_up()[-4:], bytes([93, 184, 216, 34]))
+
+
+class AServerThatFailsIsAskedLast(TwoServers):
+    """forward_udp() with ServerNotes: a server that has just failed twice running is asked
+    after the other for half a minute."""
+
+    def spare_left_alone(self):
+        """From now on the spare is asked only if the server asked first says nothing for half a
+        minute, which no pretend server does: so who was asked shows who was asked first."""
+        self.given(SPARE_AFTER=30)
+
+    def test_the_third_lookup_after_two_failures_goes_to_the_spare_first(self):
+        self.the_first_fails_twice()
+        self.spare_left_alone()
+        self.look_up("three.example.com")
+        self.assertEqual(self.first.all_asked(), ["one.example.com", "two.example.com"])
+
+    def test_one_failure_alone_leaves_the_first_server_first(self):
+        self.spare.answer = answer_it
+        self.look_up("one.example.com")
+        self.spare_left_alone()
+        self.first.answer = answer_it
+        self.look_up("two.example.com")
+        self.assertEqual(self.spare.all_asked(), ["one.example.com"])
+
+    def test_after_the_quiet_time_the_first_server_is_tried_first_again(self):
+        self.the_first_fails_twice()
+        self.spare_left_alone()
+        self.first.answer = answer_it
+        self.now += server.PASS_OVER_FOR
+        self.look_up("three.example.com")
+        self.assertEqual(self.spare.all_asked(), ["one.example.com", "two.example.com"])
+
+    def test_until_the_quiet_time_is_over_the_spare_stays_first(self):
+        self.the_first_fails_twice()
+        self.spare_left_alone()
+        self.first.answer = answer_it
+        self.now += server.PASS_OVER_FOR - 1
+        self.look_up("three.example.com")
+        self.assertEqual(self.first.all_asked(), ["one.example.com", "two.example.com"])
+
+    def test_a_server_that_fails_again_when_tried_first_is_put_back_after_that_one_failure(self):
+        self.the_first_fails_twice()
+        self.now += server.PASS_OVER_FOR
+        self.look_up("three.example.com")                       # tried first, silent, the spare answers
+        self.spare_left_alone()
+        self.look_up("four.example.com")
+        self.assertEqual(self.first.all_asked(), ["one.example.com", "two.example.com", "three.example.com"])
+
+    def test_a_server_that_answers_when_tried_first_again_stays_first(self):
+        self.the_first_fails_twice()
+        self.now += server.PASS_OVER_FOR
+        self.spare_left_alone()
+        self.first.answer = answer_it
+        self.look_up("three.example.com")
+        self.look_up("four.example.com")
+        self.assertEqual(self.spare.all_asked(), ["one.example.com", "two.example.com"])
+
+    def test_a_server_being_passed_over_is_still_asked_as_the_spare(self):
+        self.the_first_fails_twice()
+        self.first.answer, self.spare.answer = answer_it, None
+        self.assertEqual(self.look_up("three.example.com")[-4:], bytes([93, 184, 216, 34]))
+
+    def test_an_answer_given_as_the_spare_puts_a_server_first_again(self):
+        self.the_first_fails_twice()
+        self.first.answer, self.spare.answer = answer_it, None
+        self.look_up("three.example.com")
+        self.assertEqual(self.notes.in_order(server.UPSTREAMS)[0], self.first.address)
+
+
+class ListsOfTheirOwn(TwoServers):
+    """A list handed to forward_udp() or forward_tcp() (the home router's, for home-network
+    names) keeps its own order, never falls to the house's servers, and neither reads nor writes
+    what is held against them."""
+
+    def setUp(self):
+        super().setUp()
+        self.router = PretendServer(self)
+
+    def test_a_router_that_does_not_answer_marks_nothing(self):
+        self.given(UPSTREAM_WAIT=0.01)
+        for _ in range(3):
+            self.assertIsNone(server.forward_udp(query("printer.lan"), servers=[self.router.address]))
+        self.assertEqual((self.notes.failures, self.notes.until), ({}, {}))
+
+    def test_a_home_name_never_falls_to_the_houses_servers_when_the_router_is_silent(self):
+        self.given(UPSTREAM_WAIT=0.01)
+        self.first.answer = self.spare.answer = answer_it
+        server.forward_udp(query("printer.lan"), servers=[self.router.address])
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), ([], []))
+
+    def test_a_router_that_answers_is_not_noted_as_the_server_answering(self):
+        self.router.answer = answer_it
+        server.forward_udp(query("printer.lan"), servers=[self.router.address])
+        self.assertIsNone(self.notes.answering)
+
+    def test_a_list_of_its_own_is_asked_in_its_own_order_whatever_is_held_against_its_servers(self):
+        for _ in range(2):
+            self.notes.note(server.UPSTREAMS, self.spare.address, [self.first.address])
+        self.first.answer = self.spare.answer = answer_it
+        server.forward_udp(query("printer.lan"), servers=[self.first.address, self.spare.address])
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["printer.lan"], []))
+
+    def test_a_list_of_its_own_is_asked_in_turn_each_for_the_whole_wait(self):
+        with mock.patch.object(server, "ask_servers", return_value=(None, None, [])) as asked:
+            server.forward_udp(query("printer.lan"), servers=[self.router.address])
+        self.assertEqual(asked.call_args[0][1:], ([self.router.address], 30, 30))
+
+    def test_the_question_about_the_other_time_service_goes_to_the_houses_servers_like_any_name(self):
+        """It is a name on the internet, asked with no list of its own, so it gets the early
+        spare and the record of which server is answering."""
+        self.first.answer = answer_it
+        self.given(remember_answer=lambda key, resp: None, cached_answer=lambda *a, **k: None)
+        for name in ("time_given", "time_missed", "time_last"):
+            self.addCleanup(setattr, server.S, name, getattr(server.S, name))
+        ask = query("ntp-g7g.amazon.com")
+        server.time_from_elsewhere(ask, 1, len(ask), server.forward_udp)
+        self.assertEqual(self.first.all_asked(), [server.TIME_SOURCE])
+
+
+class PretendTcpServer:
+    """A pretend DNS server on this computer that answers over TCP, noting each name asked."""
+
+    def __init__(self, test):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(5)
+        self.address = self.listener.getsockname()
+        self.asked = []
+        self.closed = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        test.addCleanup(self.close)
+
+    def serve(self):
+        """Answer one question per connection, until close() connects and says nothing."""
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    data = server.recv_exact(conn, int.from_bytes(server.recv_exact(conn, 2), "big"))
+                except (OSError, ValueError):
+                    if self.closed:
+                        return
+                    continue
+                self.asked.append(server.parse_question(data)[0])
+                resp = fake_answer(data)
+                conn.sendall(len(resp).to_bytes(2, "big") + resp)
+
+    def close(self):
+        """Stop the thread once it has answered every connection made before this one."""
+        if self.closed:
+            return
+        self.closed = True
+        socket.create_connection(self.address, timeout=30).close()
+        self.thread.join(30)
+        self.listener.close()
+
+    def all_asked(self):
+        """Every name this server was asked about, for good (the server is closed first)."""
+        self.close()
+        return list(self.asked)
+
+
+class LookupsOverTcpAndTheServers(unittest.TestCase):
+    """forward_tcp(): asked in turn as before, in the order the record of the servers gives,
+    without writing to that record."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.notes = server.ServerNotes(clock=lambda: self.now)
+        self.first, self.spare = PretendTcpServer(self), PretendTcpServer(self)
+        for name, value in (("HOUSE_SERVERS", self.notes), ("UPSTREAMS", [self.first.address, self.spare.address]),
+                            ("say", lambda *words, **how: None)):
+            patch = mock.patch.object(server, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_first_server_is_asked_on_an_ordinary_day(self):
+        self.assertEqual(server.forward_tcp(query("www.bbc.co.uk"))[-4:], bytes([93, 184, 216, 34]))
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["www.bbc.co.uk"], []))
+
+    def test_a_server_being_passed_over_is_not_asked_first_over_tcp_either(self):
+        for _ in range(2):
+            self.notes.note(server.UPSTREAMS, self.spare.address, [self.first.address])
+        server.forward_tcp(query("www.bbc.co.uk"))
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), ([], ["www.bbc.co.uk"]))
+
+    def test_the_spare_is_used_over_tcp_when_the_first_cannot_be_reached(self):
+        self.first.close()
+        self.assertEqual(server.forward_tcp(query("www.bbc.co.uk"))[-4:], bytes([93, 184, 216, 34]))
+
+    def test_a_failure_over_tcp_is_not_held_against_a_server(self):
+        self.first.close()
+        for _ in range(3):
+            server.forward_tcp(query("www.bbc.co.uk"))
+        self.assertEqual((self.notes.failures, self.notes.until), ({}, {}))
+
+    def test_a_list_of_its_own_is_asked_in_its_own_order_over_tcp(self):
+        for _ in range(2):
+            self.notes.note(server.UPSTREAMS, self.spare.address, [self.first.address])
+        server.forward_tcp(query("printer.lan"), servers=[self.first.address, self.spare.address])
+        self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["printer.lan"], []))
+
+    def test_each_server_is_given_four_seconds_over_tcp_as_before(self):
+        self.assertEqual(server.UPSTREAM_TCP_WAIT, 4)
+
+
+A_SERVER, B_SERVER = ("192.0.2.1", 53), ("192.0.2.2", 53)       # addresses kept for examples; never sent to
+PAIR = [A_SERVER, B_SERVER]
+
+
+class RememberingAServerThatFails(unittest.TestCase):
+    """ServerNotes by itself, with a clock the test holds: which server is asked first, what the
+    log is told, and what the status says. Nothing is sent anywhere."""
+
+    def setUp(self):
+        self.now = 5000.0
+        self.said = []
+        self.notes = server.ServerNotes(clock=lambda: self.now)
+        patch = mock.patch.object(server, "say", lambda *words, **how: self.said.append(" ".join(str(w) for w in words)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fails(self, failing=A_SERVER, times=1, answered=B_SERVER):
+        """Lookups that `failing` did not answer and `answered` did (None: nobody did)."""
+        for _ in range(times):
+            silent = [failing] if answered else PAIR
+            self.notes.note(PAIR, answered, silent)
+
+    def answers(self, who=A_SERVER):
+        """A lookup that this server answered, with nobody silent."""
+        self.notes.note(PAIR, who)
+
+    def order(self):
+        """The order the pair would be asked in now."""
+        return self.notes.in_order(PAIR)
+
+    def test_nothing_held_against_anyone_gives_the_usual_order(self):
+        self.assertIs(self.order(), PAIR)
+
+    def test_one_failure_leaves_the_usual_order(self):
+        self.fails()
+        self.assertEqual(self.order(), PAIR)
+
+    def test_two_failures_running_put_a_server_last(self):
+        self.fails(times=2)
+        self.assertEqual(self.order(), [B_SERVER, A_SERVER])
+
+    def test_an_answer_between_two_failures_starts_the_count_again(self):
+        self.fails()
+        self.answers()
+        self.fails()
+        self.assertEqual(self.order(), PAIR)
+
+    def test_a_server_is_asked_last_for_thirty_seconds(self):
+        self.assertEqual(server.PASS_OVER_FOR, 30)
+
+    def test_a_server_is_asked_last_after_two_failures_running(self):
+        self.assertEqual(server.PASS_OVER_AFTER, 2)
+
+    def test_a_second_before_its_time_is_up_a_server_is_still_asked_last(self):
+        self.fails(times=2)
+        self.now += server.PASS_OVER_FOR - 1
+        self.assertEqual(self.order(), [B_SERVER, A_SERVER])
+
+    def test_when_its_time_is_up_a_server_is_tried_first_again(self):
+        self.fails(times=2)
+        self.now += server.PASS_OVER_FOR
+        self.assertEqual(self.order(), PAIR)
+
+    def test_a_time_that_has_run_out_is_cleared_away_so_the_next_lookup_is_cheap_again(self):
+        self.fails(times=2, answered=None)                      # both, as when the internet was down
+        self.answers()
+        self.now += server.PASS_OVER_FOR
+        self.order()
+        self.assertEqual(self.notes.until, {})
+
+    def test_a_time_that_has_not_run_out_is_kept_when_another_is_cleared_away(self):
+        for _ in range(2):
+            self.notes.note(PAIR, None, [B_SERVER])
+        self.now += server.PASS_OVER_FOR - 1
+        for _ in range(2):
+            self.notes.note(PAIR, None, [A_SERVER])
+        self.now += 1                                           # the spare's time is up, the first's is not
+        self.assertEqual((self.order(), list(self.notes.until)), ([B_SERVER, A_SERVER], [A_SERVER]))
+
+    def test_how_often_a_server_failed_is_kept_when_its_time_is_cleared_away(self):
+        self.fails(times=2)
+        self.now += server.PASS_OVER_FOR
+        self.order()
+        self.fails()
+        self.assertEqual(self.order(), [B_SERVER, A_SERVER])
+
+    def test_one_more_failure_after_its_time_is_up_puts_it_last_again(self):
+        self.fails(times=2)
+        self.now += server.PASS_OVER_FOR
+        self.fails()
+        self.assertEqual(self.order(), [B_SERVER, A_SERVER])
+
+    def test_an_answer_wipes_what_was_held_against_a_server(self):
+        self.fails(times=2)
+        self.answers()
+        self.fails()
+        self.assertEqual(self.order(), PAIR)
+
+    def test_with_every_server_failing_the_usual_order_is_kept(self):
+        self.fails(times=2, answered=None)
+        self.assertEqual(self.order(), PAIR)
+
+    def test_the_spare_failing_changes_nothing(self):
+        self.fails(B_SERVER, times=2, answered=A_SERVER)
+        self.assertEqual(self.order(), PAIR)
+
+    def test_a_list_of_other_servers_comes_back_as_it_was_given(self):
+        self.fails(times=2)
+        others = [("192.0.2.9", 53), B_SERVER]
+        self.assertEqual(self.notes.in_order(others), others)
+
+    def test_the_clock_used_is_the_steady_one(self):
+        self.assertIs(server.ServerNotes()._clock, time.monotonic)
+
+    def test_an_ordinary_lookup_takes_no_lock_and_reads_no_clock(self):
+        """The cost to every lookup on an ordinary day: two looks at an empty dictionary."""
+        def never():
+            raise AssertionError("an ordinary lookup read the clock")
+        notes = server.ServerNotes(clock=never)
+        notes._lock = None                                      # taking it would raise
+        self.assertIs(notes.in_order(PAIR), PAIR)
+        notes.note(PAIR, A_SERVER)
+        self.assertEqual(notes.answering, A_SERVER)
+
+    def test_a_lookup_answered_by_the_spare_while_the_first_is_passed_over_takes_no_lock(self):
+        self.fails(times=2)
+        self.notes._lock, self.notes.answering = None, None     # taking the lock would raise
+        self.answers(B_SERVER)
+        self.assertEqual(self.notes.answering, B_SERVER)
+
+    def test_a_fault_in_the_note_keeping_is_not_raised(self):
+        self.notes._lock = None                                 # so that the slower path raises
+        self.assertIsNone(self.notes.note(PAIR, B_SERVER, [A_SERVER]))
+
+    def test_many_threads_at_once_lose_no_failure(self):
+        """Eight threads note 500 failures each, with a ninth reading the order all the while;
+        every one must be counted."""
+        self.notes = server.ServerNotes(clock=lambda: 5000.0)
+        go, wrong = threading.Event(), []
+
+        def fail_often():
+            go.wait(30)
+            for _ in range(500):
+                self.notes.note(PAIR, B_SERVER, [A_SERVER])
+
+        def read_often():
+            go.wait(30)
+            for _ in range(2000):
+                if sorted(self.notes.in_order(PAIR)) != PAIR:
+                    wrong.append(1)
+
+        threads = [threading.Thread(target=fail_often, daemon=True) for _ in range(8)]
+        threads.append(threading.Thread(target=read_often, daemon=True))
+        for thread in threads:
+            thread.start()
+        go.set()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual((self.notes.failures, wrong), ({A_SERVER: 4000}, []))
+
+    def test_many_threads_failing_and_answering_leave_a_record_that_agrees_with_itself(self):
+        """Whatever order the notes land in, a server is only ever asked last, or remembered as
+        put behind another, while failures are held against it."""
+        go = threading.Event()
+
+        def fail_and_answer(n):
+            go.wait(30)
+            for i in range(400):
+                if (i + n) % 3:
+                    self.notes.note(PAIR, B_SERVER, [A_SERVER])
+                else:
+                    self.notes.note(PAIR, A_SERVER)
+
+        threads = [threading.Thread(target=fail_and_answer, args=(n,), daemon=True) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        go.set()
+        for thread in threads:
+            thread.join(60)
+        notes = self.notes
+        self.assertTrue(set(notes.until) <= set(notes.failures) and set(notes.behind) <= set(notes.failures),
+                        (notes.failures, notes.until, notes.behind))
+
+    # What the log is told.
+
+    def test_the_log_says_once_when_the_first_server_is_put_behind_the_spare(self):
+        self.fails(times=2)
+        self.assertEqual(self.said, [
+            "The DNS server 192.0.2.1 did not answer the last 2 lookups sent to it in time, so 192.0.2.2 is asked "
+            "first for now and 192.0.2.1 is tried again every 30 seconds. Lookups are still answered, and nothing "
+            "needs doing."])
+
+    def test_the_log_says_nothing_after_one_failure(self):
+        self.fails()
+        self.assertEqual(self.said, [])
+
+    def test_the_log_says_nothing_more_while_the_server_goes_on_failing(self):
+        self.fails(times=2)
+        for _ in range(20):
+            self.now += server.PASS_OVER_FOR
+            self.fails()
+        self.assertEqual(len(self.said), 1)
+
+    def test_the_log_says_when_the_server_answers_again(self):
+        self.fails(times=2)
+        self.now += server.PASS_OVER_FOR
+        self.answers()
+        self.assertEqual(self.said[1:], ["The DNS server 192.0.2.1 is answering lookups again, and is asked in its "
+                                         "usual turn again."])
+
+    def test_the_log_says_nothing_of_an_answer_from_a_server_that_was_never_put_behind(self):
+        self.fails()
+        self.answers()
+        self.assertEqual(self.said, [])
+
+    def test_a_server_that_comes_and_goes_for_an_hour_makes_two_lines(self):
+        for _ in range(60):
+            self.fails(times=2)
+            self.now += server.PASS_OVER_FOR
+            self.answers()
+            self.now += 29
+        self.assertEqual(len(self.said), 2)
+
+    def test_the_next_line_after_the_quiet_hour_says_how_often_it_happened(self):
+        for _ in range(5):
+            self.fails(times=2)
+            self.now += server.PASS_OVER_FOR
+            self.answers()
+        self.now += server.SERVER_SAY_QUIET
+        self.fails(times=2)
+        self.assertTrue(self.said[-1].endswith("nothing needs doing. This has happened 5 times since it was last said."),
+                        self.said[-1])
+
+    def test_an_answer_is_said_only_when_the_failure_before_it_was(self):
+        """Otherwise a server coming and going would get a line each time it came back."""
+        self.fails(times=2)
+        self.answers()
+        del self.said[:]
+        self.fails(times=2)                                     # within the quiet hour: not said
+        self.answers()
+        self.assertEqual(self.said, [])
+
+    def test_trouble_that_began_unsaid_and_goes_on_is_said_once_the_quiet_hour_is_over(self):
+        self.fails(times=2)
+        self.answers()
+        self.fails(times=2)                                     # within the quiet hour: not said
+        del self.said[:]
+        self.now += server.SERVER_SAY_QUIET
+        self.fails()                                            # tried first again, and silent still
+        self.assertEqual(len(self.said), 1)
+
+    def test_the_log_is_not_told_that_servers_changed_places_when_both_are_failing(self):
+        self.fails(times=3, answered=None)
+        self.assertEqual(self.said, [])
+
+    def test_the_log_is_not_told_when_the_spare_fails_for_it_was_last_already(self):
+        self.fails(B_SERVER, times=3, answered=A_SERVER)
+        self.assertEqual(self.said, [])
+
+    def test_a_fault_in_the_saying_is_not_raised(self):
+        with mock.patch.object(server, "say", side_effect=OSError("the output is closed")):
+            self.fails(times=2)
+        self.assertEqual(self.order(), [B_SERVER, A_SERVER])
+
+    def test_the_line_is_said_once_the_lock_has_been_let_go(self):
+        """Printing can wait on whatever reads the output; no other lookup may wait behind it."""
+        free = []
+
+        def say_and_try_the_lock(*words, **how):
+            free.append(self.notes._lock.acquire(False))
+            if free[-1]:
+                self.notes._lock.release()
+        with mock.patch.object(server, "say", say_and_try_the_lock):
+            self.fails(times=2)
+        self.assertEqual(free, [True])
+
+    # What the status says.
+
+    def test_on_an_ordinary_day_the_status_names_the_first_server_and_passes_nobody_over(self):
+        self.answers()
+        self.assertEqual(self.notes.view(PAIR), {"asked_first": "192.0.2.1", "answering": "192.0.2.1", "passed_over": []})
+
+    def test_before_any_lookup_the_status_names_no_server_as_answering(self):
+        self.assertEqual(self.notes.view(PAIR)["answering"], "")
+
+    def test_the_status_names_the_server_being_passed_over_and_the_one_asked_first(self):
+        self.fails(times=2)
+        self.assertEqual(self.notes.view(PAIR), {"asked_first": "192.0.2.2", "answering": "192.0.2.2",
+                                                 "passed_over": ["192.0.2.1"]})
+
+    def test_the_status_stops_naming_a_server_as_passed_over_when_its_time_is_up(self):
+        self.fails(times=2)
+        self.now += server.PASS_OVER_FOR
+        self.assertEqual(self.notes.view(PAIR)["passed_over"], [])
+
+    def test_with_both_failing_the_status_names_nobody_answering_and_nobody_passed_over(self):
+        self.fails(times=2, answered=None)
+        self.assertEqual(self.notes.view(PAIR), {"asked_first": "192.0.2.1", "answering": "", "passed_over": []})
+
+    def test_forgetting_holds_nothing_against_any_server(self):
+        self.fails(times=2)
+        self.notes.forget()
+        self.assertEqual((self.order(), self.notes.view(PAIR)["answering"]), (PAIR, ""))
+
+
+class StatusOfTheInternetsServers(Base):
+    """GET /api/status says which of the internet's DNS servers is in use ("internet_dns")."""
+
+    def test_the_status_carries_the_state_of_the_internets_servers(self):
+        told = server.api_status()["internet_dns"]
+        self.assertEqual(told, {"asked_first": server.UPSTREAMS[0][0], "answering": "", "passed_over": []})
+
+    def test_the_status_is_read_from_what_is_held_against_the_houses_servers(self):
+        first, spare = server.UPSTREAMS
+        with mock.patch.object(server, "say", lambda *words, **how: None):
+            for _ in range(2):
+                server.HOUSE_SERVERS.note(server.UPSTREAMS, spare, [first])
+        self.addCleanup(server.HOUSE_SERVERS.forget)
+        self.assertEqual(server.api_status()["internet_dns"],
+                         {"asked_first": spare[0], "answering": spare[0], "passed_over": [first[0]]})
+
+    def test_each_test_starts_with_nothing_held_against_any_server(self):
+        self.assertEqual((server.HOUSE_SERVERS.failures, server.HOUSE_SERVERS.answering), ({}, None))
+
+    def test_the_houses_servers_are_cloudflares_then_googles(self):
+        self.assertEqual(server.UPSTREAMS, [("1.1.1.1", 53), ("8.8.8.8", 53)])
 
 
 class LiveFilter(Base):

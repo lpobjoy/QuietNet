@@ -163,6 +163,8 @@ class Base(unittest.TestCase):
         server.v6_wanted.clear()
         server.S.other_dns = {}
         server.S.shared_left, server.S.plan_cache = {}, {}
+        # Nothing is held against any of the internet's DNS servers, real or stand-in.
+        server.HOUSE_SERVERS.forget()
 
     def schedule(self, **kw):
         body = {"name": "Bedtime", "scope": "device:" + KID, "days": [0, 1, 2, 3, 4, 5, 6],
