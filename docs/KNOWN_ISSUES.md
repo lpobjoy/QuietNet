@@ -169,6 +169,17 @@ Three additions to device names, after a household's three Echo speakers showed 
 - **The register is not QuietNet's and is not shipped.** It is fetched from the IEEE's site when the owner asks, and stays on the Pi; about 4 MB to download, about 40,000 names in memory. There is no automatic refresh. If the IEEE moves the file or changes its layout the download fails with a message and the old register is kept.
 - **Through the relay the register's card and the makers appear only once the relay has been redeployed,** since the relay serves its own copy of the page.
 
+### 109. The log and the full log: tried on a Mac, not on a Pi; no switch on the page (16 December)
+
+QuietNet now keeps what it says in memory (`GET /api/log`), and the owner can switch on a full log with a line for every lookup and request (`POST /api/full-log`).
+
+- **Tried on a Mac, not on a Pi.** A copy was run on a Mac, the full log switched on, lookups made over UDP and TCP and the lines read back, and the switch was still on after a restart. It has not run on a Pi, with a household's lookups, or with the enforcer steering. What a line per lookup costs a Pi under a busy house has not been measured: each is one small text kept in memory. Manual steps 100 to 102 in [Testing](TESTING.md).
+- **The full log holds what every device looked up.** That is the same as the history holds, and like the history it can be read by anyone who can reach the dashboard's port on the Pi, and through the relay by the signed-in owner. It is kept in memory only, at most 20,000 lines, and goes at a restart and whenever any history is forgotten. It is off unless switched on, and switches itself off.
+- **No switch on the dashboard page.** It is switched and read with `curl` on the Pi, or from another computer through an SSH tunnel to the dashboard's port.
+- **Lines are lost when the log is full or QuietNet restarts.** On a busy house 20,000 lines may be less than an hour. A reader that falls behind is told how many it missed.
+- **The summary comes once a minute** and only while the full log is on.
+- **Not everything gives detail yet.** The device watcher (which device has which address), the network scan, the name finder and IPv6 steering say only what they said before: their problems.
+
 ### 108. Following a change of connection: tried on a real kernel, not on a Pi (14 December)
 
 The enforcer now moves to the network card the Pi is using when that changes (a cable plugged in beside Wi-Fi, Wi-Fi switched off), and the home page says when the Pi is joined to the home network twice.

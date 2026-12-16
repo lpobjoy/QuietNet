@@ -454,6 +454,7 @@ STARTS_NOTHING = {
     "threading", "Thread", "enforcer", "cloud_agent",
     "start", "stop", "cancel", "available", "reason", "start_listeners",
     "ask_to_stop",          # called on the trial announcer, which has a stand-in
+    "say", "voice", "detail",   # the log: each only keeps a line in memory, or makes a function that does
 }
 
 

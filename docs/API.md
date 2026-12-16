@@ -176,10 +176,19 @@ For QuietNet's own computer, `kill`, `off` and `schedule` never appear: it is ex
 
 `on` is this scope's own switch. `from` explains a block inherited from a wider scope or a schedule. For a device that is being given another device's rules for now (`device_notices`, `same` true), what reaches it from that device reads "for Wilf's iPad, which this device may be".
 
+### The log
+
+| Request | Returns |
+| --- | --- |
+| `GET /api/log?after=<number>&most=<count>` | What QuietNet has said, held in memory: `{"full", "until", "now", "newest", "missed", "lines": [{"n", "at", "part", "text"}, ...]}`. Each line has a number `n` that only goes up, the time `at` it was kept, the `part` of QuietNet it is about (`QuietNet`, `enforcer`, `relay link`, `announcement trial`, and with the full log on `lookup`, `page`, `summary`) and its `text`, one line of at most 500 characters. With `after`, the lines numbered above it, oldest first; without, the newest. `most` is how many to give (500 unless told; 5,000 at most). `newest` is the number of the last line kept, to send back as `after` next time. `missed` is how many lines after `after` were dropped before they could be read (20,000 are held). `full` says whether the full log is on, `until` when it goes off by itself (0 when off), `now` the Pi's time. `400` when `after` or `most` is not a whole number. Lookup lines name what each device asked for, as the history does; treat every part as text and escape it |
+
+The full log is switched with `POST /api/full-log` (under Changing). An example of a lookup line: `192.168.1.60 (Tablet) asked for example.com (A): answered 93.184.216.34 (asked the internet, 12 ms). 12.4 ms`.
+
 ### Changing
 
 | Request | Body | Notes |
 | --- | --- | --- |
+| `POST /api/full-log` | `{"on", "hours"?}` | Switch the full log on (only `"on": true` does) or off. While on, QuietNet keeps a line of detail for every lookup, dashboard request, enforcer change and relay request, and a summary each minute, for `GET /api/log`. `hours` is how long it stays on: 24 unless told, cut to between 0.1 and 168. Saved, so it survives a restart, and it goes off by itself. Returns `{"ok", "full", "until"}`. `400` when `hours` is not a number |
 | `POST /api/block` | `{"domain", "sure"?}` | The text is tidied first (scheme, path, port and `www.` removed). Returns `{"ok", "domain"}`. A name a device's own system needs is refused with `409` unless `sure` is `true`: see "Names a device's own system needs" below |
 | `POST /api/unblock` | `{"domain"}` | Adds an allow if the advert list would still block it |
 | `POST /api/forget` | `{"domain"}` | Removes both the block and the allow |

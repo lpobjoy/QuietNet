@@ -322,6 +322,87 @@ class Ticking(EnforcerCase):
         self.assertIn(["iptables", "-w", "5", "-I", "FORWARD", "-j", "QUIETNET"], [a for a, _ in self.commands])
 
 
+class Detail(EnforcerCase):
+    """The lines the enforcer gives for the server's full log: one each time something changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.notes = []
+        self.e.note = self.notes.append
+        self.sysctl_stuck = False
+        self.plan = {KID: {"off": False, "ips": {"203.0.113.5"}}}
+
+    def test_a_device_newly_steered_is_noted(self):
+        self.e._tick()
+        self.assertIn("Now steering %s: it is told the router is at this computer, on eth0." % KID, self.notes)
+
+    def test_a_device_still_steered_is_not_noted_again(self):
+        self.e._tick()
+        self.e._tick()
+        self.assertEqual(len([n for n in self.notes if n.startswith("Now steering")]), 1)
+
+    def test_new_firewall_rules_are_noted_with_how_many_devices_they_are_for(self):
+        self.e._tick()
+        self.assertIn("Loaded new firewall rules, for 1 steered device(s).", self.notes)
+
+    def test_firewall_rules_that_have_not_changed_are_not_noted_again(self):
+        self.e._tick()
+        self.e._tick()
+        self.assertEqual(len([n for n in self.notes if n.startswith("Loaded new firewall rules")]), 1)
+
+    def test_firewall_rules_that_would_not_load_are_not_noted_as_loaded(self):
+        self.nft_fails = True
+        self.e._tick()
+        self.assertEqual([n for n in self.notes if n.startswith("Loaded new firewall rules")], [])
+
+    def test_a_device_handed_back_is_noted(self):
+        self.e._tick()
+        self.plan = {}
+        self.e._tick()
+        self.assertIn("Handed back to the router: %s." % KID, self.notes)
+
+    def test_what_stops_all_steering_is_noted_once(self):
+        with mock.patch.object(enforcer, "sysctl_set", lambda key, value: None):     # forwarding can't be switched on
+            self.e._tick()
+            self.e._tick()
+        self.assertEqual(len([n for n in self.notes if n.startswith("Not steering anyone: ")]), 1)
+
+    def test_it_is_noted_when_nothing_stands_in_the_way_any_more(self):
+        with mock.patch.object(enforcer, "sysctl_set", lambda key, value: None):
+            self.e._tick()
+        self.e._tick()
+        self.assertIn("Nothing stands in the way of steering any more.", self.notes)
+
+    def test_a_slow_tick_is_noted(self):
+        clock = [100.0]
+
+        def slow_tick():
+            clock[0] += 3.2
+        self.e._tick = slow_tick
+        with mock.patch.object(enforcer.time, "monotonic", lambda: clock[0]):
+            self.e._timed_tick()
+        self.assertEqual(self.notes, ["A tick took 3.2 seconds; one is due every 2."])
+
+    def test_a_quick_tick_is_not_noted(self):
+        self.e._tick = lambda: None
+        self.e._timed_tick()
+        self.assertEqual(self.notes, [])
+
+    def test_a_tick_that_fails_is_reported_and_does_not_stop_the_loop(self):
+        def broken():
+            raise RuntimeError("no table")
+        self.e._tick = broken
+        self.e._timed_tick()
+        self.assertIn("Enforcer tick problem: no table", self.log)
+
+    def test_an_enforcer_given_nowhere_to_put_detail_still_steers(self):
+        e = enforcer.Enforcer(US, lambda: self.plan, lambda: self.hosts, log=self.log.append)
+        e.iface, e.gateway_ip, e.our_mac, e.backend, e.reason = "eth0", GATEWAY, OUR_MAC, "nft", ""
+        e._sock = FakeSocket()
+        e._tick()
+        self.assertTrue(e.status()["active"])
+
+
 class Safety(EnforcerCase):
     """The checks that stop the enforcer cutting a device off by mistake, and the hand-back paths."""
 

@@ -125,6 +125,22 @@ Because the Pi can't usually be reached from the internet directly, it works the
 
 After that, sign in to the relay from anywhere to control your Pi. Only your account can reach it, and the relay never stores your history or rules — it just passes your requests through to the Pi while you're looking. **Sign out** signs you out on every browser and device at once.
 
+## Watching it work
+
+QuietNet keeps what it says in memory, and you can read it on the Pi without `docker logs`:
+
+```
+curl -s http://127.0.0.1:8377/api/log
+```
+
+For a closer look, switch on the **full log** for a while (a day unless you say otherwise). It then keeps a line for every lookup (which device asked, for what, what it was told and why) and a summary each minute:
+
+```
+curl -s -X POST -H 'Content-Type: application/json' -d '{"on": true, "hours": 2}' http://127.0.0.1:8377/api/full-log
+```
+
+The full log shows what every device is looking up, as the history does. It is held in memory only, never written to disk, switches itself off, and its lookup lines go when you forget history. Send `{"on": false}` to switch it off sooner. See `docs/API.md`.
+
 ## Good to know
 
 - This computer has to be on and awake for the devices pointed at it to work.
