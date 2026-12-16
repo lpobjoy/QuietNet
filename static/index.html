@@ -921,7 +921,10 @@ function askPreview({title, intro, blocks, notes, buttons}){
 // What went wrong reading the saved data when QuietNet started (start_fault in the status), as a
 // notice at the top of every page. 'damaged': the data file was damaged, so it was put to one side
 // and QuietNet began afresh; shown until the owner presses the button. 'unread': QuietNet is running
-// without its saved settings, for as long as that lasts. An older Pi sends neither, and nothing is shown.
+// without its saved settings, for as long as that lasts. 'unread' with a file named: the data file was
+// damaged and put to one side, but no fresh one could be made; a restart then starts afresh and does
+// NOT bring the rules back, so that notice must never say it would. An older Pi sends neither, and
+// nothing is shown.
 function startNotice(f){
   if(!f) return '';
   const tech = f.detail ? ` <span class="small">Technical detail: ${esc(f.detail)}</span>` : '';
@@ -936,11 +939,26 @@ function startNotice(f){
       never delete it: remove it yourself when you no longer want it kept.
       What to do: set up your groups, rules and schedules again, then press the button.${tech}</span>
       <button class="btn" data-act="startread">I have read this</button></div>`;
+  if(f.kind === 'unread' && f.file) return `<div class="notice danger"><b>QuietNet's saved data was damaged and it could
+      not start afresh, so your rules are not in force.</b> When QuietNet started (${esc(ago(f.at))}) it could not read
+      its data file, which can happen when the power is cut while the file is being written. It put the damaged file to
+      one side, but could not make a new one in its place. Lookups are being answered and the built-in advert list is
+      in use, but nothing else is: no address or service you blocked, no schedule, no "internet off" switch, no kill
+      switch and no "Cut live connections".
+      Restarting will not bring your device names, groups, rules, schedules and history back: they were in the damaged
+      file. It was not deleted. It is <span class="mono">${esc(f.file)}</span> in QuietNet's data folder
+      (<span class="mono">${esc(f.folder)}</span>; on a Pi that is inside the Docker volume
+      <span class="mono">quietnet_quietnet-data</span>).
+      Anything you change here now lasts only until QuietNet restarts.
+      What to do: restart QuietNet (on a Pi, <span class="mono">sudo docker restart quietnet</span>). It will try again
+      to start afresh, and a notice here will then say what to set up again. If this notice is still here afterwards,
+      the technical detail says why no new data file could be made (the disk may be full), and on a Pi
+      <span class="mono">sudo docker logs quietnet</span> shows what QuietNet said as it started.${tech}</div>`;
   if(f.kind === 'unread') return `<div class="notice danger"><b>QuietNet could not read its saved settings when it started,
       so your rules are not in force.</b> Lookups are being answered and the built-in advert list is in use, but
       nothing else is: no address or service you blocked, no schedule, no "internet off" switch, no kill switch and no
       "Cut live connections", because they could not be read.
-      ${f.file ? `A damaged data file was put to one side as <span class="mono">${esc(f.file)}</span> and was not deleted; nothing else in your saved data was changed.` : 'Your saved data has been left as it is.'}
+      Your saved data has been left as it is.
       Anything you change here now lasts only until QuietNet restarts.
       What to do: restart QuietNet (on a Pi, <span class="mono">sudo docker restart quietnet</span>). If this notice is
       still here afterwards, the technical detail says why, and on a Pi

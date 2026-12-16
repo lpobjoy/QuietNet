@@ -11,6 +11,7 @@ import io
 import ipaddress
 import os
 import queue
+import re
 import socket
 import struct
 import sys
@@ -3557,11 +3558,12 @@ class TheListenerCarriesOn(Base):
     """The loop that takes lookups in over UDP is the house's internet. Nothing that goes wrong
     with one lookup may end it, and a fault that spoils every lookup must not fill the log."""
 
-    def listen(self, incoming, submit=None, **stand_ins):
+    def listen(self, incoming, submit=None, rest=None, **stand_ins):
         """Run udp_server on these (question, address) pairs or errors, one after another, then
         end it from outside. Each lookup taken in is handed to `submit` in place of the worker
-        team; left out, it is answered there and then. Returns the addresses whose lookups got
-        as far as a worker, and what was printed."""
+        team; left out, it is answered there and then. `rest` stands in for time.sleep, which
+        otherwise does nothing here. Returns the addresses whose lookups got as far as a worker,
+        and what was printed."""
         sock, reached, said = mock.Mock(), [], io.StringIO()
         sock.recvfrom.side_effect = list(incoming) + [KeyboardInterrupt()]
 
@@ -3571,7 +3573,7 @@ class TheListenerCarriesOn(Base):
             (submit or fn)(data, addr, source)
         stand_ins.setdefault("answer_query", mock.Mock(return_value=None))
         with mock.patch.multiple(server, Workers=lambda most: mock.Mock(submit=run_now), **stand_ins), \
-                mock.patch.object(server.time, "sleep", lambda seconds: None), contextlib.redirect_stdout(said):
+                mock.patch.object(server.time, "sleep", rest or (lambda seconds: None)), contextlib.redirect_stdout(said):
             with self.assertRaises(KeyboardInterrupt):
                 server.udp_server(sock)
         return reached, said.getvalue()
@@ -3626,6 +3628,70 @@ class TheListenerCarriesOn(Base):
     def test_nothing_is_said_while_all_is_well(self):
         _, said = self.listen(self.lookups(3))
         self.assertEqual(said, "")
+
+    def test_the_listener_rests_a_moment_after_an_unexpected_error_in_the_receiving(self):
+        """A receive that fails at once, every time, would otherwise keep a processor busy for
+        nothing for as long as it lasted."""
+        rest = mock.Mock()
+        self.listen([struct.error("unpack requires a buffer of 12 bytes")] * 3 + self.lookups(1), rest=rest)
+        self.assertEqual(rest.call_args_list, [mock.call(server.RECEIVE_PAUSE)] * 3)
+
+    def test_the_rest_after_a_fault_in_the_receiving_is_short(self):
+        """Lookups are not being taken in meanwhile."""
+        self.assertTrue(0 < server.RECEIVE_PAUSE <= 0.25)
+
+    def test_the_listener_does_not_rest_between_ordinary_lookups(self):
+        rest = mock.Mock()
+        self.listen(self.lookups(3), rest=rest)
+        rest.assert_not_called()
+
+    def test_the_listener_does_not_rest_after_a_lookup_it_could_not_take_in(self):
+        """That fault waited for a lookup to arrive, so it can't spin."""
+        rest = mock.Mock()
+        self.listen(self.lookups(3), share_key=mock.Mock(side_effect=KeyError("v6")), rest=rest)
+        rest.assert_not_called()
+
+    def with_a_made_up_clock(self):
+        """Give the listener's fault lines a clock the test moves (self.now), in place of the
+        steady one. Returns the stand-in for Faults to hand to listen()."""
+        self.now = 1000.0
+        real = server.Faults
+        return lambda what, lost="": real(what, lost, clock=lambda: self.now)
+
+    def test_a_fault_that_has_stopped_is_summed_up_at_the_first_lookup_after_the_hour(self):
+        """Three lookups are spoilt, the fourth is taken in an hour later, and all is well again
+        by the fifth. The first was said at once; the two counted after it must not go unsaid."""
+        faults = self.with_a_made_up_clock()
+
+        def whose(address):
+            """The first three lookups can't be taken in. The fourth comes an hour on."""
+            whose.asked += 1
+            if whose.asked <= 3:
+                raise KeyError("v6")
+            if whose.asked == 4:
+                self.now += 3600
+            return address
+        whose.asked = 0
+        _, said = self.listen(self.lookups(5), share_key=whose, Faults=faults)
+        self.assertEqual(said.splitlines()[1:],
+                         ["A lookup could not be taken in: that happened 2 more times after it was last said. Lookups "
+                          "left unanswered because of it, which the devices ask again: 2. QuietNet carries on."])
+
+    def test_a_fault_in_answering_that_has_stopped_is_summed_up_after_the_hour_too(self):
+        faults = self.with_a_made_up_clock()
+
+        def answer(data, address, forward):
+            """The first three lookups can't be answered. The fourth comes an hour on."""
+            answer.asked += 1
+            if answer.asked <= 3:
+                raise ZeroDivisionError("division by zero")
+            if answer.asked == 4:
+                self.now += 3600
+        answer.asked = 0
+        _, said = self.listen(self.lookups(5), answer_query=answer, Faults=faults)
+        self.assertEqual(said.splitlines()[1:],
+                         ["A lookup could not be answered: that happened 2 more times after it was last said. Lookups "
+                          "left unanswered because of it, which the devices ask again: 2. QuietNet carries on."])
 
     def test_only_an_ordinary_error_is_caught_so_the_end_of_the_program_is_never_held_up(self):
         sock = mock.Mock()
@@ -3697,6 +3763,96 @@ class SayingAFaultOnce(unittest.TestCase):
     def test_a_fault_in_the_saying_itself_is_not_raised(self):
         with mock.patch.object(server, "say", side_effect=OSError("the output is closed")):
             self.assertFalse(self.faults.note(KeyError("device")))
+
+    def flush(self):
+        """Say what has been counted and not said, if it is due, keeping what is printed."""
+        with contextlib.redirect_stdout(self.said):
+            return self.faults.flush()
+
+    def a_fault_for_ten_minutes(self):
+        """A fault once a second for ten minutes, costing forty lookups each time, which then
+        stops by itself. Only the first is said as it happens."""
+        for _ in range(600):
+            self.note(None, count=40)
+            self.now += 1
+
+    def test_a_fault_that_stops_within_the_hour_is_summed_up_when_the_hour_is_over(self):
+        """With no new fault to bring a line: the 599 counted after the first would otherwise
+        never be said, or be said days later in the line for some other fault."""
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.assertTrue(self.flush())
+        self.assertEqual(self.said.getvalue().splitlines()[1],
+                         "Could not save the history: that happened 599 more times after it was last said. Lookups "
+                         "lost: 23960. QuietNet carries on.")
+
+    def test_the_lines_together_say_everything_that_was_lost(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.assertEqual(sum(int(n) for n in re.findall(r"Lookups lost: (\d+)", self.said.getvalue())), 600 * 40)
+
+    def test_what_was_counted_is_not_summed_up_before_the_hour_is_over(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 2999                    # a second short of the hour since the first line
+        self.assertFalse(self.flush())
+        self.assertEqual(self.said.getvalue().count("\n"), 1)
+
+    def test_what_was_summed_up_is_not_said_a_second_time(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.now += 7200
+        self.assertFalse(self.flush())
+        self.assertEqual(self.said.getvalue().count("\n"), 2)
+
+    def test_a_later_fault_does_not_claim_what_an_earlier_one_cost(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.now += 86400
+        self.note(KeyError("device"), count=5)
+        self.assertEqual(self.said.getvalue().splitlines()[2],
+                         "Could not save the history (KeyError: 'device'). Lookups lost: 5. QuietNet carries on.")
+
+    def test_a_fault_soon_after_a_summing_up_waits_its_hour_like_any_other(self):
+        """The summing up is a line too: at most one an hour, whichever kind."""
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.now += 60
+        self.assertFalse(self.note(KeyError("device")))
+
+    def test_one_fault_counted_and_not_said_is_summed_up_in_the_singular(self):
+        self.note(KeyError("device"))
+        self.note(KeyError("device"), count=0)
+        self.now += 3600
+        self.flush()
+        self.assertEqual(self.said.getvalue().splitlines()[1],
+                         "Could not save the history: that happened 1 more time after it was last said. "
+                         "QuietNet carries on.")
+
+    def test_there_is_nothing_to_sum_up_when_every_fault_was_said(self):
+        self.note(KeyError("device"))
+        self.now += 7200
+        self.assertFalse(self.flush())
+
+    def test_there_is_nothing_to_sum_up_when_nothing_went_wrong(self):
+        self.assertFalse(self.flush())
+        self.assertEqual(self.said.getvalue(), "")
+
+    def test_looking_for_something_to_sum_up_takes_no_lock_while_there_is_nothing(self):
+        """It is called for every lookup taken in, so it must cost next to nothing."""
+        self.faults._lock = None            # anything that tried to take it would fail
+        with mock.patch.object(server, "say") as said:
+            self.assertFalse(self.faults.flush())
+        said.assert_not_called()
+
+    def test_a_fault_in_the_summing_up_itself_is_not_raised(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        with mock.patch.object(server, "say", side_effect=OSError("the output is closed")):
+            self.assertFalse(self.faults.flush())
 
     def test_the_time_of_day_changing_does_not_bring_a_line_forward(self):
         """It goes by the steady clock: a Pi's time of day jumps when it first hears the time."""

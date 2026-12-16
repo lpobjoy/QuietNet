@@ -711,7 +711,10 @@ class DashboardStartNotice(unittest.TestCase):
         page = read("static", "index.html")
         cls.page = page
         cls.notice = page[page.index("function startNotice(f){"):page.index("function renderChrome(){")]
-        cls.damaged = cls.notice[cls.notice.index("if(f.kind === 'damaged')"):cls.notice.index("if(f.kind === 'unread')")]
+        no_fresh_start = cls.notice.index("if(f.kind === 'unread' && f.file)")
+        cls.damaged = cls.notice[cls.notice.index("if(f.kind === 'damaged')"):no_fresh_start]
+        # A damaged file was put to one side but no fresh one could be made in its place.
+        cls.aside = cls.notice[no_fresh_start:cls.notice.index("if(f.kind === 'unread')")]
         cls.unread = cls.notice[cls.notice.index("if(f.kind === 'unread')"):]
         cls.chrome = page[page.index("function renderChrome(){"):page.index("/* ---------- internet switch")]
 
@@ -763,7 +766,7 @@ class DashboardStartNotice(unittest.TestCase):
                       "      \"Cut live connections\", because they could not be read.\n", self.unread)
 
     def test_running_without_settings_says_the_saved_data_was_left_alone(self):
-        self.assertIn(": 'Your saved data has been left as it is.'}", self.unread)
+        self.assertIn("because they could not be read.\n      Your saved data has been left as it is.\n", self.unread)
 
     def test_running_without_settings_says_changes_made_now_do_not_last(self):
         self.assertIn("Anything you change here now lasts only until QuietNet restarts.", self.unread)
@@ -774,9 +777,41 @@ class DashboardStartNotice(unittest.TestCase):
         self.assertIn("<span class=\"mono\">sudo docker logs quietnet</span> shows what QuietNet said as it started.",
                       self.unread)
 
-    def test_running_without_settings_names_a_damaged_file_that_was_put_aside_on_the_way(self):
-        self.assertIn("${f.file ? `A damaged data file was put to one side as <span class=\"mono\">${esc(f.file)}</span> "
-                      "and was not deleted; nothing else in your saved data was changed.` : ", self.unread)
+    def test_a_damaged_file_with_no_fresh_start_has_a_notice_of_its_own(self):
+        """It is chosen before the plain "could not read its settings" notice, by the file named."""
+        self.assertLess(self.notice.index("if(f.kind === 'unread' && f.file) return `"),
+                        self.notice.index("if(f.kind === 'unread') return `"))
+
+    def test_a_damaged_file_with_no_fresh_start_says_what_happened(self):
+        self.assertIn("<b>QuietNet's saved data was damaged and it could\n      not start afresh, so your rules are not "
+                      "in force.</b>", self.aside)
+        self.assertIn("It put the damaged file to\n      one side, but could not make a new one in its place.", self.aside)
+
+    def test_a_damaged_file_with_no_fresh_start_says_what_is_and_is_not_working(self):
+        self.assertIn("Lookups are being answered and the built-in advert list is\n      in use, but nothing else is: no "
+                      "address or service you blocked, no schedule, no \"internet off\" switch, no kill\n      switch "
+                      "and no \"Cut live connections\".", self.aside)
+
+    def test_a_damaged_file_with_no_fresh_start_says_a_restart_will_not_bring_the_rules_back(self):
+        self.assertIn("Restarting will not bring your device names, groups, rules, schedules and history back: they "
+                      "were in the damaged\n      file.", self.aside)
+
+    def test_a_damaged_file_with_no_fresh_start_never_says_the_saved_data_was_left_alone(self):
+        self.assertNotIn("left as it is", self.aside)
+        self.assertNotIn("nothing else in your saved data was changed", self.notice)
+
+    def test_a_damaged_file_with_no_fresh_start_says_it_was_not_deleted_and_where_it_is(self):
+        self.assertIn("It was not deleted. It is <span class=\"mono\">${esc(f.file)}</span> in QuietNet's data folder\n"
+                      "      (<span class=\"mono\">${esc(f.folder)}</span>", self.aside)
+
+    def test_a_damaged_file_with_no_fresh_start_says_what_to_do_and_what_the_restart_does(self):
+        self.assertIn("What to do: restart QuietNet (on a Pi, <span class=\"mono\">sudo docker restart quietnet</span>). "
+                      "It will try again\n      to start afresh, and a notice here will then say what to set up again.",
+                      self.aside)
+        self.assertIn("the technical detail says why no new data file could be made", self.aside)
+
+    def test_a_damaged_file_with_no_fresh_start_has_no_button_to_put_it_away(self):
+        self.assertNotIn("<button", self.aside)
 
     def test_running_without_settings_has_no_button_to_put_it_away(self):
         self.assertNotIn("<button", self.unread)
@@ -784,11 +819,12 @@ class DashboardStartNotice(unittest.TestCase):
     def test_the_technical_detail_is_escaped_and_shown_by_both(self):
         self.assertIn("const tech = f.detail ? ` <span class=\"small\">Technical detail: ${esc(f.detail)}</span>` : '';",
                       self.notice)
-        self.assertEqual((self.damaged.count("${tech}"), self.unread.count("${tech}")), (1, 1))
+        self.assertEqual((self.damaged.count("${tech}"), self.aside.count("${tech}"), self.unread.count("${tech}")),
+                         (1, 1, 1))
 
     def test_every_value_put_into_the_notice_is_escaped(self):
         values = re.findall(r"\$\{([^`}]*)\}", self.notice)
-        self.assertEqual([v for v in values if not v.startswith("esc(") and v not in ("tech", "f.file ? ")], [])
+        self.assertEqual([v for v in values if not v.startswith("esc(") and v != "tech"], [])
 
     def test_the_label_at_the_top_no_longer_says_the_home_is_protected(self):
         self.assertIn("} else if(st.start_fault && st.start_fault.kind === 'unread'){\n"

@@ -817,9 +817,15 @@ class Faults:
     `what` is the plain-English start of the line ("Could not save the history"). `lost` says
     what it cost, with %d where the number goes ("Lookups missing from the history because of
     it: %d"); each fault says how many with note()'s `count`, and the line gives the total since
-    the last line, or leaves the sentence out when that is none. Safe to call from several
-    threads. The clock is the steady one (time.monotonic), which a change of the time of day
-    can't move; the tests give their own."""
+    the last line, or leaves the sentence out when that is none.
+
+    A fault that stops by itself must not leave its count unsaid for good: the loop also calls
+    flush() on each pass, which says what was counted and never said once the quiet time is
+    over, whether or not anything has gone wrong since. So the lines in the log add up to
+    everything that was lost, once `quiet` seconds have passed and the loop has next come round.
+
+    Safe to call from several threads. The clock is the steady one (time.monotonic), which a
+    change of the time of day can't move; the tests give their own."""
 
     def __init__(self, what, lost="", quiet=FAULT_QUIET, clock=time.monotonic):
         """Nothing has gone wrong yet, so the first fault will be said at once."""
@@ -847,6 +853,31 @@ class Faults:
                 if self.unsaid > 1:
                     line += ", and this has gone wrong %d times since it was last said" % self.unsaid
                 line += "."
+                if self.lost and self.count:
+                    line += " " + self.lost % self.count + "."
+                self.said_at, self.unsaid, self.count = now, 0, 0
+            say(line, "QuietNet carries on.", flush=True)
+            return True
+        except Exception:
+            return False
+
+    def flush(self):
+        """Say what has been counted but not yet said, if the quiet time since the last line
+        is over; otherwise do nothing. Without this a fault that lasted ten minutes and then
+        stopped would be said once, for its first second, and the rest of what it cost would
+        never be told (or would be told days later, in the line for some other fault). Meant to
+        be called on every pass of the loop, so it costs nothing while there is nothing to say:
+        one look at a number, with no lock taken. Returns True if a line was said. Raises
+        nothing."""
+        try:
+            if not self.unsaid:
+                return False
+            with self._lock:
+                now = self._clock()
+                if not self.unsaid or self.said_at is None or now - self.said_at < self.quiet:
+                    return False
+                line = "%s: that happened %d more time%s after it was last said." % (
+                    self.what, self.unsaid, "" if self.unsaid == 1 else "s")
                 if self.lost and self.count:
                     line += " " + self.lost % self.count + "."
                 self.said_at, self.unsaid, self.count = now, 0, 0
@@ -1138,6 +1169,9 @@ def init_db(in_memory=False):
 # Either way lookups are answered and the dashboard says what happened (S.start_fault).
 
 DAMAGED = "quietnet.db.damaged-"   # what the name of a damaged database that was set aside starts with
+# The whole of such a name, as set_database_aside() makes it: the date and time, then "-2", "-3"
+# when that name was taken. The files SQLite kept beside the database (-wal, -shm) do not match.
+SET_ASIDE_NAME = re.compile(r"^quietnet\.db\.damaged-(\d{8}-\d{6})(?:-\d+)?$")
 # The two things SQLite says about a file that is damaged, as against one it merely can't use now.
 DAMAGE_WORDS = ("not a database", "malformed")
 # The files that belong to one database: itself, and what SQLite keeps beside it while it is open.
@@ -1215,30 +1249,92 @@ def set_database_aside(now=None):
     return name
 
 
-def saved_start_notice():
-    """The note of a damaged database that was set aside at an earlier start, as it is shown on
-    the dashboard, or None. It is kept with the settings of the fresh database (set_aside) so
-    that it survives a restart, until the owner says they have read it (dismiss_start_notice).
-    A database held in memory has none: read_saved_data says what happened there."""
+def databases_set_aside():
+    """The damaged databases that were set aside and are still in the data folder: their names,
+    oldest first, each with the time its name gives (when it was set aside). Only names that
+    set_database_aside() makes are counted, and not the files SQLite kept beside a database
+    (-wal, -shm), which were set aside with it. A folder that can't be listed counts as empty."""
+    found = []
     try:
-        note = json.loads(get_setting("set_aside", "") or "null")
-        if not isinstance(note, dict):
-            return None
-        return {"kind": "damaged", "at": float(note.get("at") or 0), "file": str(note.get("file") or ""),
-                "detail": str(note.get("detail") or "")}
+        names = os.listdir(DATA)
+    except OSError:
+        return found
+    for name in names:
+        made = SET_ASIDE_NAME.match(name)
+        if made:
+            try:
+                found.append((time.mktime(time.strptime(made.group(1), "%Y%m%d-%H%M%S")), name))
+            except (ValueError, OverflowError):
+                pass                    # digits that are not a date: not a name QuietNet gave
+    return [(name, at) for at, name in sorted(found)]
+
+
+def notices_read():
+    """The names of the set-aside databases whose notice the owner has already put away (the
+    set_aside_read setting), as a set."""
+    try:
+        names = json.loads(get_setting("set_aside_read", "") or "[]")
+        return {name for name in names if isinstance(name, str)} if isinstance(names, list) else set()
     except (ValueError, TypeError):
+        return set()
+
+
+def saved_start_notice():
+    """The notice of a damaged database that was set aside at an earlier start, as it is shown on
+    the dashboard, or None.
+
+    Two things can say so, and either is enough. The note that read_saved_data saves with the
+    settings of the fresh database (set_aside), which also holds what SQLite said about the
+    file. And the file itself: a database named quietnet.db.damaged-<when> in the data folder
+    whose notice the owner has not yet put away (dismiss_start_notice). The folder is looked in
+    because the note is written after the renaming and may never have been: the fresh database
+    could not be made at that start (the disk was full), or the power went again in between.
+    The next start then makes a new household's database, and without this would say nothing
+    about the rules that were lost. With several files unread the newest is shown first; each
+    is put away by itself. A database held in memory has none: run_without_saved_data says what
+    happened there, and nothing could be kept of the owner's "I have read this"."""
+    if S.memory_only:
+        return None
+    try:
+        try:
+            note = json.loads(get_setting("set_aside", "") or "null")
+            if isinstance(note, dict) and note.get("file"):
+                return {"kind": "damaged", "at": float(note.get("at") or 0), "file": str(note["file"]),
+                        "detail": str(note.get("detail") or "")}
+        except (ValueError, TypeError):
+            pass                        # a note that can't be read: the folder still says
+        read = notices_read()
+        unread = [(name, at) for name, at in databases_set_aside() if name not in read]
+        if not unread:
+            return None
+        name, at = unread[-1]
+        return {"kind": "damaged", "at": at, "file": name, "detail": ""}
+    except Exception as e:
+        # Never what stops a start: this runs inside init_db, before the filter is answering.
+        say("Could not look in the data folder for a damaged data file set aside at an earlier start (%s). "
+            "If there is one it is still there, and the dashboard will say so at a start that can look."
+            % describe_error(e), flush=True)
         return None
 
 
 def dismiss_start_notice():
     """The owner has read the notice about a damaged database that was set aside: stop showing
-    it. The file itself stays where it is. A notice that QuietNet is running without its saved
-    data is not one that can be put away: it goes when a restart reads the data again."""
+    it, and remember that (the set_aside_read setting), since the file itself stays where it is
+    and would otherwise bring the notice back at the next start. Names of files that have since
+    been removed from the folder are dropped from what is remembered, so it stays short. If
+    another set-aside file has not been read about, its notice is shown next. A notice that
+    QuietNet is running without its saved data is not one that can be put away: it goes when a
+    restart reads the data again."""
     with db_lock:
-        if S.start_fault and S.start_fault.get("kind") == "damaged":
-            db.execute("DELETE FROM settings WHERE key='set_aside'")
-            db.commit()
-            S.start_fault = None
+        if not (S.start_fault and S.start_fault.get("kind") == "damaged"):
+            return
+        here = {name for name, _ in databases_set_aside()}
+        read = sorted((notices_read() & here) | {S.start_fault.get("file") or ""})
+        db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('set_aside_read', ?)",
+                   (json.dumps([name for name in read if name]),))
+        db.execute("DELETE FROM settings WHERE key='set_aside'")
+        db.commit()                     # the two together, so a power cut leaves both or neither
+        S.start_fault = saved_start_notice()
 
 
 def start_fault_view():
@@ -1252,12 +1348,22 @@ def read_saved_data():
     come back with QuietNet able to answer lookups. Never raises. See the notes above.
 
     A damaged database file is set aside (set_database_aside) and a fresh database started in its
-    place, so the house is filtered with the advert lists and the settings a new household has;
-    the note of it is saved in the fresh database and shown until the owner has read it. After
-    any other failure, or if the setting aside or the fresh start fails too, the saved data is
-    left alone and QuietNet runs without it (run_without_saved_data)."""
+    place, so the house is filtered with the advert lists and the settings a new household has.
+    The owner is told until they say they have read it, at this start and every later one: what
+    SQLite said about the file is saved in the fresh database, but nothing depends on that
+    being written, because the file that was set aside says so too (saved_start_notice).
+    After any other failure, or if the setting aside or the fresh start fails too, the saved
+    data is left alone and QuietNet runs without it (run_without_saved_data)."""
     try:
         init_db()
+        earlier = S.start_fault
+        if earlier and earlier.get("kind") == "damaged":
+            # Said at every start until the owner has read the notice: whoever reads the log
+            # after a restart would otherwise see an ordinary start of a household with no rules.
+            say("A damaged data file was set aside at an earlier start, as %s in the data folder, and QuietNet "
+                "started afresh. Names, groups, rules, schedules and history from before then are gone until "
+                "they are set up again; the dashboard says more, until its notice has been read."
+                % earlier.get("file"), flush=True)
     except Exception as e:
         fault, aside = e, ""
         say("QuietNet could not read its saved data (%s)." % describe_error(e), flush=True)
@@ -1267,8 +1373,12 @@ def read_saved_data():
         if aside:
             try:
                 init_db()
-                note = {"at": time.time(), "file": aside, "detail": describe_error(e)}
-                set_setting("set_aside", json.dumps(note))
+                try:
+                    set_setting("set_aside", json.dumps({"at": time.time(), "file": aside, "detail": describe_error(e)}))
+                except Exception as unsaved:
+                    # The notice is shown all the same, from the file's name; only the detail is missing.
+                    say("Could not save what was wrong with the damaged data file (%s). The dashboard's notice "
+                        "is shown all the same, without that detail." % describe_error(unsaved), flush=True)
                 S.start_fault = saved_start_notice()
                 say("The data file was damaged, so it has been set aside as %s in the data folder and QuietNet "
                     "has started afresh. Names, groups, rules, schedules and history are gone until they are "
@@ -1294,19 +1404,24 @@ def run_without_saved_data(error, aside=""):
     service, no schedule, no internet switch and no kill switch, because they could not be read.
     S.start_fault says so on the dashboard for as long as it lasts, which is until a restart
     reads the data again; anything the owner changes meanwhile is kept only until then. `aside`
-    is the name a damaged database was set aside under, if one was. Never raises: if even the
-    stand-in can't be made, lookups are still answered, and only the dashboard goes without."""
+    is the name a damaged database was set aside under, if one was and no fresh database could
+    be made in its place: then a restart does not bring the rules back (they are in the file
+    that was set aside), it starts afresh and says so (saved_start_notice), and the words here
+    must not promise otherwise. Never raises: if even the stand-in can't be made, lookups are
+    still answered, and only the dashboard goes without."""
     try:
         init_db(in_memory=True)
     except Exception as e:
         say("Could not make a stand-in for the saved data either (%s). Lookups are answered; the dashboard "
             "may not work until QuietNet is restarted." % describe_error(e), flush=True)
     S.start_fault = {"kind": "unread", "at": time.time(), "file": aside, "detail": describe_error(error)}
-    untouched = ("The damaged data file is kept as %s and nothing else was changed." % aside if aside
-                 else "The saved data has been left as it is.")
+    what_next = ("The damaged data file is kept as %s in the data folder, and no fresh one could be made in its "
+                 "place. Restarting QuietNet will not bring the names, groups, rules, schedules and history back: "
+                 "they were in that file. A restart tries again to start afresh, and the dashboard will then say "
+                 "more." % aside if aside
+                 else "The saved data has been left as it is. Restart QuietNet to try again.")
     say("QuietNet is running without its saved settings: lookups are answered and the built-in advert list is "
-        "used, but no rule, schedule, internet switch or kill switch is in force. %s Restart QuietNet to try "
-        "again." % untouched, flush=True)
+        "used, but no rule, schedule, internet switch or kill switch is in force. %s" % what_next, flush=True)
 
 
 def load_rules():
@@ -1378,7 +1493,9 @@ def log_writer():
     fails is said the same way and tried again ten minutes later. Only an
     ordinary error is caught, so nothing that ends the program is held up here. Lookups that
     found the queue full and so were never recorded (note_lookup) are reported from here too,
-    because the lookup itself must not stop to print a line."""
+    because the lookup itself must not stop to print a line. What was counted during a quiet
+    hour is said on the first pass after it (Faults.flush), so a fault that has stopped by then
+    is still summed up; this thread wakes for a batch, so that is with the next lookups saved."""
     last_prune = 0
     missing = "Lookups answered but missing from the history because of it: %d"
     unsaved = Faults("Could not save the history", missing)
@@ -1405,6 +1522,8 @@ def log_writer():
         if now_dropped != dropped:
             too_many.note(None, max(now_dropped - dropped, 0))
             dropped = now_dropped
+        for faults in (unsaved, untrimmed, too_many):
+            faults.flush()                  # says nothing unless something was counted and never said
 
 
 def history_row(item):
@@ -5371,8 +5490,9 @@ def udp_server(sock, shares=None):
     over UDP, which is the house's internet, until a restart. Whatever the error, that lookup
     is dropped (the device asks again), what it held is given back, the fault is said (once,
     then at most once an hour, however many lookups it spoils: see Faults) and the next lookup
-    is taken as usual. Only an ordinary error is caught, so nothing that ends the program is
-    held up here."""
+    is taken as usual. What was counted during a quiet hour is said when the first lookup after
+    it arrives (Faults.flush), so a fault that has stopped by then is still summed up. Only an
+    ordinary error is caught, so nothing that ends the program is held up here."""
     pool = Workers(64)
     with_address = ask_for_reply_address(sock)
     slots = threading.BoundedSemaphore(MAX_DNS_WAITING)
@@ -5411,6 +5531,8 @@ def udp_server(sock, shares=None):
             not_taken.note(e)
             time.sleep(RECEIVE_PAUSE)
             continue
+        not_taken.flush()                   # each is one look at a number while there is nothing to say
+        not_answered.flush()
         holding = None                      # the share this lookup has taken, with one of the house's slots
         try:
             if on_ipv6 and not v6_source_allowed(addr[0]):

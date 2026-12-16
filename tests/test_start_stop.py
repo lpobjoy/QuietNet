@@ -16,6 +16,7 @@ import contextlib
 import http.client
 import inspect
 import io
+import json
 import os
 import shutil
 import signal
@@ -1253,10 +1254,6 @@ class CleanUp(Base):
         self.assertEqual(by_the_enforcers_end, everything)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 NOT_A_DATABASE = b"These bytes were written over the data file when the power was cut. " * 120
 
 
@@ -1386,6 +1383,36 @@ class DamagedDatabase(SavedData):
         self.restart()
         self.assertEqual(len(self.set_aside()), 1)
         self.assertEqual(server.S.start_fault["kind"], "damaged")
+
+    def scribble_over(self, table):
+        """Write other bytes over the page of the (closed) database that this table starts on,
+        leaving the rest of the file, its first page included, as it was."""
+        db = sqlite3.connect(self.path)
+        try:
+            size = db.execute("PRAGMA page_size").fetchone()[0]
+            page = db.execute("SELECT rootpage FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+        finally:
+            db.close()
+        with open(self.path, "r+b") as f:
+            f.seek((page - 1) * size)
+            f.write(b"\xa5" * size)
+
+    def test_a_database_damaged_in_the_middle_of_its_rules_is_set_aside_too(self):
+        """The file still opens as a database; the damage is met when the rules are loaded."""
+        self.a_household()
+        self.scribble_over("groups")
+        self.restart()
+        self.assertEqual((len(self.set_aside()), server.S.start_fault["kind"]), (1, "damaged"))
+        self.assertIn("malformed", server.S.start_fault["detail"])
+
+    def test_damage_in_the_history_alone_is_not_met_by_the_start(self):
+        """Start-up does not read the history, so the rules are loaded and nothing is set
+        aside. The damage is met later, by the history writer (known issue 111)."""
+        self.a_household()
+        self.scribble_over("queries")
+        self.restart()
+        self.assertEqual((self.set_aside(), server.S.start_fault, server.S.blocked),
+                         ([], None, {"blocked.example.com"}))
 
     def test_the_files_kept_beside_the_database_are_set_aside_with_it(self):
         self.write("quietnet.db", NOT_A_DATABASE)
@@ -1520,6 +1547,178 @@ class DamagedDatabase(SavedData):
         self.assertEqual((fault["kind"], fault["file"], calls), ("unread", self.set_aside()[0], [False, False, True]))
         self.assertTrue(self.answered("www.bbc.co.uk"))
 
+    def no_fresh_start(self):
+        """A damaged household whose file is set aside, but where no fresh database can be made
+        at that start (the disk is full), so QuietNet runs without one."""
+        self.damaged_household()
+        real, calls = server.init_db, []
+
+        def disk_full(in_memory=False):
+            """The first try meets the damage; the fresh database can't be made."""
+            calls.append(in_memory)
+            if not in_memory and len(calls) > 1:
+                raise sqlite3.OperationalError("database or disk is full")
+            real(in_memory)
+        with mock.patch.object(server, "init_db", disk_full):
+            self.restart()
+
+    def test_the_log_does_not_say_a_restart_brings_the_rules_back_when_the_file_was_set_aside(self):
+        self.no_fresh_start()
+        self.assertIn("Restarting QuietNet will not bring the names, groups, rules, schedules and history back",
+                      self.said.getvalue())
+        self.assertNotIn("Restart QuietNet to try again", self.said.getvalue())
+
+    def test_the_restart_after_a_fresh_start_that_failed_still_tells_the_owner(self):
+        """The note of the file could never be saved at the first start: there was no database
+        to save it in. The start after it makes a new household's database, and must not do
+        that without a word about the one that was lost."""
+        self.no_fresh_start()
+        self.restart()
+        fault = server.S.start_fault
+        self.assertEqual((fault["kind"], fault["file"], server.S.memory_only), ("damaged", self.set_aside()[0], False))
+
+    def test_the_log_says_so_too_at_the_restart_after_a_fresh_start_that_failed(self):
+        self.no_fresh_start()
+        self.said = io.StringIO()
+        self.restart()
+        self.assertIn("A damaged data file was set aside at an earlier start, as %s in the data folder"
+                      % self.set_aside()[0], self.said.getvalue())
+        self.assertIn("Names, groups, rules, schedules and history from before then are gone", self.said.getvalue())
+
+    def test_the_log_stops_saying_so_once_the_notice_has_been_read(self):
+        self.no_fresh_start()
+        self.restart()
+        server.dismiss_start_notice()
+        self.said = io.StringIO()
+        self.restart()
+        self.assertEqual(self.said.getvalue(), "")
+
+    def test_the_status_carries_it_at_the_restart_after_a_fresh_start_that_failed(self):
+        self.no_fresh_start()
+        self.restart()
+        fault = server.api_status()["start_fault"]
+        self.assertEqual((fault["kind"], fault["file"], fault["folder"]), ("damaged", self.set_aside()[0], self.folder))
+
+    def cut_off_after_the_renaming(self, now=None):
+        """A damaged household whose file was set aside, with the power gone before anything
+        else was done: no fresh database, and no note of it anywhere. Returns the file's name."""
+        self.damaged_household()
+        return server.set_database_aside(now)
+
+    def test_a_file_set_aside_with_no_note_of_it_is_still_told_at_the_next_start(self):
+        name = self.cut_off_after_the_renaming()
+        self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("damaged", name))
+
+    def test_a_notice_found_from_the_file_gives_the_time_in_its_name(self):
+        self.cut_off_after_the_renaming(now=1797430000)
+        self.restart()
+        self.assertEqual(server.S.start_fault["at"], 1797430000)
+
+    def test_a_notice_found_from_the_file_has_no_technical_detail_to_show(self):
+        self.cut_off_after_the_renaming()
+        self.restart()
+        self.assertEqual(server.S.start_fault["detail"], "")
+
+    def test_a_notice_found_from_the_file_goes_when_read_and_stays_gone(self):
+        self.cut_off_after_the_renaming()
+        self.restart()
+        server.dismiss_start_notice()
+        self.assertIsNone(server.S.start_fault)
+        self.restart()
+        self.assertIsNone(server.S.start_fault)
+
+    def test_a_notice_whose_note_was_lost_is_still_shown(self):
+        self.damaged_household()
+        self.restart()
+        server.sql("DELETE FROM settings WHERE key='set_aside'", commit=True)
+        self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("damaged", self.set_aside()[0]))
+
+    def test_the_fresh_start_stands_when_the_note_of_it_cannot_be_saved(self):
+        self.damaged_household()
+        with mock.patch.object(server, "set_setting", side_effect=sqlite3.OperationalError("database or disk is full")):
+            self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"], server.S.memory_only),
+                         ("damaged", self.set_aside()[0], False))
+
+    def test_the_files_kept_beside_a_set_aside_database_are_not_told_of_as_one(self):
+        self.write(server.DAMAGED + "20261216-021400-wal", b"what was still to be written")
+        self.write(server.DAMAGED + "20261216-021400-shm", b"its index")
+        self.restart()
+        self.assertIsNone(server.S.start_fault)
+
+    def test_a_file_with_a_name_quietnet_did_not_give_is_not_told_of(self):
+        for name in ("by-hand", "20261216", "20261216-021400.copy", "99999999-999999"):
+            self.write(server.DAMAGED + name, b"kept by the owner")
+        self.restart()
+        self.assertIsNone(server.S.start_fault)
+
+    def test_a_data_folder_that_cannot_be_listed_shows_no_notice_and_does_not_stop_the_start(self):
+        self.cut_off_after_the_renaming()
+        with mock.patch.object(server.os, "listdir", side_effect=PermissionError("no")):
+            self.restart()
+        self.assertEqual((server.S.start_fault, server.S.memory_only), (None, False))
+
+    def test_with_two_files_unread_the_newest_is_told_of_first(self):
+        self.write("quietnet.db", b"the first damaged file")
+        server.set_database_aside(now=1797430000)
+        self.write("quietnet.db", b"the second damaged file")
+        newest = server.set_database_aside(now=1797440000)
+        self.restart()
+        self.assertEqual(server.S.start_fault["file"], newest)
+
+    def test_each_file_set_aside_is_read_about_by_itself(self):
+        self.write("quietnet.db", b"the first damaged file")
+        oldest = server.set_database_aside(now=1797430000)
+        self.write("quietnet.db", b"the second damaged file")
+        server.set_database_aside(now=1797440000)
+        self.restart()
+        server.dismiss_start_notice()
+        self.assertEqual(server.S.start_fault["file"], oldest)
+        server.dismiss_start_notice()
+        self.assertIsNone(server.S.start_fault)
+
+    def test_a_file_since_removed_is_dropped_from_what_is_remembered_as_read(self):
+        """Or the list of names would grow by one for every damaged file there had ever been."""
+        self.write("quietnet.db", b"the first damaged file")
+        oldest = server.set_database_aside(now=1797430000)
+        self.restart()
+        server.dismiss_start_notice()
+        server.close_database()
+        os.remove(os.path.join(self.folder, oldest))
+        os.rename(self.path, self.path + ".kept")       # the second damage, with the settings kept to open again
+        self.write("quietnet.db", b"the second damaged file")
+        newest = server.set_database_aside(now=1797440000)
+        os.rename(self.path + ".kept", self.path)
+        self.restart()
+        server.dismiss_start_notice()
+        self.assertEqual(json.loads(server.get_setting("set_aside_read", "")), [newest])
+
+    def test_a_file_set_aside_is_not_told_of_while_the_settings_cannot_be_read(self):
+        """Running without the saved settings is the notice then: it is the one that says no
+        rule is in force, and nothing could be kept of "I have read this"."""
+        self.a_household()
+        self.write(server.DAMAGED + "20261216-021400", b"set aside at an earlier start")
+        self.locked()
+        self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("unread", ""))
+
+    def test_the_database_itself_is_the_last_file_to_be_moved(self):
+        """So a power cut part-way never leaves a fresh database beside the old one's
+        write-ahead log, which SQLite would read into it."""
+        for tail in ("", "-wal", "-shm", "-journal"):
+            self.write("quietnet.db" + tail, b"damaged")
+        rename, moved = os.rename, []
+
+        def noting(source, dest):
+            """Rename as usual, noting which file it was."""
+            moved.append(os.path.basename(source))
+            rename(source, dest)
+        with mock.patch.object(server.os, "rename", noting):
+            server.set_database_aside()
+        self.assertEqual((len(moved), moved[-1]), (4, "quietnet.db"))
+
 
 class WhatCountsAsDamage(unittest.TestCase):
     """Only what SQLite says about a damaged file sets a database aside. A healthy database that
@@ -1625,6 +1824,10 @@ class UnreadableData(SavedData):
     def test_the_log_says_which_rules_are_not_in_force(self):
         self.start_locked()
         self.assertIn("no rule, schedule, internet switch or kill switch is in force", self.said.getvalue())
+
+    def test_the_log_says_the_data_was_left_alone_and_to_restart(self):
+        self.start_locked()
+        self.assertIn("The saved data has been left as it is. Restart QuietNet to try again.", self.said.getvalue())
 
     def test_the_rules_are_back_at_the_next_start_that_can_read_them(self):
         holder = None
@@ -1760,3 +1963,7 @@ class ListsAtStartUp(SavedData):
         self.write("community_list.txt", b"ads.example.com\n")
         self.restart()
         self.assertEqual(server.S.junk_community, {"ads.example.com"})
+
+
+if __name__ == "__main__":
+    unittest.main()

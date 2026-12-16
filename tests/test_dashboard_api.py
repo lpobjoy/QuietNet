@@ -1361,10 +1361,17 @@ class StartNotice(Api):
     ASIDE = "quietnet.db.damaged-20261216-021400"
 
     def set_aside_earlier(self):
-        """As if a damaged database had been set aside at the last start: the note is saved with
-        the settings of the fresh database, and read when the database is opened."""
+        """As if a damaged database had been set aside at the last start: the file is in the
+        (tests' own) data folder under the name it was given, what SQLite said about it is saved
+        with the settings of the fresh database, and both are read when the database is opened.
+        The file and what was saved about it are gone again after the test."""
+        path = os.path.join(server.DATA, self.ASIDE)
+        with open(path, "wb") as f:
+            f.write(b"what a power cut left")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
         server.set_setting("set_aside", json.dumps({"at": 1797430000.0, "file": self.ASIDE,
                                                     "detail": "DatabaseError: file is not a database"}))
+        self.addCleanup(server.sql, "DELETE FROM settings WHERE key IN ('set_aside', 'set_aside_read')", (), True)
         server.init_db()
 
     def without_saved_settings(self):
@@ -1409,11 +1416,25 @@ class StartNotice(Api):
         self.without_saved_settings()
         self.assertEqual(self.ok("/api/start-notice", {"read": True})["start_fault"]["kind"], "unread")
 
+    def test_a_notice_put_away_leaves_the_file_where_it_is(self):
+        self.set_aside_earlier()
+        self.ok("/api/start-notice", {"read": True})
+        self.assertTrue(os.path.exists(os.path.join(server.DATA, self.ASIDE)))
+
     def test_a_saved_note_that_cannot_be_read_shows_nothing_and_stops_nothing(self):
-        for junk in ("not json", "[1, 2]", '{"at": "yesterday"}'):
+        self.addCleanup(server.sql, "DELETE FROM settings WHERE key='set_aside'", (), True)
+        for junk in ("not json", "[1, 2]", '{"at": "yesterday"}', '{"at": "yesterday", "file": "x"}'):
             server.set_setting("set_aside", junk)
             server.init_db()
             self.assertIsNone(server.S.start_fault, junk)
+
+    def test_a_saved_note_that_cannot_be_read_still_leaves_the_notice_of_the_file(self):
+        """The file that was set aside says so by itself, whatever became of the note."""
+        self.set_aside_earlier()
+        for junk in ("not json", "[1, 2]", '{"at": "yesterday", "file": "%s"}' % self.ASIDE):
+            server.set_setting("set_aside", junk)
+            server.init_db()
+            self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("damaged", self.ASIDE), junk)
 
     def test_history_is_not_said_to_be_forgotten_while_the_saved_history_is_out_of_reach(self):
         with mock.patch.object(server.S, "memory_only", True):

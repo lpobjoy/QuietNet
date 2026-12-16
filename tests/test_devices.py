@@ -768,21 +768,91 @@ class TheWriterCarriesOn(Devices):
         said = self.write(save)
         self.assertEqual((len(batches), said.count("Could not save the history")), (6, 1))
 
-    def test_a_trim_that_fails_does_not_end_the_writer(self):
+    def failing_trim(self, error):
+        """A stand-in for the ten-minute trim that fails with `error` every time it is called.
+        One more lookup arrives during the first call only, so the writer has a second batch
+        to save afterwards and then runs dry: if the trim were tried again with every batch,
+        the run would still end, and the count of calls would say so. (A stand-in that brought
+        a lookup every time kept the writer going for ever, so the tests hung instead of
+        failing.)"""
         def trim():
-            """The ten-minute trim fails, while one more lookup arrives."""
-            server.note_lookup(OLD_SPOT, "later.example.com", 0)
-            raise sqlite3.OperationalError("database or disk is full")
+            """Fail; the first time, while one more lookup arrives."""
+            if trim_stand_in.call_count == 1:
+                server.note_lookup(OLD_SPOT, "later.example.com", 0)
+            raise error
+        trim_stand_in = mock.Mock(side_effect=trim)
+        return trim_stand_in
+
+    def test_a_trim_that_fails_does_not_end_the_writer(self):
         server.note_lookup(OLD_SPOT, "first.example.com", 0)
-        self.write(prune=trim)
+        self.write(prune=self.failing_trim(sqlite3.OperationalError("database or disk is full")))
         self.assertEqual(self.filed(), {"first.example.com": None, "later.example.com": None})
 
-    def test_a_trim_that_fails_is_said_and_left_for_ten_minutes(self):
-        trim = mock.Mock(side_effect=lambda: (server.note_lookup(OLD_SPOT, "later.example.com", 0), 1 / 0))
+    def test_a_trim_that_fails_is_left_for_ten_minutes(self):
+        trim = self.failing_trim(ZeroDivisionError("division by zero"))
         server.note_lookup(OLD_SPOT, "first.example.com", 0)
-        said = self.write(prune=trim)
+        self.write(prune=trim)
         self.assertEqual(trim.call_count, 1)                  # two batches were saved, a second apart
+
+    def test_a_trim_that_fails_is_said_in_plain_words(self):
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(prune=self.failing_trim(ZeroDivisionError("division by zero")))
         self.assertIn("Could not trim the history (ZeroDivisionError: division by zero). QuietNet carries on.", said)
+
+    def with_a_made_up_clock(self):
+        """Give the writer's fault lines a clock the test moves (self.now), in place of the
+        steady one, for the length of the test."""
+        self.now = 1000.0
+        real = server.Faults
+        made_up = mock.patch.object(server, "Faults", lambda what, lost="": real(what, lost, clock=lambda: self.now))
+        made_up.start()
+        self.addCleanup(made_up.stop)
+
+    def test_a_fault_in_saving_that_has_stopped_is_summed_up_once_the_hour_is_over(self):
+        """Three batches fail and then saving works again. The first is said at once; the two
+        counted after it must not go unsaid for good just because nothing fails again."""
+        self.with_a_made_up_clock()
+        save, batches = self.failing(KeyError("device"), times=3)
+
+        def an_hour_on(batch):
+            """Save as the stand-in does; the batch that is saved comes an hour after the faults."""
+            if len(batches) == 3:
+                self.now += 3600
+            save(batch)
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(an_hour_on)
+        self.assertEqual(said.splitlines()[1:],
+                         ["Could not save the history: that happened 2 more times after it was last said. Lookups "
+                          "answered but missing from the history because of it: 2. QuietNet carries on."])
+
+    def test_a_fault_in_saving_that_has_stopped_is_not_summed_up_before_the_hour_is_over(self):
+        self.with_a_made_up_clock()
+        save, _ = self.failing(KeyError("device"), times=3)
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(save)
+        self.assertEqual(said.count("\n"), 1)
+
+    def test_lookups_that_found_the_queue_full_are_summed_up_once_the_hour_is_over(self):
+        """The queue was full for three seconds running, then the hour passed with no more lost."""
+        self.with_a_made_up_clock()
+        real, seen = server.save_history, []
+
+        def save(batch):
+            """Save as usual, while lookups find the queue full for the first three batches;
+            the fourth batch comes an hour later, with none lost."""
+            seen.append(len(batch))
+            if len(seen) <= 3:
+                server.S.history_dropped += 40
+                server.note_lookup(OLD_SPOT, "later%d.example.com" % len(seen), 0)
+            else:
+                self.now += 3600
+            real(batch)
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(save)
+        self.assertEqual(said.splitlines()[1:],
+                         ["Lookups are being made faster than their history can be saved: that happened 2 more times "
+                          "after it was last said. Lookups answered but missing from the history because of it: 80. "
+                          "QuietNet carries on."])
 
     def test_lookups_that_found_the_queue_full_are_reported_by_the_writer(self):
         real = server.save_history
