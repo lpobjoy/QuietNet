@@ -1236,6 +1236,14 @@ class BlockedJustNow(Api):
         self.refused(KID, self.JUNK, ago=30)
         self.assertEqual([(r["device"], r["n"]) for r in self.rows()], [(tv, 2)])
 
+    def test_lookups_one_device_made_from_two_addresses_are_one_row(self):
+        # A device that changed address inside the period, or has two: its rows are gathered by
+        # the device, never by the address, and the row gives the address of the newest lookup.
+        tv = self.device(KID)
+        self.refused(KID, self.JUNK, ago=90, device=tv)
+        self.refused(ADULT, self.JUNK, ago=30, device=tv)
+        self.assertEqual([(r["device"], r["address"], r["n"]) for r in self.rows()], [(tv, ADULT, 2)])
+
     def test_a_lookup_from_an_address_no_device_is_known_for_is_listed_by_that_address(self):
         self.refused(KID, self.JUNK)
         row = self.rows()[0]
@@ -1373,6 +1381,36 @@ class BlockedJustNow(Api):
         self.refused(KID, self.JUNK)
         self.ok("/api/unblock", {"domain": self.JUNK})
         self.assertEqual(self.why(), (False, "allowed", ""))
+
+    # ----- what "Allow for the whole house" does to a row. It sends POST /api/unblock, which this
+    # piece does not change; what the page says on the row afterwards rests on these three.
+
+    def test_allowing_a_www_name_lifts_the_owners_block_on_the_name_without_www(self):
+        # The call leaves "www." off the front (clean_domain) and says which name it took.
+        self.ok("/api/block", {"domain": "example.org"})
+        self.refused(KID, "www.example.org")
+        self.assertEqual(self.ok("/api/unblock", {"domain": "www.example.org"})["domain"], "example.org")
+        self.assertEqual(self.why(KID, "www.example.org"), (False, None, ""))
+
+    def test_allowing_a_name_under_the_owners_block_on_a_wider_name_changes_nothing(self):
+        # The call answers "done" all the same, so the page waits for this answer before it says
+        # "Allowed", and says instead that the block is on a wider address (known issue 115).
+        self.ok("/api/block", {"domain": "example.org"})
+        self.refused(KID, "cdn.example.org")
+        self.assertTrue(self.ok("/api/unblock", {"domain": "cdn.example.org"})["ok"])
+        self.assertEqual(self.why(KID, "cdn.example.org"), (True, "you", ""))
+
+    def test_allowing_a_name_the_advert_list_holds_only_with_www_does_not_allow_it_yet(self):
+        # A fault that this list shows up and does not mend (known issue 115): the call leaves
+        # "www." off, the shorter name is not on the list, so nothing is allowed. The page says so
+        # on the row (BLOCKED_STILL_WWW in static/index.html). When unblock() is mended, this test
+        # and those words go together.
+        self.addCleanup(setattr, server.S, "junk_community", server.S.junk_community)
+        server.S.junk_community = {"www.tvapp-metrics.example"}
+        self.refused(KID, "www.tvapp-metrics.example")
+        self.assertEqual(self.why(KID, "www.tvapp-metrics.example"), (True, "list", ""))
+        self.assertTrue(self.ok("/api/unblock", {"domain": "www.tvapp-metrics.example"})["ok"])
+        self.assertEqual(self.why(KID, "www.tvapp-metrics.example"), (True, "list", ""))
 
     # ----- who needs the name
 

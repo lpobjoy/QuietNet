@@ -755,7 +755,7 @@ const S = {tab:'home', device:null, hours:24, filter:'all', search:'', sort:'n',
            services:[], groups:[], ctl:{}, group:null, svcOpen:false, schedules:[], edit:null, cloud:null,
            fixed:null, fixedWant:'', fixedError:'', naming:false,
            blockedOpen:false, blockedMinutes:10, blocked:null, blockedState:'asking', blockedWhy:'',
-           blockedAt:0, blockedGot:0, blockedSeq:0, blockedSeen:0, blockedSkew:0,
+           blockedAt:0, blockedGot:0, blockedSeq:0, blockedSeen:0, blockedGotSeq:0, blockedSkew:0,
            homeSearch:'', homeOnly:new Set()};
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2237,12 +2237,29 @@ const BLOCKED_EVERY = 10000;
 // A row that an answer no longer holds is taken as forgotten only when its newest lookup was at
 // least this many seconds inside the period: one that has just grown too old is simply left as it is.
 const BLOCKED_MARGIN = 30;
-// What a row says when the Pi no longer lists it though it is still inside the period. The name is
-// taken off the page: forgetting history must empty this list as it empties a device's page.
+// What a row says when the Pi no longer lists it though it is still inside the period. Everything
+// else the row held is taken out of the page (forgetBlockedRow): forgetting history must empty this
+// list as it empties a device's page.
 const BLOCKED_GONE = 'QuietNet no longer lists this lookup. Its history may have been forgotten.';
-// What a row says when Allow was done but the Pi still refuses the name for that device.
-const BLOCKED_STILL = 'It was allowed, but QuietNet still blocks it for this device: see the reason above. If you have blocked '
-  + 'a wider address that covers it, unblock that one on the Blocked list page.';
+// What a row says once QuietNet has taken an Allow, until an answer that was asked for after it
+// arrives. Nothing is called allowed before that answer shows it: "Unblock" answers "done" even
+// when it changed nothing (see the three below).
+const BLOCKED_CHECKING = 'QuietNet has taken the change. Checking that the address is no longer blocked…';
+// What a row says when that answer still has the name blocked for the device, by what blocks it.
+// By the owner's own block: "Unblock" lifts a block on the address itself, so a block that is
+// still there is on a wider address.
+const BLOCKED_STILL_YOURS = 'Still blocked by you: your block is on a wider address that covers this one, and allowing this one '
+  + 'does not lift it. Unblock the wider address on the Blocked list page.';
+// By the advert list, for a name that starts with "www.": "Unblock" leaves "www." off, and a list
+// that holds the name only with it goes on blocking it. Nothing on the page can allow such a name.
+const BLOCKED_STILL_WWW = 'Still blocked by the advert list: the list holds this address only as written here, starting with '
+  + '"www.", and QuietNet cannot allow such an address yet, from this page or from a device\'s page. '
+  + 'Pausing advert blocking lets it through for 10 minutes.';
+// By anything else: a blocked service, a schedule or a switch that applies as well.
+const BLOCKED_STILL = 'It was allowed, but QuietNet still blocks it for this device: see the reason above.';
+// What a row says when that answer no longer holds the row, so nothing shows whether Allow worked.
+const BLOCKED_UNSEEN = 'QuietNet has taken the change, but this lookup has left the list, so this row cannot show whether the '
+  + 'address is still blocked. The device\'s own page shows it.';
 function blockedPeriod(){ return BLOCKED_PERIODS.find(p => p[0] === S.blockedMinutes) || BLOCKED_PERIODS[0]; }
 // Should this refresh ask the Pi for the list? Only while the view is the one shown. On the timer
 // (`tick`), not sooner than BLOCKED_EVERY after the last ask, and never again once the Pi has said
@@ -2254,8 +2271,10 @@ function blockedDue(tick){
 // Ask the Pi for the list and note what came back. It never fails: a Pi with no such call (404),
 // one that refuses and one that does not answer are each noted (S.blockedState, S.blockedWhy) for
 // the view to say in plain words, and the list last held is kept. An answer for a period the
-// person has since changed, for a view they have left, or older than one already in, is dropped.
-// The view is drawn from here, because a refresh whose other calls failed draws nothing.
+// person has since changed, for a view they have left, or older than one already in, is dropped
+// (S.blockedSeen is the newest ask that has come back, answered or not; S.blockedGotSeq the ask
+// that the list held answered). The view is drawn from here, because a refresh whose other calls
+// failed draws nothing.
 async function fetchBlocked(){
   const minutes = S.blockedMinutes, seq = ++S.blockedSeq;
   S.blockedAt = Date.now();
@@ -2270,6 +2289,9 @@ async function fetchBlocked(){
     S.blockedState = 'ok'; S.blockedWhy = '';
     S.blocked = answer && typeof answer === 'object' ? answer : {};
     S.blockedGot = Date.now();
+    // Which ask the list now held answered. A read that failed leaves the list as it was, so what
+    // Allow did is judged by this and never by S.blockedSeen (see drawBlockedRow).
+    S.blockedGotSeq = seq;
     // The Pi's clock less the browser's, so "2 minutes ago" is right on a phone whose clock is not.
     S.blockedSkew = Number.isFinite(S.blocked.now) ? S.blocked.now - Date.now() / 1000 : 0;
   }
@@ -2305,6 +2327,25 @@ function timesWords(x){
 // owner's own block: those are what "Unblock" lifts. A blocked service, a schedule, an internet
 // switch and the kill switch are each set somewhere else, and the row says where.
 function canAllow(x){ return x.b === true && (x.why === 'list' || x.why === 'you'); }
+// What an answer asked for after Allow shows of a row: 'allowed' when the device would no longer
+// be refused the name; else what still blocks it: 'you' (the owner's block on a wider address),
+// 'www' (the advert list, for a name that starts with "www."), or 'other'.
+function afterAllow(x){
+  if(x.b !== true) return 'allowed';
+  if(x.why === 'you') return 'you';
+  return x.why === 'list' && /^www\./i.test(String(x.d)) ? 'www' : 'other';
+}
+// What a row says once QuietNet has taken an Allow, as plain text. `after` is '' until an answer
+// asked for after the Allow has arrived; `took` is the address QuietNet said it allowed (it
+// leaves "www." off the front). Only an answer that shows the name is no longer blocked makes the
+// row say "Allowed".
+function allowedWords(after, took){
+  if(after === 'allowed') return 'Allowed for the whole house: ' + took + '. A device may go on being refused it for up to a minute.';
+  if(after === 'you') return BLOCKED_STILL_YOURS;
+  if(after === 'www') return BLOCKED_STILL_WWW;
+  if(after === 'other') return BLOCKED_STILL;
+  return after === 'unseen' ? BLOCKED_UNSEEN : BLOCKED_CHECKING;
+}
 // Why the device would be refused the name now, in plain words, and where that is set when it
 // can't be allowed from here. Plain text. The Pi keeps no record of why a lookup was refused at
 // the time, so a row that would not be refused now says so, and offers nothing.
@@ -3027,46 +3068,75 @@ async function refresh(hard, tick){
 // Set an element's text, only when it differs: nothing is touched on a refresh that changes nothing.
 function sayIn(el, text){ if(el && el.textContent !== text) el.textContent = text; }
 // What is on the page for the view, kept against the list element itself (as namingRows is): the
-// rows by key, the rows the Pi lists that are not on the page yet (`waiting`), and how many were
-// last added at the top (`added`, for the answer `addedFor`). A frame put on the page afresh has a
-// new, empty list, and so starts with nothing.
+// rows by key, the rows the Pi lists that are not on the page yet (`waiting`), how many were last
+// added at the top (`added`, for the answer `addedFor`), and how many rows have been forgotten
+// (`gone`). A frame put on the page afresh has a new, empty list, and so starts with nothing.
 const blockedLists = new WeakMap();
 function blockedIn(list){
-  if(!blockedLists.has(list)) blockedLists.set(list, {rows:new Map(), waiting:[], added:0, addedFor:null});
+  if(!blockedLists.has(list)) blockedLists.set(list, {rows:new Map(), waiting:[], added:0, addedFor:null, gone:0});
   return blockedLists.get(list);
 }
 // The row with this key; undefined when the view is not open or there is no such row.
 function blockedRowOf(key){ const list = $('blockedRows'); return list ? blockedIn(list).rows.get(key) : undefined; }
 // Put a new row on the page, at the end of the list or (`atTop`) at its start, and remember its
-// parts. `x` is what the Pi last said of it; `allowed` that Allow was done from this row, and
-// `allowedAt` which ask of the Pi was the last one made before that; `still` that the Pi has
-// since said the name is blocked for the device all the same; `gone` that the Pi no longer lists
-// it; `note` what Allow did or why it failed.
+// parts. `x` is what the Pi last said of it; `busy` that Allow is being sent; `allowed` that
+// QuietNet has taken an Allow sent from this row, `took` the address it said it allowed, and
+// `allowedAt` which ask of the Pi was the last one made before that; `after` what an answer asked
+// for since then shows (see afterAllow; '' until one arrives, 'unseen' when it does not hold the
+// row); `gone` that the Pi no longer lists it; `note` why an Allow failed.
 function addBlockedRow(list, view, x, atTop){
   const key = blockedKey(x);
   list.insertAdjacentHTML(atTop ? 'afterbegin' : 'beforeend', blockedRowFrame(key));
   const el = atTop ? list.firstElementChild : list.lastElementChild, q = c => el.querySelector(c);
   const row = {key:key, el:el, x:x, name:q('.blocked-name'), needed:q('.blocked-needed'), dev:q('.blocked-dev'), who:q('.blocked-who'),
                where:q('.blocked-where'), times:q('.blocked-times'), why:q('.blocked-why'), allow:q('[data-act="blockedallow"]'),
-               done:q('.blocked-done'), said:q('.blocked-said'), allowed:false, allowedAt:0, still:false, busy:false, gone:false, note:null};
+               done:q('.blocked-done'), said:q('.blocked-said'), allowed:false, allowedAt:0, took:'', after:'', busy:false, gone:false, note:null};
   view.rows.set(key, row);
   return row;
 }
+// Forget a row whose lookup the Pi no longer lists while it is still inside the period: its
+// history has been forgotten, and this list must be emptied with it. The row keeps its place (no
+// row is ever taken away) and says BLOCKED_GONE, but everything that said who looked up what is
+// taken out of the page and out of what the page remembers, not merely hidden: the name, the
+// device, the count, the name inside the row's key and inside the Allow button's label. The row
+// is known from then on by a number, and it stays forgotten: the same lookup made again arrives
+// as a new row. Done once for a row, so there is nothing to bring up to date afterwards.
+function forgetBlockedRow(view, row){
+  const at = document.activeElement;
+  if(at === row.allow || at === row.who) $('blockedNews').focus();   // the keyboard is not left on a button that is going
+  view.rows.delete(row.key);
+  row.key = 'gone' + (++view.gone);                                  // no real key is like it: each of those holds a '|'
+  view.rows.set(row.key, row);
+  row.x = {}; row.gone = true; row.note = null; row.took = '';
+  [row.el, row.allow].forEach(el => { el.dataset.key = row.key; });
+  [row.name, row.needed, row.who, row.where, row.times, row.said].forEach(el => { el.textContent = ''; });
+  [row.allow, row.who].forEach(el => el.removeAttribute('aria-label'));
+  delete row.who.dataset.device;
+  row.needed.hidden = row.dev.hidden = row.allow.hidden = row.done.hidden = true;
+  row.said.classList.toggle('err-text', false);
+  row.why.textContent = BLOCKED_GONE;
+}
 // Bring one row up to date in place. `x` is its entry in the answer (undefined when the answer no
-// longer holds it: the row then keeps what it last said, unless the lookup has been forgotten).
-// Everything is set as text or as an attribute, never as HTML, and only when it differs. The
-// device is shown by the name its card has, as a link to its page; one the page holds no card for
-// is shown by its address, and is no link. The Allow button is the same element throughout: it is
-// shown or hidden, never drawn again.
-function drawBlockedRow(row, x, answer){
-  if(x){ row.x = x; row.gone = false; }
-  else if(blockedForgotten(row.x, answer)) row.gone = true;
+// longer holds it: the row then keeps what it last said, unless the lookup has been forgotten,
+// and a forgotten row is never written to again). Everything is set as text or as an attribute,
+// never as HTML, and only when it differs. The device is shown by the name its card has, as a
+// link to its page; one the page holds no card for is shown by its address, and is no link. The
+// Allow button is the same element throughout: it is shown or hidden, never drawn again.
+function drawBlockedRow(view, row, x, answer){
+  if(!row.gone && !x && blockedForgotten(row.x, answer)) forgetBlockedRow(view, row);
+  if(row.gone) return;
+  if(x) row.x = x;
   const d = row.x, key = blockedDevKey(d), card = cardOf(key);
-  if(row.allowed && x && S.blockedSeen > row.allowedAt) row.still = x.b === true;
-  sayIn(row.name, row.gone ? '' : String(d.d));
+  // What Allow did is judged only from a list that was asked for after it and did arrive
+  // (S.blockedGotSeq). A read that failed leaves the list from before the Allow, which still has
+  // the name blocked: judged from that, a name that is in fact allowed would be called blocked.
+  if(row.allowed && S.blockedGotSeq > row.allowedAt){
+    if(x) row.after = afterAllow(x);
+    else if(!row.after) row.after = 'unseen';
+  }
+  sayIn(row.name, String(d.d));
   sayIn(row.needed, d.needed ? 'Needed by ' + d.needed : '');
-  row.needed.hidden = row.gone || !d.needed;
-  row.dev.hidden = row.gone;
+  row.needed.hidden = !d.needed;
   row.who.hidden = !card;
   row.where.hidden = !!card;
   if(card){
@@ -3076,27 +3146,28 @@ function drawBlockedRow(row, x, answer){
     if(row.who.getAttribute('aria-label') !== 'Go to the page for ' + label) row.who.setAttribute('aria-label', 'Go to the page for ' + label);
   }else sayIn(row.where, d.address ? String(d.address) : 'A device QuietNet does not list');
   sayIn(row.times, timesWords(d));
-  sayIn(row.why, row.gone ? BLOCKED_GONE : blockedReason(d));
-  const label = 'Allow for the whole house: ' + d.d, offer = !row.gone && !row.allowed && canAllow(d);
+  sayIn(row.why, blockedReason(d));
+  const label = 'Allow for the whole house: ' + d.d, offer = !row.allowed && canAllow(d);
   if(row.allow.getAttribute('aria-label') !== label) row.allow.setAttribute('aria-label', label);
   if(!offer && document.activeElement === row.allow) $('blockedNews').focus();   // the keyboard is not left on a button that has gone
   row.allow.hidden = !offer;
   row.allow.disabled = row.busy;
-  row.done.hidden = row.gone || !row.allowed || row.still;
-  const said = row.gone ? '' : row.busy ? 'Allowing…' : row.still ? BLOCKED_STILL : row.note ? row.note.text : '';
+  row.done.hidden = row.after !== 'allowed';
+  const said = row.busy ? 'Allowing…' : row.allowed ? allowedWords(row.after, row.took) : row.note ? row.note.text : '';
+  const bad = row.allowed ? ['you', 'www', 'other'].includes(row.after) : !!row.note && row.note.bad;
   sayIn(row.said, said);
-  row.said.classList.toggle('err-text', !!said && !row.busy && (row.still || (!!row.note && row.note.bad)));
+  row.said.classList.toggle('err-text', !!said && !row.busy && bad);
 }
 // A row is known by its device and the name looked up. A lookup from an address no device was
 // known for is listed by that address; once the Pi has made out the device (a television that has
 // only just been plugged in, say) the same lookups come back under the device's number. So that
 // this is not shown as one row forgotten and another one new, a row the answer no longer holds
 // takes the key of an entry with the same address and name that has no row yet. The row itself
-// stays where it is; only what it is known by changes.
+// stays where it is; only what it is known by changes. A forgotten row follows nothing.
 function followBlockedRows(view, got){
   const held = new Set(got.map(blockedKey));
   [...view.rows.values()].forEach(row => {
-    if(held.has(row.key)) return;
+    if(row.gone || held.has(row.key)) return;
     const now = got.find(x => x.d === row.x.d && String(x.address || '') === String(row.x.address || '') && !view.rows.has(blockedKey(x)));
     if(!now) return;
     view.rows.delete(row.key);
@@ -3125,7 +3196,8 @@ function drawBlocked(){
   else followBlockedRows(view, got);
   const listed = new Map(got.map(x => [blockedKey(x), x]));
   view.waiting = got.filter(x => !rows.has(blockedKey(x)));
-  rows.forEach(row => drawBlockedRow(row, listed.get(row.key), answer));
+  // Over a copy: a row that turns out to be forgotten changes what it is known by.
+  [...rows.values()].forEach(row => drawBlockedRow(view, row, listed.get(row.key), answer));
   list.hidden = !rows.size;
   const news = $('blockedNews'), more = $('blockedMore'), none = $('blockedNone'), words = blockedEmpty(view);
   sayIn(news, blockedNews(view));
@@ -3143,6 +3215,17 @@ function forgetBlocked(){
   const list = $('blockedRows');
   if(list){ list.innerHTML = ''; blockedLists.delete(list); }
 }
+// Come back to the view from a device's page that was opened from one of its rows (S.device has
+// just been cleared; the caller asks the Pi afterwards). The list is built afresh from a new
+// answer and, as when the view is first opened, its frame is drawn at once and the keyboard put on
+// its heading: the link that was pressed has gone with the old rows, and without this the keyboard
+// is left on nothing, so that someone using a keyboard or a screen reader starts again from the
+// top of the page every time they look at a device and come back.
+function backToBlocked(){
+  forgetBlocked();
+  render();
+  if($('blockedTitle')) $('blockedTitle').focus();
+}
 // "Show them": put the rows that have appeared since the list was drawn at its top, the most
 // recently refused first, above the rows already there (which stay in the order they have). The
 // button then goes, so the keyboard is put on the line beside it, which says how many were added:
@@ -3157,34 +3240,36 @@ function showMoreBlocked(){
   $('blockedNews').focus();
 }
 // "Allow for the whole house" on a row. It uses the call that "Unblock" on a device's page uses,
-// which lifts the owner's block and, where the advert list would still block the name, keeps it
-// allowed from then on, for every device. So that this is never done by a slip, it is asked first,
-// with Cancel under the Enter key, and the question says whose address it is and that it is for
-// the whole house. Afterwards the row says what was allowed (the Pi's own answer names it: it
-// leaves "www." off the front) and stays where it is; a failure is said on the row in plain words
-// and the button stays. The keyboard goes back to the button on Cancel or a failure, and to what
-// the row says once it is allowed.
+// which lifts the owner's block on that address and, where the advert list would still block the
+// name, keeps it allowed from then on, for every device. So that this is never done by a slip, it
+// is asked first, with Cancel under the Enter key, and the question says whose address it is and
+// that it is for the whole house. The page cannot tell beforehand whether the owner's block is on
+// this address or on a wider one, which "Unblock" does not lift, so the question says that too.
+// "Unblock" answers "done" whatever it changed, so afterwards the row says only that QuietNet has
+// taken the change, and the list is asked for at once: what that answer shows is what the row
+// then says (allowedWords), and only then may it say "Allowed". The row stays where it is. A
+// failure is said on the row in plain words and the button stays. The keyboard goes back to the
+// button on Cancel or a failure, and otherwise to what the row says.
 async function allowBlocked(row){
   if(!row || row.busy || row.allowed || row.gone || !canAllow(row.x)) return;
   const name = String(row.x.d), card = cardOf(blockedDevKey(row.x)), who = card ? deviceName(card) : 'the device on this row';
   const yes = await ask({title:'Allow this address for the whole house?', ok:'Allow for the whole house', careful:true,
     text:name + (row.x.why === 'you'
-      ? ' was blocked by you. Allowing it takes your block away for every device in the house, not only for ' + who + '. To undo it, block the address again on the Blocked list page.'
+      ? ' is blocked by you. Allowing it takes your block on this address away for every device in the house, not only for ' + who + '. If your block is on a wider address that covers this one, nothing is changed and the row will say so. To undo it, block the address again on the Blocked list page.'
       : ' is on the advert and tracker list. Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from "Always allowed" on the Blocked list page.')});
-  if(!document.contains(row.el)) return;                             // the view was left while the question was open
+  if(row.gone || !document.contains(row.el)) return;                 // forgotten, or the view left, while the question was open
   if(!yes){ row.allow.focus(); return; }
   row.busy = true; row.note = null;
   drawBlocked();
   let failed = null, done = null;
   try{ done = await api('/api/unblock', {domain:name}); }catch(e){ failed = e; }
   row.busy = false;
+  if(row.gone || !document.contains(row.el)) return;                 // the same, while it was being sent
   if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};
   else{
-    row.allowed = true; row.allowedAt = S.blockedSeq;
-    row.note = {text:'Allowed for the whole house: ' + String((done && done.domain) || name)
-      + '. A device may go on being refused it for up to a minute.', bad:false};
+    row.allowed = true; row.allowedAt = S.blockedSeq; row.after = '';
+    row.took = String((done && done.domain) || name);
   }
-  if(!document.contains(row.el)) return;
   drawBlocked();
   (failed ? row.allow : row.said).focus();
   refresh();
@@ -3375,8 +3460,8 @@ const actions = {
   async member(d){ await api('/api/device-group', Object.assign(byDevice(d.device), {group:d.in ? S.group : null})).catch(oops); refresh(true); },
   open(d){ S.device = d.device; S.activity = []; S.activityKey = ''; S.open.clear(); S.search = ''; S.filter = 'all'; S.svcOpen = false; refresh(true); },
   // Back from a device's page: to the list of devices, or to "Blocked in the last 10 minutes" when
-  // the device was opened from there. That list is then built afresh from a new answer.
-  back(){ S.device = null; if(S.blockedOpen) forgetBlocked(); refresh(true); },
+  // the device was opened from there (see backToBlocked).
+  back(){ S.device = null; if(S.blockedOpen) backToBlocked(); refresh(true); },
   // Open "Name your devices" from the home page's button. Drawn at once from the list already
   // held, and the keyboard is put on the heading, so the view starts at its top whatever the home
   // page was scrolled to (on a phone this does not bring the keyboard up).

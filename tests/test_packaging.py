@@ -2905,7 +2905,17 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     def test_a_device_opened_from_a_row_has_a_way_back_to_the_list(self):
         self.assertIn("data-act=\"back\">${ICON.back}${S.blockedOpen ? 'Back to what was blocked' : 'All devices'}</button>", self.part("viewDevice"))
-        self.assertIn("  back(){ S.device = null; if(S.blockedOpen) forgetBlocked(); refresh(true); },", self.page)
+        self.assertIn("  back(){ S.device = null; if(S.blockedOpen) backToBlocked(); refresh(true); },", self.page)
+
+    def test_coming_back_from_a_device_builds_the_list_afresh_and_draws_its_frame_at_once(self):
+        back = self.code("backToBlocked")
+        self.assertLess(back.index("forgetBlocked();"), back.index("render();"))
+
+    def test_coming_back_from_a_device_puts_the_keyboard_on_the_lists_heading(self):
+        # The link that was pressed has gone with the old rows: without this the keyboard is left
+        # on nothing, and a keyboard or screen-reader user starts again from the top of the page.
+        back = self.code("backToBlocked")
+        self.assertLess(back.index("render();"), back.index("if($('blockedTitle')) $('blockedTitle').focus();"))
 
     # ----- the two periods
 
@@ -3004,7 +3014,7 @@ class DashboardBlockedJustNow(unittest.TestCase):
                       self.part("drawBlocked"))
 
     def test_a_refresh_never_adds_moves_or_takes_away_a_row(self):
-        for name in ("drawBlocked", "drawBlockedRow", "followBlockedRows", "sayIn", "blockedIn", "blockedRowOf"):
+        for name in ("drawBlocked", "drawBlockedRow", "forgetBlockedRow", "followBlockedRows", "sayIn", "blockedIn", "blockedRowOf"):
             code = self.code(name)
             for way in ("insertAdjacentHTML(", "removeChild(", ".remove(", "insertBefore(", "appendChild(", "replaceChild(",
                         "replaceWith(", "outerHTML", "list.innerHTML", "el.innerHTML", ".sort("):
@@ -3022,8 +3032,9 @@ class DashboardBlockedJustNow(unittest.TestCase):
         self.assertEqual(len(callers), 4)
         for name in ("blockedrecent", "blockedback", "blockedperiod"):
             self.assertIn("forgetBlocked();", self.action(name))
-        for name in ("drawBlocked", "drawBlockedRow", "fetchBlocked", "refresh", "render", "softRender"):
-            self.assertNotIn("forgetBlocked", self.code(name), name)
+        self.assertIn("forgetBlocked();", self.part("backToBlocked"))
+        for name in ("drawBlocked", "drawBlockedRow", "forgetBlockedRow", "fetchBlocked", "refresh", "render", "softRender"):
+            self.assertNotIn("forgetBlocked(", self.code(name), name)
 
     def test_what_a_row_says_is_set_as_text_and_only_when_it_differs(self):
         self.assertIn("function sayIn(el, text){ if(el && el.textContent !== text) el.textContent = text; }", self.page)
@@ -3036,7 +3047,7 @@ class DashboardBlockedJustNow(unittest.TestCase):
     def test_the_looked_up_name_never_reaches_the_page_as_html(self):
         # It is chosen by whatever is on the network. In the drawing it is only ever text or an
         # attribute's value; the one place it goes into HTML is the row's key, escaped.
-        for name in ("drawBlocked", "drawBlockedRow", "addBlockedRow", "showMoreBlocked", "followBlockedRows", "allowBlocked"):
+        for name in ("drawBlocked", "drawBlockedRow", "forgetBlockedRow", "addBlockedRow", "showMoreBlocked", "followBlockedRows", "allowBlocked"):
             self.assertNotIn("innerHTML", self.code(name), name)
         self.assertIn('<li class="item" data-key="${esc(key)}">', self.part("blockedRowFrame"))
         self.assertIn('data-act="blockedallow" data-key="${esc(key)}" hidden>', self.part("blockedRowFrame"))
@@ -3070,6 +3081,12 @@ class DashboardBlockedJustNow(unittest.TestCase):
         self.assertIn("return num(n) + ' times' + (when ? ', last ' + when : '');", times)
         self.assertIn("if(!(m >= 1)) return 'less than a minute ago';", self.part("agoWords"))
 
+    def test_a_rows_count_and_time_are_put_on_the_page_at_every_draw(self):
+        self.assertIn("sayIn(row.times, timesWords(d));", self.code("drawBlockedRow"))
+
+    def test_a_rows_reason_is_put_on_the_page_at_every_draw(self):
+        self.assertIn("sayIn(row.why, blockedReason(d));", self.code("drawBlockedRow"))
+
     def test_a_row_shows_its_device_by_the_name_its_card_has_as_a_link_to_its_page(self):
         row = self.part("drawBlockedRow")
         self.assertIn("const d = row.x, key = blockedDevKey(d), card = cardOf(key);", row)
@@ -3087,7 +3104,7 @@ class DashboardBlockedJustNow(unittest.TestCase):
     def test_a_row_says_who_needs_the_name_where_that_is_known(self):
         row = self.part("drawBlockedRow")
         self.assertIn("sayIn(row.needed, d.needed ? 'Needed by ' + d.needed : '');", row)
-        self.assertIn("row.needed.hidden = row.gone || !d.needed;", row)
+        self.assertIn("row.needed.hidden = !d.needed;", row)
 
     def test_each_reason_is_said_in_plain_words(self):
         reason = self.part("blockedReason")
@@ -3133,7 +3150,7 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     def test_the_allow_button_is_shown_only_where_the_name_can_be_allowed(self):
         row = self.part("drawBlockedRow")
-        self.assertIn("offer = !row.gone && !row.allowed && canAllow(d);", row)
+        self.assertIn("offer = !row.allowed && canAllow(d);", row)
         self.assertIn("row.allow.hidden = !offer;", row)
         self.assertIn('data-act="blockedallow" data-key="${esc(key)}" hidden>Allow for the whole house</button>', self.part("blockedRowFrame"))
 
@@ -3152,7 +3169,8 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     def test_the_question_says_it_is_for_every_device_and_how_to_undo_it(self):
         allow = self.part("allowBlocked")
-        self.assertIn("Allowing it takes your block away for every device in the house, not only for ' + who + '. To undo it, block the address again on the Blocked list page.'", allow)
+        self.assertIn("Allowing it takes your block on this address away for every device in the house, not only for ' + who + '.", allow)
+        self.assertIn("To undo it, block the address again on the Blocked list page.'", allow)
         self.assertIn("Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from \"Always allowed\" on the Blocked list page.'", allow)
 
     def test_allowing_uses_the_call_that_unblock_on_a_device_page_uses(self):
@@ -3163,27 +3181,103 @@ class DashboardBlockedJustNow(unittest.TestCase):
     def test_nothing_is_sent_for_a_row_that_cannot_be_allowed(self):
         self.assertIn("if(!row || row.busy || row.allowed || row.gone || !canAllow(row.x)) return;", self.part("allowBlocked"))
 
-    def test_an_allowed_row_says_what_was_allowed_and_stays_where_it_is(self):
+    def test_the_question_does_not_promise_that_a_block_on_a_wider_address_is_taken_away(self):
+        # The Pi says only "blocked by you": the page cannot tell a block on this address from one
+        # on a wider address, which Unblock does not lift.
         allow = self.part("allowBlocked")
-        self.assertIn("row.allowed = true; row.allowedAt = S.blockedSeq;", allow)
-        self.assertIn("row.note = {text:'Allowed for the whole house: ' + String((done && done.domain) || name)", allow)
-        self.assertIn("+ '. A device may go on being refused it for up to a minute.', bad:false};", allow)
-        self.assertNotIn("forgetBlocked", allow)
-        self.assertIn("row.done.hidden = row.gone || !row.allowed || row.still;", self.part("drawBlockedRow"))
+        self.assertIn("' is blocked by you. Allowing it takes your block on this address away", allow)
+        self.assertIn("If your block is on a wider address that covers this one, nothing is changed and the row will say so.", allow)
+        self.assertNotIn("was blocked by you", allow)
+
+    def test_once_quietnet_has_taken_an_allow_the_row_says_so_and_does_not_yet_say_allowed(self):
+        # Unblock answers "done" even when it changed nothing, so its answer alone proves nothing.
+        allow = self.part("allowBlocked")
+        self.assertIn("row.allowed = true; row.allowedAt = S.blockedSeq; row.after = '';", allow)
+        self.assertNotIn("Allowed for the whole house", allow)
+        self.assertTrue(self.part("allowedWords").rstrip().endswith("return after === 'unseen' ? BLOCKED_UNSEEN : BLOCKED_CHECKING;\n}"))
+        self.assertEqual(self.constant("BLOCKED_CHECKING"),
+                         "const BLOCKED_CHECKING = 'QuietNet has taken the change. Checking that the address is no longer blocked…';")
+
+    def test_the_list_is_asked_for_at_once_after_allowing(self):
+        # What the row says next comes from that answer, so it must not wait for the timer.
+        self.assertTrue(self.code("allowBlocked").rstrip().endswith("(failed ? row.allow : row.said).focus();\n  refresh();\n}"))
+
+    def test_what_allow_did_is_judged_only_from_a_list_asked_for_after_it(self):
+        row = self.code("drawBlockedRow")
+        self.assertIn("if(row.allowed && S.blockedGotSeq > row.allowedAt){\n    if(x) row.after = afterAllow(x);", row)
+        self.assertIn("row.allowedAt = S.blockedSeq;", self.part("allowBlocked"))
+
+    def test_a_read_of_the_list_that_failed_never_makes_a_row_say_it_is_still_blocked(self):
+        # A failed read leaves the list from before the Allow, which has the name blocked. Only an
+        # answer that arrived moves S.blockedGotSeq on; S.blockedSeen moves on for a failure too.
+        fetch = self.code("fetchBlocked")
+        self.assertEqual(fetch.count("S.blockedGotSeq = seq;"), 1)
+        self.assertLess(fetch.index("}else{"), fetch.index("S.blockedGotSeq = seq;"))
+        self.assertLess(fetch.index("S.blocked = answer"), fetch.index("S.blockedGotSeq = seq;"))
+        self.assertNotIn("blockedSeen", self.code("drawBlockedRow"))
+        state = self.page[self.page.index("const S = {"):]
+        self.assertIn("blockedSeen:0, blockedGotSeq:0,", state[:state.index("};")])
+
+    def test_a_row_says_allowed_only_when_an_answer_shows_the_name_is_no_longer_blocked(self):
+        self.assertIn("if(x.b !== true) return 'allowed';", self.part("afterAllow"))
+        self.assertIn("if(after === 'allowed') return 'Allowed for the whole house: ' + took + '. A device may go on being refused it for up to a minute.';",
+                      self.part("allowedWords"))
+        self.assertIn("row.done.hidden = row.after !== 'allowed';", self.part("drawBlockedRow"))
         self.assertIn('<span class="badge accent blocked-done" hidden>Allowed</span>', self.part("blockedRowFrame"))
+
+    def test_an_allowed_row_names_the_address_quietnet_said_it_allowed(self):
+        # The Pi leaves "www." off the front: Allow on www.example.com allows example.com.
+        self.assertIn("row.took = String((done && done.domain) || name);", self.part("allowBlocked"))
+        self.assertIn("row.allowed ? allowedWords(row.after, row.took) :", self.part("drawBlockedRow"))
+
+    def test_an_allowed_row_stays_where_it_is(self):
+        allow = self.code("allowBlocked")
+        self.assertNotIn("forgetBlocked(", allow)
+        self.assertNotIn("render(", allow)
 
     def test_a_failure_to_allow_is_said_on_the_row_and_the_button_stays(self):
         allow = self.part("allowBlocked")
         self.assertIn("if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};", allow)
         self.assertIn("(failed ? row.allow : row.said).focus();", allow)
-        self.assertIn("row.said.classList.toggle('err-text', !!said && !row.busy && (row.still || (!!row.note && row.note.bad)));", self.part("drawBlockedRow"))
-
-    def test_a_row_that_is_still_blocked_after_allowing_says_so_and_does_not_say_allowed(self):
-        # "Unblock" does nothing for a name covered by the owner's block on a wider name.
         row = self.part("drawBlockedRow")
-        self.assertIn("if(row.allowed && x && S.blockedSeen > row.allowedAt) row.still = x.b === true;", row)
-        self.assertIn("row.still ? BLOCKED_STILL :", row)
-        self.assertIn("It was allowed, but QuietNet still blocks it for this device", self.constant("BLOCKED_STILL"))
+        self.assertIn(": row.note ? row.note.text : '';", row)
+        self.assertIn(": !!row.note && row.note.bad;", row)
+        self.assertIn("row.said.classList.toggle('err-text', !!said && !row.busy && bad);", row)
+
+    def test_a_name_still_blocked_by_the_owner_after_allowing_is_said_to_be_under_a_wider_block(self):
+        # Unblock lifts a block on the address itself; one that is still there is on a wider one.
+        # Nothing was changed, so the row must not say the address was allowed.
+        self.assertIn("if(x.why === 'you') return 'you';", self.part("afterAllow"))
+        self.assertIn("if(after === 'you') return BLOCKED_STILL_YOURS;", self.part("allowedWords"))
+        words = self.constant("BLOCKED_STILL_YOURS")
+        self.assertIn("'Still blocked by you: your block is on a wider address that covers this one, and allowing this one '", words)
+        self.assertIn("'does not lift it. Unblock the wider address on the Blocked list page.'", words)
+        self.assertNotIn("allowed", words.replace("allowing", ""))
+
+    def test_a_www_name_still_blocked_by_the_advert_list_after_allowing_is_said_to_be_one_quietnet_cannot_allow(self):
+        # Unblock leaves "www." off, so a list that holds the name only with it goes on blocking it
+        # (known issue 115). The row must not point at a block of the owner's that is not there.
+        self.assertIn("return x.why === 'list' && /^www\\./i.test(String(x.d)) ? 'www' : 'other';", self.part("afterAllow"))
+        self.assertIn("if(after === 'www') return BLOCKED_STILL_WWW;", self.part("allowedWords"))
+        words = self.constant("BLOCKED_STILL_WWW")
+        self.assertIn("'Still blocked by the advert list: the list holds this address only as written here, starting with '", words)
+        self.assertIn("QuietNet cannot allow such an address yet, from this page or from a device\\'s page.", words)
+        self.assertIn("'Pausing advert blocking lets it through for 10 minutes.'", words)
+        self.assertNotIn("wider", words)
+
+    def test_a_name_still_blocked_for_another_reason_after_allowing_points_at_the_reason(self):
+        self.assertIn("if(after === 'other') return BLOCKED_STILL;", self.part("allowedWords"))
+        self.assertEqual(self.constant("BLOCKED_STILL"),
+                         "const BLOCKED_STILL = 'It was allowed, but QuietNet still blocks it for this device: see the reason above.';")
+
+    def test_a_row_that_left_the_list_after_allowing_says_it_cannot_show_whether_it_worked(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("else if(!row.after) row.after = 'unseen';", row)
+        self.assertIn("'QuietNet has taken the change, but this lookup has left the list, so this row cannot show whether the '",
+                      self.constant("BLOCKED_UNSEEN"))
+
+    def test_a_row_still_blocked_after_allowing_is_in_the_colour_of_a_fault_and_one_allowed_is_not(self):
+        self.assertIn("const bad = row.allowed ? ['you', 'www', 'other'].includes(row.after) :", self.part("drawBlockedRow"))
 
     def test_the_button_cannot_be_pressed_twice_while_it_is_being_allowed(self):
         self.assertIn("row.allow.disabled = row.busy;", self.part("drawBlockedRow"))
@@ -3221,16 +3315,59 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     def test_a_row_the_pi_no_longer_lists_keeps_what_it_last_said(self):
         row = self.part("drawBlockedRow")
-        self.assertIn("if(x){ row.x = x; row.gone = false; }", row)
-        self.assertIn("rows.forEach(row => drawBlockedRow(row, listed.get(row.key), answer));", self.part("drawBlocked"))
+        self.assertIn("if(x) row.x = x;", row)
+        self.assertIn("[...rows.values()].forEach(row => drawBlockedRow(view, row, listed.get(row.key), answer));", self.part("drawBlocked"))
 
-    def test_a_row_whose_history_was_forgotten_has_its_name_taken_off_the_page(self):
+    def test_a_row_whose_history_was_forgotten_says_so_and_is_never_written_to_again(self):
         row = self.part("drawBlockedRow")
-        self.assertIn("else if(blockedForgotten(row.x, answer)) row.gone = true;", row)
-        self.assertIn("sayIn(row.name, row.gone ? '' : String(d.d));", row)
-        self.assertIn("row.dev.hidden = row.gone;", row)
-        self.assertIn("sayIn(row.why, row.gone ? BLOCKED_GONE : blockedReason(d));", row)
+        self.assertIn("if(!row.gone && !x && blockedForgotten(row.x, answer)) forgetBlockedRow(view, row);\n  if(row.gone) return;", row)
+        self.assertLess(row.index("if(row.gone) return;"), row.index("sayIn("))
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("row.why.textContent = BLOCKED_GONE;", forget)
         self.assertIn("QuietNet no longer lists this lookup. Its history may have been forgotten.", self.constant("BLOCKED_GONE"))
+
+    def test_a_forgotten_rows_name_device_and_count_are_taken_out_of_the_page(self):
+        # Out of the page, not only out of sight: a hidden element still holds its text.
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("[row.name, row.needed, row.who, row.where, row.times, row.said].forEach(el => { el.textContent = ''; });", forget)
+        self.assertIn("row.needed.hidden = row.dev.hidden = row.allow.hidden = row.done.hidden = true;", forget)
+        self.assertIn("delete row.who.dataset.device;", forget)
+
+    def test_a_forgotten_rows_name_is_taken_out_of_its_key_and_its_buttons_label(self):
+        # The row's key and the Allow button's label each held the looked-up name.
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("row.key = 'gone' + (++view.gone);", forget)
+        self.assertIn("[row.el, row.allow].forEach(el => { el.dataset.key = row.key; });", forget)
+        self.assertIn("[row.allow, row.who].forEach(el => el.removeAttribute('aria-label'));", forget)
+        self.assertLess(forget.index("row.key = 'gone'"), forget.index("el.dataset.key = row.key;"))
+
+    def test_a_forgotten_row_is_no_longer_remembered_by_its_name(self):
+        forget = self.part("forgetBlockedRow")
+        self.assertLess(forget.index("view.rows.delete(row.key);"), forget.index("row.key = 'gone'"))
+        self.assertLess(forget.index("row.key = 'gone'"), forget.index("view.rows.set(row.key, row);"))
+        self.assertIn("row.x = {}; row.gone = true; row.note = null; row.took = '';", forget)
+        self.assertIn("{rows:new Map(), waiting:[], added:0, addedFor:null, gone:0}", self.part("blockedIn"))
+
+    def test_a_forgotten_row_keeps_its_place(self):
+        forget = self.code("forgetBlockedRow")
+        for way in ("removeChild(", ".remove(", "insertBefore(", "appendChild(", "innerHTML", "insertAdjacentHTML("):
+            self.assertNotIn(way, forget)
+        self.assertNotIn("view.rows.clear", forget)
+
+    def test_the_keyboard_is_not_left_in_a_row_that_is_forgotten(self):
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("if(at === row.allow || at === row.who) $('blockedNews').focus();", forget)
+        self.assertLess(forget.index("$('blockedNews').focus();"), forget.index("row.dev.hidden"))
+
+    def test_nothing_is_sent_or_said_for_a_row_forgotten_while_it_was_being_allowed(self):
+        allow = self.part("allowBlocked")
+        self.assertEqual(allow.count("if(row.gone || !document.contains(row.el)) return;"), 2)
+        self.assertLess(allow.index("await ask("), allow.index("if(row.gone || !document.contains(row.el)) return;"))
+        self.assertLess(allow.index("api('/api/unblock'"), allow.rindex("if(row.gone || !document.contains(row.el)) return;"))
+        self.assertLess(allow.rindex("if(row.gone || !document.contains(row.el)) return;"), allow.index("row.took = "))
+
+    def test_a_forgotten_row_follows_no_other_lookup(self):
+        self.assertIn("if(row.gone || held.has(row.key)) return;", self.part("followBlockedRows"))
 
     def test_a_row_is_taken_as_forgotten_only_when_it_is_still_well_inside_the_period(self):
         gone = self.part("blockedForgotten")
@@ -3244,6 +3381,37 @@ class DashboardBlockedJustNow(unittest.TestCase):
         self.assertIn("else followBlockedRows(view, got);", self.part("drawBlocked"))
 
     # ----- empty, cut short, an older Pi, a Pi that is not answering
+
+    def test_the_list_is_shown_once_it_holds_a_row(self):
+        self.assertIn("  list.hidden = !rows.size;\n", self.code("drawBlocked"))
+        self.assertIn('id="blockedRows" aria-labelledby="blockedTitle" hidden></ul>', self.part("viewBlocked"))
+
+    def test_the_line_above_the_list_is_filled_in_at_every_draw(self):
+        draw = self.code("drawBlocked")
+        self.assertIn("const news = $('blockedNews'),", draw)
+        self.assertIn("  sayIn(news, blockedNews(view));\n", draw)
+
+    def test_what_stands_in_for_an_empty_list_is_put_on_the_page(self):
+        draw = self.code("drawBlocked")
+        self.assertIn("none = $('blockedNone'), words = blockedEmpty(view);", draw)
+        self.assertIn("  drawInto(none, words);\n", draw)
+
+    def test_what_stands_in_for_an_empty_list_is_shown_only_when_there_is_something_to_say(self):
+        self.assertIn("  none.hidden = !words;\n", self.code("drawBlocked"))
+        self.assertIn('<div class="card empty" id="blockedNone" role="status" hidden></div>', self.part("viewBlocked"))
+
+    def test_the_notes_below_the_list_are_drawn_at_every_draw(self):
+        self.assertIn("  drawPart('blockedFoot', blockedFoot());\n", self.code("drawBlocked"))
+
+    def test_the_view_is_drawn_when_an_ask_ends_whether_it_was_answered_or_not(self):
+        # A refresh whose other calls failed draws nothing, so without this a Pi that is not
+        # answering would leave "Asking QuietNet…" on the page for ever.
+        self.assertTrue(self.code("fetchBlocked").rstrip().endswith("\n  }\n  drawBlocked();\n}"))
+
+    def test_when_the_list_arrived_is_noted_so_that_its_age_can_be_said(self):
+        fetch = self.code("fetchBlocked")
+        self.assertIn("    S.blockedGot = Date.now();\n", fetch)
+        self.assertLess(fetch.index("}else{"), fetch.index("S.blockedGot = Date.now();"))
 
     def test_nothing_blocked_in_the_period_says_so(self):
         self.assertIn("<p><b>Nothing was blocked in ${esc(p[2])}.</b></p>", self.part("blockedEmpty"))
