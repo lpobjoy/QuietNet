@@ -413,8 +413,17 @@ class DescriptionServer(BaseHTTPRequestHandler):
                     return
                 time.sleep(0.1)
             return
-        if self.path == "/chunked":
-            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n<root\r\n0\r\n\r\n")
+        pieces = {"/chunked": b"3e\r\n" + self.GOOD[:62] + b"\r\n" + b"%x; note=1\r\n" % len(self.GOOD[62:])
+                  + self.GOOD[62:] + b"\r\n0\r\n\r\n",
+                  "/chunked-short": b"ffff\r\n<root>\r\n0\r\n\r\n", "/chunked-unended": b"5\r\n<root\r\n",
+                  "/chunked-nonsense": b"zz\r\n<root/>\r\n0\r\n\r\n"}.get(self.path)
+        if pieces or self.path == "/chunked-open" or self.path == "/gzip":
+            coding = b"gzip" if self.path == "/gzip" else b"chunked"
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: " + coding + b"\r\n\r\n" + (pieces or b""))
+            if self.path == "/chunked-open":            # a device that sends everything and never hangs up
+                self.wfile.write(b"%x\r\n" % len(self.GOOD) + self.GOOD + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+                time.sleep(3)
             return
         if self.path == "/slow":
             self.send_response(200)
@@ -474,8 +483,27 @@ class FetchingDescriptions(unittest.TestCase):
         self.assertIsNone(self.fetch("/drip-headers", timeout=0.5))
         self.assertLess(time.monotonic() - start, 1.5)
 
-    def test_an_answer_sent_in_pieces_is_refused(self):
-        self.assertIsNone(self.fetch("/chunked"))
+    def test_an_answer_sent_in_pieces_is_joined_up_and_read(self):
+        self.assertEqual(self.fetch("/chunked"), {"name": "Den TV", "manufacturer": "Samsung", "model": ""})
+
+    def test_an_answer_in_pieces_is_read_as_soon_as_its_last_piece_is_in(self):
+        start = time.monotonic()
+        self.assertEqual(self.fetch("/chunked-open", timeout=2.5)["name"], "Den TV")
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_pieces_that_are_not_laid_out_properly_are_refused(self):
+        for path in ("/chunked-short", "/chunked-unended", "/chunked-nonsense"):
+            self.assertIsNone(self.fetch(path, timeout=0.5), path)
+
+    def test_an_answer_packed_any_other_way_is_refused(self):
+        self.assertIsNone(self.fetch("/gzip", timeout=0.5))
+
+    def test_joining_pieces_never_reads_past_what_was_received(self):
+        self.assertEqual(names.join_pieces(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde")
+        self.assertEqual(names.join_pieces(b"0\r\n\r\n"), b"")
+        for bad in (b"", b"3\r\nab", b"3\r\nabcXX0\r\n\r\n", b"-1\r\nabc\r\n0\r\n\r\n", b"123456789\r\nabc\r\n",
+                    b"3\r\nabc\r\n", b"x" * 100 + b"\r\n", b"\r\nabc\r\n0\r\n\r\n"):
+            self.assertIsNone(names.join_pieces(bad), bad)
 
     def test_a_device_dripping_its_answer_is_given_up_on_in_time(self):
         start = time.monotonic()
@@ -585,6 +613,84 @@ class Choosing(unittest.TestCase):
                          "Model: One (Sonos, Inc.)")
         self.assertEqual(names.choose({"mdns": {"model": "MacBookPro18,3"}})["detail"], "Model: MacBookPro18,3")
         self.assertEqual(names.choose({"dhcp": {"name": "pc", "vendor": "MSFT 5.0"}})["detail"], "Runs Windows")
+
+
+class RoomNames(unittest.TestCase):
+    SONOS = (b'<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>'
+             b'<friendlyName>192.168.1.60 - Sonos Era 300 - RINCON_000000000000001400</friendlyName>'
+             b'<manufacturer>Sonos, Inc.</manufacturer><modelName>Sonos Era 300</modelName>'
+             b'<roomName>Kitchen</roomName></device></root>')
+
+    def test_the_room_a_speaker_is_in_is_read_from_its_description(self):
+        self.assertEqual(names.parse_description(self.SONOS)["room"], "Kitchen")
+
+    def test_a_description_with_no_room_has_none(self):
+        body = b'<root><device><friendlyName>Den</friendlyName><roomName> </roomName></device></root>'
+        self.assertNotIn("room", names.parse_description(body))
+
+    def test_the_room_is_the_name_even_when_the_device_gave_the_router_another(self):
+        by = {"dhcp": {"name": "SonosZP"}, "dns": {"name": "SonosZP"}, "ssdp": names.parse_description(self.SONOS)}
+        hint = names.choose(by)
+        self.assertEqual((hint["name"], hint["source"]), ("Kitchen", "UPnP"))
+        self.assertEqual(hint["detail"], "Model: Sonos Era 300 (Sonos, Inc.)")
+
+    def test_without_a_room_the_usual_order_of_sources_holds(self):
+        by = {"dhcp": {"name": "SonosZP"}, "ssdp": {"name": "Den", "manufacturer": "Sonos, Inc.", "model": "One"}}
+        self.assertEqual(names.choose(by)["name"], "SonosZP")
+
+
+class WhatLookupsSay(unittest.TestCase):
+    def test_a_doorbell_makers_own_names_say_it_is_a_doorbell(self):
+        kind = names.kind_from_lookups({"fw-eventstream.prod.gws.ring.amazon.dev": 468, "fw.ring.com": 6})
+        self.assertEqual(kind, {"kind": "Probably a Ring camera or doorbell", "broad": False})
+
+    def test_lookups_that_only_set_the_clock_do_not_drown_out_the_rest(self):
+        kind = names.kind_from_lookups({"2.pool.ntp.org": 300, "time.akamai.com": 900, "api.givenergy.cloud": 3})
+        self.assertEqual(kind["kind"], "Probably a GivEnergy inverter or battery")
+
+    def test_a_phone_with_the_doorbells_app_is_not_called_a_doorbell(self):
+        self.assertIsNone(names.kind_from_lookups({"app.ring.com": 5, "www.bbc.co.uk": 400, "example.org": 200}))
+
+    def test_one_matching_lookup_says_nothing(self):
+        self.assertIsNone(names.kind_from_lookups({"api.govee.com": 1}))
+
+    def test_lookups_that_match_no_line_say_nothing(self):
+        self.assertIsNone(names.kind_from_lookups({"www.bbc.co.uk": 40, "pool.ntp.org": 9}))
+        self.assertIsNone(names.kind_from_lookups({}))
+
+    def test_a_name_only_counts_with_what_is_beneath_it(self):
+        self.assertIsNone(names.kind_from_lookups({"notring.com": 50, "ring.com.example.org": 50}))
+
+    def test_whose_system_a_device_runs_is_only_a_broad_guess(self):
+        kind = names.kind_from_lookups({"bag.itunes.apple.com": 30, "gateway.icloud.com": 20, "www.bbc.co.uk": 100})
+        self.assertEqual(kind, {"kind": "Probably an Apple device", "broad": True})
+
+    def test_a_telling_line_beats_a_broad_one_with_more_lookups(self):
+        kind = names.kind_from_lookups({"www.msftconnecttest.com": 60, "api.steampowered.com": 30, "example.org": 100})
+        self.assertEqual(kind["kind"], "Probably a computer with Steam games on it")
+
+    def test_of_two_telling_lines_the_one_with_more_lookups_wins(self):
+        kind = names.kind_from_lookups({"a3-eu.oneisallpet.com": 5, "h3-eu.iot-dns.com": 4})
+        self.assertEqual(kind["kind"], "Probably a pet gadget (Oneisall)")
+
+    def test_every_line_is_a_guess_short_enough_to_show(self):
+        for words, least, broad, domains in names.LOOKUP_SIGNS:
+            self.assertTrue(words.startswith("Probably a"), words)
+            self.assertLessEqual(len(words), 80, words)
+            self.assertTrue(0 < least <= 1 and domains, words)
+
+    def test_a_telling_guess_from_lookups_comes_before_the_open_ports(self):
+        by = {"ports": {"open": [554]}, "lookups": {"kind": "Probably a Ring camera or doorbell", "broad": False}}
+        self.assertEqual(names.choose(by)["detail"], "Probably a Ring camera or doorbell")
+
+    def test_a_broad_guess_from_lookups_comes_after_the_open_ports(self):
+        by = {"ports": {"open": [62078]}, "lookups": {"kind": "Probably an Apple device", "broad": True}}
+        self.assertEqual(names.choose(by)["detail"], "Probably an iPhone, iPad or Apple headset")
+        self.assertEqual(names.choose({"lookups": by["lookups"]})["detail"], "Probably an Apple device")
+
+    def test_what_a_device_itself_reported_comes_before_any_guess(self):
+        by = {"mdns": {"model": "MacBookPro18,3"}, "lookups": {"kind": "Probably a Ring camera or doorbell", "broad": False}}
+        self.assertEqual(names.choose(by)["detail"], "Model: MacBookPro18,3")
 
 
 class WhatItProbablyIs(unittest.TestCase):
@@ -808,6 +914,242 @@ class Rounds(unittest.TestCase):
         self.assertEqual(found, {TV: {"name": "tv"}})
 
 
+TV_MAC, PHONE_MAC = "00:11:22:33:44:06", "00:11:22:33:44:01"
+
+
+class KeptNames(unittest.TestCase):
+    def setUp(self):
+        self.heard = []
+        self.namer = names.Namer(make_socket=FakeSocket, connect=mock.Mock(), domain_file="/nonexistent/resolv.conf",
+                                 packet_capture=False, on_heard=lambda *said: self.heard.append(said))
+
+    def hear(self, name="Den", ip=TV, mac=TV_MAC, key="dhcp"):
+        """One round in which one source gave this name for the device."""
+        self.namer._keep({ip: mac}, {key: {ip: {"name": name}}})
+
+    def age(self, ip=TV, by=names.KEEP_SECONDS + 1):
+        """Make everything heard this session about an address look this much older."""
+        slot = self.namer.cache[ip]
+        slot["by"] = {key: (when - by, entry) for key, (when, entry) in slot["by"].items()}
+
+    def test_a_name_heard_once_is_still_suggested_long_after(self):
+        self.hear()
+        self.age()
+        self.namer._keep({TV: TV_MAC}, {})
+        self.assertEqual(self.namer.suggestions()[TV]["name"], "Den")
+
+    def test_a_device_with_no_known_hardware_address_is_forgotten_after_a_while(self):
+        self.hear(mac="")
+        self.assertEqual(self.namer.suggestions()[TV]["name"], "Den")
+        self.age()
+        self.namer._keep({TV: ""}, {})
+        self.assertEqual(self.namer.suggestions(), {})
+
+    def test_another_device_at_the_address_does_not_inherit_the_name(self):
+        self.hear()
+        self.namer._keep({TV: PHONE_MAC}, {})
+        self.assertEqual(self.namer.suggestions(), {})
+
+    def test_a_device_keeps_its_name_at_another_address(self):
+        self.hear()
+        self.namer._keep({PC: TV_MAC}, {})
+        self.assertEqual(self.namer.suggestions()[PC]["name"], "Den")
+
+    def test_what_is_newly_heard_is_passed_on_to_be_saved(self):
+        self.hear()
+        self.assertEqual([said[:3] for said in self.heard], [(TV_MAC, "dhcp", {"name": "Den"})])
+        self.assertAlmostEqual(self.heard[0][3], time.time(), delta=5)
+
+    def test_the_same_thing_heard_again_is_not_passed_on_again(self):
+        self.hear()
+        self.hear()
+        self.assertEqual(len(self.heard), 1)
+
+    def test_a_different_name_from_the_same_source_replaces_the_old_one(self):
+        self.hear()
+        self.hear("Lounge")
+        self.assertEqual([said[2]["name"] for said in self.heard], ["Den", "Lounge"])
+        self.assertEqual(self.namer.suggestions()[TV]["name"], "Lounge")
+
+    def test_an_unchanged_name_is_passed_on_again_after_a_day(self):
+        self.hear()
+        when, entry = self.namer.kept[TV_MAC]["dhcp"]
+        self.namer.kept[TV_MAC]["dhcp"] = (when - names.HEARD_AGAIN - 1, entry)
+        self.hear()
+        self.assertEqual(len(self.heard), 2)
+
+    def test_nothing_is_passed_on_for_a_device_with_no_known_hardware_address(self):
+        self.hear(mac="")
+        self.assertEqual(self.heard, [])
+
+    def test_a_fault_in_the_saving_does_not_spoil_the_round(self):
+        self.namer.on_heard = mock.Mock(side_effect=OSError("disk full"))
+        self.hear()
+        self.assertEqual(self.namer.suggestions()[TV]["name"], "Den")
+
+    def test_saved_names_put_back_are_suggested_once_the_device_is_seen(self):
+        self.namer.recall([(TV_MAC, "dhcp", 1000.0, {"name": "Den"}), (TV_MAC, "ports", 1000.0, {"open": [8001, 8002]})])
+        self.assertEqual(self.namer.suggestions(), {})
+        self.namer._keep({TV: TV_MAC}, {})
+        self.assertEqual(self.namer.suggestions()[TV],
+                         {"name": "Den", "source": "DHCP", "detail": "Probably a Samsung TV"})
+        self.assertEqual(self.heard, [])
+
+    def test_putting_saved_names_back_replaces_what_was_kept(self):
+        self.hear()
+        self.namer.recall([(PHONE_MAC, "mdns", 1000.0, {"name": "Sams-iPad.local"}), ("", "dhcp", 1.0, {"name": "x"}),
+                           (TV_MAC, "dhcp", 1.0, "not a dictionary")])
+        self.assertEqual(list(self.namer.kept), [PHONE_MAC])
+
+    def test_every_kept_device_has_a_suggestion_by_its_hardware_address(self):
+        self.hear()
+        self.namer.recall([(PHONE_MAC, "mdns", 1000.0, {"name": "Sams-iPad.local"}),
+                           (TV_MAC, "lookups", 1000.0, {"kind": "Probably a Sky box or Sky TV", "broad": False})])
+        self.assertEqual(self.namer.kept_suggestions(), {
+            PHONE_MAC: {"name": "Sams iPad", "source": "Bonjour", "detail": ""},
+            TV_MAC: {"name": "", "source": "", "detail": "Probably a Sky box or Sky TV"}})
+
+    def test_something_learnt_elsewhere_is_kept_and_passed_on_like_any_other(self):
+        self.namer.tell(TV_MAC, "lookups", {"kind": "Probably a Roku", "broad": False})
+        self.namer.tell(TV_MAC, "lookups", {"kind": "Probably a Roku", "broad": False})
+        self.namer.tell("", "lookups", {"kind": "Probably a Roku", "broad": False})
+        self.namer.tell(PHONE_MAC, "lookups", {})
+        self.assertEqual([said[:2] for said in self.heard], [(TV_MAC, "lookups")])
+        self.assertEqual(self.namer.kept_suggestions()[TV_MAC]["detail"], "Probably a Roku")
+
+    def test_one_source_can_be_forgotten_for_one_device_or_for_all(self):
+        for mac in (TV_MAC, PHONE_MAC):
+            self.namer.tell(mac, "lookups", {"kind": "Probably a Roku", "broad": False})
+        self.hear()
+        self.namer.forget("lookups", [PHONE_MAC, "00:00:00:00:00:99"])
+        self.assertEqual({mac: sorted(mine) for mac, mine in self.namer.kept.items()}, {TV_MAC: ["dhcp", "lookups"]})
+        self.namer.forget("lookups")
+        self.assertEqual({mac: sorted(mine) for mac, mine in self.namer.kept.items()}, {TV_MAC: ["dhcp"]})
+        self.namer.forget()
+        self.assertEqual(self.namer.kept, {})
+
+    def test_no_more_devices_are_kept_than_the_limit(self):
+        with mock.patch.object(names, "MAX_LEARNT", 3):
+            for n in range(5):
+                self.hear(mac="00:11:22:33:44:%02x" % n)
+            self.assertEqual(len(self.namer.kept), 3)
+            self.namer.recall([("00:11:22:33:55:%02x" % n, "dhcp", float(n), {"name": "x"}) for n in range(5)])
+            self.assertEqual(len(self.namer.kept), 3)
+
+
+class EveryConnection(unittest.TestCase):
+    CABLE, WIFI = "192.168.1.229", "192.168.1.226"
+
+    def setUp(self):
+        FakeSocket.made = []
+        self.addCleanup(setattr, FakeSocket, "replier", None)
+
+    def namer(self, addresses):
+        """A Namer on a computer with these addresses on the home network."""
+        return names.Namer(make_socket=FakeSocket, connect=mock.Mock(), domain_file="/nonexistent/resolv.conf",
+                           packet_capture=False, local_addresses=addresses)
+
+    def sent_by(self):
+        """Which connection each packet to a group address went out by: the address last chosen
+        with IP_MULTICAST_IF before it was sent (None if none was chosen)."""
+        return [chosen for chosen, where in FakeSocket.made[0].group_sends]
+
+    def record_group_sends(self):
+        """Make FakeSocket note, for each packet to a group address, the connection chosen for it."""
+        real_send, real_option = FakeSocket.sendto, FakeSocket.setsockopt
+
+        def setsockopt(sock, *args):
+            if args[:2] == (socket.IPPROTO_IP, socket.IP_MULTICAST_IF):
+                sock.chosen = socket.inet_ntoa(args[2])
+            real_option(sock, *args)
+
+        def sendto(sock, data, where):
+            if where in (names.SSDP, names.MDNS):
+                sock.__dict__.setdefault("group_sends", []).append((getattr(sock, "chosen", None), where))
+            real_send(sock, data, where)
+        for name, stand_in in (("sendto", sendto), ("setsockopt", setsockopt)):
+            p = mock.patch.object(FakeSocket, name, stand_in)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_upnp_call_goes_out_by_each_connection(self):
+        self.record_group_sends()
+        self.namer(lambda: [self.CABLE, self.WIFI]).ask_ssdp({TV: ""}, time.monotonic() + 0.2)
+        self.assertEqual(self.sent_by(), [self.CABLE, self.WIFI])
+
+    def test_the_bonjour_question_goes_out_by_each_connection(self):
+        self.record_group_sends()
+        self.namer(lambda: [self.CABLE, self.WIFI]).ask_mdns({TV: ""}, time.monotonic() + 0.2)
+        self.assertEqual(self.sent_by(), [self.CABLE, self.WIFI])
+
+    def test_with_one_connection_a_call_is_sent_once_the_ordinary_way(self):
+        self.record_group_sends()
+        self.namer(lambda: [self.CABLE]).ask_ssdp({TV: ""}, time.monotonic() + 0.2)
+        self.assertEqual(self.sent_by(), [None])
+
+    def test_with_no_connections_known_a_call_is_still_sent(self):
+        for addresses in (None, lambda: [], mock.Mock(side_effect=OSError("no network")), lambda: ["8.8.8.8", "nonsense"]):
+            FakeSocket.made = []
+            self.namer(addresses).ask_ssdp({TV: ""}, time.monotonic() + 0.2)
+            self.assertEqual([where for _, where in FakeSocket.made[0].sent], [names.SSDP])
+
+    def test_a_connection_that_cannot_be_chosen_is_passed_over(self):
+        self.record_group_sends()
+        chosen = FakeSocket.setsockopt
+
+        def refuse_wifi(sock, *args):
+            if args[-1] == socket.inet_aton(self.WIFI):
+                raise OSError("no such connection")
+            chosen(sock, *args)
+        with mock.patch.object(FakeSocket, "setsockopt", refuse_wifi):
+            self.namer(lambda: [self.CABLE, self.WIFI]).ask_ssdp({TV: ""}, time.monotonic() + 0.2)
+        self.assertEqual(self.sent_by(), [self.CABLE])
+
+    def fetches(self, namer, devices):
+        """The description addresses one UPnP round downloads for these devices."""
+        fetched = []
+        with mock.patch.object(names, "fetch_description",
+                               lambda url, ip, timeout, connect: fetched.append((url, ip)) or {"room": "Kitchen"}):
+            found = namer.ask_ssdp(devices, time.monotonic() + 0.5)
+        return fetched, found
+
+    def test_a_speaker_that_did_not_hear_the_call_is_asked_for_its_description_directly(self):
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [1400]}
+        fetched, found = self.fetches(namer, {TV: TV_MAC, PHONE: PHONE_MAC})
+        self.assertEqual(fetched, [("http://192.168.1.60:1400/xml/device_description.xml", TV)])
+        self.assertEqual(found, {TV: {"room": "Kitchen"}})
+
+    def test_a_device_that_answered_the_call_is_asked_only_where_it_said(self):
+        loc = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.60:1400/other.xml\r\n\r\n"
+        FakeSocket.replier = lambda data, where: [(loc, TV)]
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [1400]}
+        self.assertEqual(self.fetches(namer, {TV: TV_MAC})[0], [("http://192.168.1.60:1400/other.xml", TV)])
+
+    def test_a_device_not_found_serving_a_description_is_not_asked(self):
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [80, 443]}
+        self.assertEqual(self.fetches(namer, {TV: TV_MAC})[0], [])
+
+    def test_a_different_device_now_at_the_address_is_not_asked(self):
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [1400]}
+        self.assertEqual(self.fetches(namer, {TV: PHONE_MAC})[0], [])
+
+    def test_a_description_asked_for_directly_is_not_asked_for_again_within_the_hour(self):
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [1400]}
+        self.assertEqual(len(self.fetches(namer, {TV: TV_MAC})[0]), 1)
+        fetched, found = self.fetches(namer, {TV: TV_MAC})
+        self.assertEqual((fetched, found), ([], {TV: {"room": "Kitchen"}}))
+
+    def test_the_page_asked_for_is_one_the_device_itself_may_be_asked_for(self):
+        for port, page in names.DESCRIPTION_AT:
+            self.assertTrue(names.location_allowed("http://%s:%d%s" % (TV, port, page), TV))
+            self.assertIn(port, names.TELLTALE_PORTS)
+
+
 class PortSource(unittest.TestCase):
     """The round's last source: what each device probably is, from the ports it answers on."""
     ECHO, ECHO_MAC = "192.168.1.94", "c8:6c:3d:00:00:01"
@@ -891,7 +1233,7 @@ class PortSource(unittest.TestCase):
 
     def test_the_port_source_is_part_of_every_round(self):
         self.assertIn("ports", [key for key, _ in quiet_namer().sources])
-        self.assertEqual(names.DETAIL_ORDER[-1], "ports")
+        self.assertIn("ports", names.DETAIL_ORDER)
 
 
 class Listeners(unittest.TestCase):
