@@ -9,6 +9,7 @@ Standard library only. The "real internet" is a pretend upstream on this compute
 import contextlib
 import io
 import ipaddress
+import itertools
 import os
 import queue
 import re
@@ -3077,6 +3078,13 @@ def answer_it(pretend, data, addr):
     pretend.send(fake_answer(data), addr)
 
 
+def answer_the_second_asking(pretend, data, addr):
+    """What a pretend server does when the first question sent to it is lost on the way: say
+    nothing to that one, and answer from the second on."""
+    if len(pretend.asked) > 1:
+        answer_it(pretend, data, addr)
+
+
 class PretendServer:
     """A pretend DNS server on this computer, for the forwarding tests: a UDP port, and a thread
     that notes every question sent to it and hands it to `answer` (a function of this server, the
@@ -3140,10 +3148,14 @@ class TwoServers(unittest.TestCase):
     """Two pretend servers standing in for 1.1.1.1 and 8.8.8.8, a record of the servers of its
     own with a clock the test holds, and what would have been printed kept in `said`.
 
-    The two waits are set so that no test rests on a length of time. The spare is brought in
+    The waits are set so that no test rests on a length of time. The spare is brought in
     after a hundredth of a second, and a server gets half a minute to answer: a lookup that
     wrongly waited for a silent server would take half a minute, not pass by luck. A test that
-    needs the spare left alone makes the first wait half a minute too."""
+    needs the spare left alone makes the first wait half a minute too. A silent server is not
+    sent its question a second time unless the test asks for that (half a minute again).
+
+    The record's clock stands still unless the test moves it, so two lookups in one test fail
+    at the same moment, and count as one failure, unless the clock is moved between them."""
 
     def setUp(self):
         self.now = 1000.0
@@ -3152,7 +3164,7 @@ class TwoServers(unittest.TestCase):
         self.first, self.spare = PretendServer(self), PretendServer(self)
         self.given(HOUSE_SERVERS=self.notes, UPSTREAMS=[self.first.address, self.spare.address],
                  say=lambda *words, **how: self.said.append(" ".join(str(w) for w in words)),
-                 SPARE_AFTER=0.01, UPSTREAM_WAIT=30)
+                 SPARE_AFTER=0.01, UPSTREAM_WAIT=30, ASK_AGAIN_AFTER=30)
 
     def given(self, **values):
         """Give the program these values for the rest of the test."""
@@ -3166,10 +3178,21 @@ class TwoServers(unittest.TestCase):
         return server.forward_udp(query(name))
 
     def the_first_fails_twice(self):
-        """Two lookups that the first server stays silent for and the spare answers."""
+        """Two lookups, a second apart, that the first server stays silent for and the spare
+        answers."""
         self.first.answer, self.spare.answer = None, answer_it
         for name in ("one.example.com", "two.example.com"):
+            self.now += 1
             self.assertEqual(self.look_up(name)[-4:], bytes([93, 184, 216, 34]))
+
+
+def note_two_failures_of_the_first(test):
+    """Have the test's record of the servers hold two failures against its first server, a
+    second apart by the clock the test holds (two at the same moment count as one), so that it
+    is asked last. Nothing is sent anywhere."""
+    for _ in range(2):
+        test.now += 1
+        test.notes.note(server.UPSTREAMS, test.spare.address, [test.first.address])
 
 
 class AskingTheSpareEarly(TwoServers):
@@ -3228,16 +3251,54 @@ class AskingTheSpareEarly(TwoServers):
         self.assertEqual(self.look_up()[3] & 15, 2)
 
     def test_a_server_that_answers_with_a_refusal_is_not_counted_as_failing(self):
+        """Nothing at all is held against it, lookup after lookup. (Looking only at the order
+        the servers are asked in would not show a count that an answer keeps wiping away, and
+        with a spare that never answers the usual order is kept whatever is counted.)"""
         self.given(SPARE_AFTER=30)
         self.first.answer = lambda pretend, data, addr: pretend.send(server.reply(data, len(data), 5), addr)
+        self.spare.answer = answer_it
         for _ in range(3):
+            self.now += 1
             self.look_up()
-        self.assertEqual(self.notes.in_order(server.UPSTREAMS)[0], self.first.address)
+        self.assertEqual((self.notes.failures, self.notes.until), ({}, {}))
 
     def test_the_house_servers_are_asked_with_the_short_wait_for_the_spare(self):
         with mock.patch.object(server, "ask_servers", return_value=(None, None, [])) as asked:
             self.look_up()
-        self.assertEqual(asked.call_args[0][1:], (server.UPSTREAMS, 0.01, 30))
+        self.assertEqual(asked.call_args[0][1:4], (server.UPSTREAMS, 0.01, 30))
+
+    def test_the_house_servers_are_asked_again_while_they_stay_silent(self):
+        self.given(ASK_AGAIN_AFTER=7)
+        with mock.patch.object(server, "ask_servers", return_value=(None, None, [])) as asked:
+            self.look_up()
+        self.assertEqual(asked.call_args[0][4:], (7,))
+
+    def test_an_answer_to_a_question_asked_a_second_time_is_taken(self):
+        """The first question, or its answer, was lost on the way; the spare is not brought in
+        for half a minute, and stays silent."""
+        self.given(SPARE_AFTER=30, ASK_AGAIN_AFTER=0.01)
+        self.first.answer = answer_the_second_asking
+        self.assertEqual(self.look_up()[-4:], bytes([93, 184, 216, 34]))
+
+    def test_the_spare_is_asked_a_second_time_too(self):
+        self.given(ASK_AGAIN_AFTER=0.01)
+        self.spare.answer = answer_the_second_asking
+        self.assertEqual(self.look_up()[-4:], bytes([93, 184, 216, 34]))
+
+    def test_a_lookup_whose_first_questions_to_both_servers_were_lost_is_still_answered(self):
+        """As when the house's own line drops everything for a moment: before the servers were
+        asked again this lookup ended with no answer, though both servers were well."""
+        self.given(ASK_AGAIN_AFTER=0.01)
+        self.first.answer = self.spare.answer = answer_the_second_asking
+        self.assertEqual(self.look_up()[-4:], bytes([93, 184, 216, 34]))
+
+    def test_a_socket_that_cannot_be_made_is_not_held_against_any_server(self):
+        """Out of file numbers, say: this computer's trouble, not a server's."""
+        with mock.patch.object(socket, "socket", side_effect=OSError(24, "Too many open files")):
+            for _ in range(3):
+                self.now += 1
+                self.assertIsNone(self.look_up())
+        self.assertEqual((self.notes.failures, self.notes.until), ({}, {}))
 
 
 class TheWaitsThemselves(unittest.TestCase):
@@ -3252,6 +3313,17 @@ class TheWaitsThemselves(unittest.TestCase):
 
     def test_each_server_still_gets_as_long_to_answer_as_it_did(self):
         self.assertGreaterEqual(server.UPSTREAM_WAIT, 2.5)
+
+    def test_a_silent_server_is_asked_again_after_a_second(self):
+        self.assertEqual(server.ASK_AGAIN_AFTER, 1.0)
+
+    def test_the_spare_is_last_asked_just_before_the_moment_it_used_to_be_asked_at_all(self):
+        """Before, the spare's one question left two and a half seconds in. A line that loses
+        everything for a shorter time than that should not cost a lookup the answer it used to
+        get, so the spare's last question leaves in the quarter second before."""
+        times = [n * server.ASK_AGAIN_AFTER for n in range(100)]
+        last = server.SPARE_AFTER + max(sent for sent in times if sent < server.UPSTREAM_WAIT)
+        self.assertTrue(2.25 <= last <= 2.5, last)
 
 
 class TheWaitOnTwoServers(unittest.TestCase):
@@ -3276,9 +3348,9 @@ class TheWaitOnTwoServers(unittest.TestCase):
         self.now += seconds
         return []
 
-    def ask(self, gap, wait, readable=None):
+    def ask(self, gap, wait, readable=None, again=None):
         """Ask both servers one question, with the held clock."""
-        return server.ask_servers(query("www.bbc.co.uk"), self.servers, gap, wait,
+        return server.ask_servers(query("www.bbc.co.uk"), self.servers, gap, wait, again,
                                   clock=lambda: self.now, readable=readable or self.nothing_comes)
 
     def test_with_both_silent_the_lookup_ends_after_the_short_wait_and_one_whole_wait(self):
@@ -3357,8 +3429,15 @@ class TheWaitOnTwoServers(unittest.TestCase):
         self.assertEqual((self.waits, self.now), ([(0.0, 1), (0.0, 1)], 2.0))
 
     def test_a_server_that_keeps_sending_wrong_answers_is_given_up_on_when_its_time_is_over(self):
-        """Each wrong answer used to start the server's two and a half seconds again."""
+        """Each wrong answer used to start the server's two and a half seconds again. Were that
+        fault to come back the lookup would never end, so the stand-in for the waiting stops it
+        with a plain failure long after it should have ended (ten waits are enough)."""
+        calls = []
+
         def a_wrong_answer_every_quarter_second(socks, seconds):
+            calls.append(1)
+            if len(calls) > 50:
+                raise AssertionError("the lookup went on past its servers' time: %s seconds by the held clock" % self.now)
             sent_from = dict((s.getpeername(), s.getsockname()) for s in socks)
             for port, address in zip(self.ports, self.servers):
                 if address in sent_from:
@@ -3375,6 +3454,98 @@ class TheWaitOnTwoServers(unittest.TestCase):
         def cannot_wait(socks, seconds):
             raise OSError(24, "Too many open files")
         self.assertEqual(self.ask(0.5, 2.0, cannot_wait), (None, None, []))
+
+    def only_one_socket_can_be_made(self):
+        """From now on the computer has room for one more socket and no more, as when it is
+        out of file numbers. Returns the list the one socket made is put in."""
+        real, made = socket.socket, []
+
+        def one_and_no_more(*args, **kwargs):
+            """Make the first socket asked for, and fail for every one after it."""
+            if made:
+                raise OSError(24, "Too many open files")
+            made.append(real(*args, **kwargs))
+            return made[0]
+
+        self.with_sockets(one_and_no_more)
+        return made
+
+    def test_a_lookup_that_cannot_make_a_socket_for_the_spare_fails_and_blames_no_server(self):
+        """The first server was asked half a second ago and is still within its time; the spare
+        was never sent anything. Neither is said to have failed."""
+        self.only_one_socket_can_be_made()
+        self.assertEqual(self.ask(0.5, 2.0), (None, None, []))
+
+    def test_a_lookup_that_cannot_make_a_socket_ends_there_and_then(self):
+        self.only_one_socket_can_be_made()
+        self.ask(0.5, 2.0)
+        self.assertEqual(self.now, 0.5)
+
+    def test_the_socket_already_made_is_closed_when_the_next_cannot_be_made(self):
+        made = self.only_one_socket_can_be_made()
+        self.ask(0.5, 2.0)
+        self.assertEqual([s.fileno() for s in made], [-1])
+
+    def test_a_refusal_is_an_answer_and_its_server_is_not_said_to_have_failed(self):
+        def the_first_refuses(socks, seconds):
+            self.ports[0].sendto(server.reply(query("www.bbc.co.uk"), len(query("www.bbc.co.uk")), 5), socks[0].getsockname())
+            return server.sockets_with_answers(socks, 30)
+        resp, answered, failed = self.ask(0.5, 2.0, the_first_refuses)
+        self.assertEqual((resp[3] & 15, answered, failed), (5, self.servers[0], []))
+
+    # Asking a silent server again.
+
+    def noting_what_is_sent(self, fault=None):
+        """Have the lookup's sockets note, in the list returned, the held clock's time and the
+        server (0 for the first, 1 for the spare) each time a question is sent. With `fault`,
+        that error is raised the second time the first server is to be sent the question, and
+        nothing is sent."""
+        test, sent = self, []
+
+        class Noted(socket.socket):
+            """A socket that notes when a question is sent through it, and to which server."""
+
+            def send(self, data):
+                """Note it; then send it, or fail as the test asked."""
+                which = test.servers.index(self.getpeername())
+                sent.append((test.now, which))
+                if fault is not None and which == 0 and [server for _, server in sent].count(0) == 2:
+                    raise fault
+                return super().send(data)
+
+        self.with_sockets(Noted)
+        return sent
+
+    def test_a_silent_server_is_sent_the_question_again_each_time_the_time_given_goes_by(self):
+        """Until its own time is over: the first server is not asked again at two seconds."""
+        sent = self.noting_what_is_sent()
+        self.ask(0.5, 2.0, again=0.75)
+        self.assertEqual(sent, [(0.0, 0), (0.5, 1), (0.75, 0), (1.25, 1), (1.5, 0), (2.0, 1)])
+
+    def test_asking_again_does_not_lengthen_the_lookup(self):
+        self.ask(0.5, 2.0, again=0.75)
+        self.assertEqual(self.now, 2.5)
+
+    def test_with_both_silent_after_being_asked_again_both_are_still_said_to_have_failed(self):
+        self.assertEqual(self.ask(0.5, 2.0, again=0.75), (None, None, self.servers))
+
+    def test_unless_it_is_asked_for_each_server_is_sent_the_question_once(self):
+        sent = self.noting_what_is_sent()
+        self.ask(0.5, 2.0)
+        self.assertEqual(sent, [(0.0, 0), (0.5, 1)])
+
+    def test_a_server_that_cannot_be_reached_when_asked_again_is_given_up_on_at_once(self):
+        """The system says so on the second send (a firewall, or word come back that nothing
+        listens there). From then on only the spare is waited on."""
+        self.noting_what_is_sent(fault=OSError(65, "No route to host"))
+        self.assertEqual(self.ask(0.5, 2.0, again=0.75), (None, None, self.servers))
+        self.assertEqual(self.waits[2], (0.75, 1))
+
+    def test_a_question_the_system_cannot_take_just_now_is_not_held_against_the_server(self):
+        """A full queue on this computer is not the server's silence: it stays waited on."""
+        self.noting_what_is_sent(fault=BlockingIOError(35, "Resource temporarily unavailable"))
+        self.ask(0.5, 2.0, again=0.75)
+        self.assertEqual(self.waits[2], (0.75, 2))
 
     def test_a_server_asked_only_a_moment_before_the_others_answer_came_is_not_said_to_have_failed(self):
         def the_first_answers_just_after_the_spare_is_asked(socks, seconds):
@@ -3545,6 +3716,18 @@ class AServerThatFailsIsAskedLast(TwoServers):
         self.look_up("two.example.com")
         self.assertEqual(self.spare.all_asked(), ["one.example.com"])
 
+    def test_two_lookups_that_fail_at_the_same_moment_leave_the_first_server_first(self):
+        """One name asked two ways at once, which the first server is slow to fetch: it was
+        slow once, and has not failed twice running. (The record's clock is not moved between
+        the two, so they end at the same moment.)"""
+        self.spare.answer = answer_it
+        self.look_up("slow.example.com")
+        self.look_up("slow.example.com")
+        self.spare_left_alone()
+        self.first.answer = answer_it
+        self.look_up("next.example.com")
+        self.assertEqual(self.spare.all_asked(), ["slow.example.com", "slow.example.com"])
+
     def test_after_the_quiet_time_the_first_server_is_tried_first_again(self):
         self.the_first_fails_twice()
         self.spare_left_alone()
@@ -3617,8 +3800,7 @@ class ListsOfTheirOwn(TwoServers):
         self.assertIsNone(self.notes.answering)
 
     def test_a_list_of_its_own_is_asked_in_its_own_order_whatever_is_held_against_its_servers(self):
-        for _ in range(2):
-            self.notes.note(server.UPSTREAMS, self.spare.address, [self.first.address])
+        note_two_failures_of_the_first(self)
         self.first.answer = self.spare.answer = answer_it
         server.forward_udp(query("printer.lan"), servers=[self.first.address, self.spare.address])
         self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["printer.lan"], []))
@@ -3627,6 +3809,13 @@ class ListsOfTheirOwn(TwoServers):
         with mock.patch.object(server, "ask_servers", return_value=(None, None, [])) as asked:
             server.forward_udp(query("printer.lan"), servers=[self.router.address])
         self.assertEqual(asked.call_args[0][1:], ([self.router.address], 30, 30))
+
+    def test_a_router_that_stays_silent_is_sent_the_question_once_as_before(self):
+        """Asking again is for the house's own servers. Were it wrongly done here, the router
+        would be sent the question many times over in its wait."""
+        self.given(UPSTREAM_WAIT=0.05, ASK_AGAIN_AFTER=0.001)
+        server.forward_udp(query("printer.lan"), servers=[self.router.address])
+        self.assertEqual(self.router.all_asked(), ["printer.lan"])
 
     def test_the_question_about_the_other_time_service_goes_to_the_houses_servers_like_any_name(self):
         """It is a name on the internet, asked with no list of its own, so it gets the early
@@ -3706,8 +3895,7 @@ class LookupsOverTcpAndTheServers(unittest.TestCase):
         self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["www.bbc.co.uk"], []))
 
     def test_a_server_being_passed_over_is_not_asked_first_over_tcp_either(self):
-        for _ in range(2):
-            self.notes.note(server.UPSTREAMS, self.spare.address, [self.first.address])
+        note_two_failures_of_the_first(self)
         server.forward_tcp(query("www.bbc.co.uk"))
         self.assertEqual((self.first.all_asked(), self.spare.all_asked()), ([], ["www.bbc.co.uk"]))
 
@@ -3722,17 +3910,61 @@ class LookupsOverTcpAndTheServers(unittest.TestCase):
         self.assertEqual((self.notes.failures, self.notes.until), ({}, {}))
 
     def test_a_list_of_its_own_is_asked_in_its_own_order_over_tcp(self):
-        for _ in range(2):
-            self.notes.note(server.UPSTREAMS, self.spare.address, [self.first.address])
+        note_two_failures_of_the_first(self)
         server.forward_tcp(query("printer.lan"), servers=[self.first.address, self.spare.address])
         self.assertEqual((self.first.all_asked(), self.spare.all_asked()), (["printer.lan"], []))
 
     def test_each_server_is_given_four_seconds_over_tcp_as_before(self):
-        self.assertEqual(server.UPSTREAM_TCP_WAIT, 4)
+        """Seen in what forward_tcp() asks of the system for each connection: a wait that was
+        only named, and not used, would not show here."""
+        with mock.patch.object(socket, "create_connection", side_effect=OSError(65, "No route to host")) as made:
+            server.forward_tcp(query("www.bbc.co.uk"))
+        self.assertEqual(made.call_args_list, [mock.call(self.first.address, timeout=4),
+                                               mock.call(self.spare.address, timeout=4)])
 
 
 A_SERVER, B_SERVER = ("192.0.2.1", 53), ("192.0.2.2", 53)       # addresses kept for examples; never sent to
 PAIR = [A_SERVER, B_SERVER]
+# How far apart, by the held clock, the tests' failures are noted: longer than SPARE_AFTER, so
+# that each is counted by itself (failures closer together than that are one failure), and a
+# length that adds up exactly however often it is added.
+APART = 0.5
+
+
+class TakingTurns(dict):
+    """A dictionary that gives every other thread a turn in the middle of each read of it, so
+    that threads which change it without holding a lock tread on one another every time and
+    not once in a million. (The call to sleep is not a wait: no test rests on its length.)"""
+
+    def get(self, key, default=None):
+        """Read the value, let the other threads run, and only then hand it back."""
+        value = super().get(key, default)
+        time.sleep(0)
+        return value
+
+
+class Watched(dict):
+    """A dictionary that notes in `held`, each time it is changed, whether the lock it was
+    given was held at that moment."""
+
+    def __init__(self, lock, held):
+        super().__init__()
+        self.lock, self.held = lock, held
+
+    def __setitem__(self, key, value):
+        """Note whether the lock is held, then keep the value."""
+        self.held.append(self.lock.locked())
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        """Note whether the lock is held, then forget the key."""
+        self.held.append(self.lock.locked())
+        super().__delitem__(key)
+
+    def pop(self, key, *default):
+        """Note whether the lock is held, then take the key out."""
+        self.held.append(self.lock.locked())
+        return super().pop(key, *default)
 
 
 class RememberingAServerThatFails(unittest.TestCase):
@@ -3747,10 +3979,12 @@ class RememberingAServerThatFails(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def fails(self, failing=A_SERVER, times=1, answered=B_SERVER):
-        """Lookups that `failing` did not answer and `answered` did (None: nobody did)."""
+    def fails(self, failing=A_SERVER, times=1, answered=B_SERVER, alone=False):
+        """Lookups, each half a second after the one before, that `failing` did not answer and
+        `answered` did (None: nobody did, and the other server was silent too unless `alone`)."""
         for _ in range(times):
-            silent = [failing] if answered else PAIR
+            self.now += APART
+            silent = [failing] if answered or alone else PAIR
             self.notes.note(PAIR, answered, silent)
 
     def answers(self, who=A_SERVER):
@@ -3802,11 +4036,9 @@ class RememberingAServerThatFails(unittest.TestCase):
         self.assertEqual(self.notes.until, {})
 
     def test_a_time_that_has_not_run_out_is_kept_when_another_is_cleared_away(self):
-        for _ in range(2):
-            self.notes.note(PAIR, None, [B_SERVER])
-        self.now += server.PASS_OVER_FOR - 1
-        for _ in range(2):
-            self.notes.note(PAIR, None, [A_SERVER])
+        self.fails(B_SERVER, times=2, answered=None, alone=True)
+        self.now += server.PASS_OVER_FOR - 2
+        self.fails(A_SERVER, times=2, answered=None, alone=True)    # these two take a second
         self.now += 1                                           # the spare's time is up, the first's is not
         self.assertEqual((self.order(), list(self.notes.until)), ([B_SERVER, A_SERVER], [A_SERVER]))
 
@@ -3865,54 +4097,138 @@ class RememberingAServerThatFails(unittest.TestCase):
         self.notes._lock = None                                 # so that the slower path raises
         self.assertIsNone(self.notes.note(PAIR, B_SERVER, [A_SERVER]))
 
-    def test_many_threads_at_once_lose_no_failure(self):
-        """Eight threads note 500 failures each, with a ninth reading the order all the while;
-        every one must be counted."""
-        self.notes = server.ServerNotes(clock=lambda: 5000.0)
-        go, wrong = threading.Event(), []
+    # Lookups in hand together.
 
-        def fail_often():
+    def test_two_failures_at_the_same_moment_count_as_one(self):
+        """One slow name asked two ways at once (its IPv4 and its IPv6 address) is the first
+        server being slow once, not twice running."""
+        for _ in range(2):
+            self.notes.note(PAIR, B_SERVER, [A_SERVER])
+        self.assertEqual((self.order(), self.notes.failures), (PAIR, {A_SERVER: 1}))
+
+    def test_a_failure_sooner_after_another_than_the_short_wait_is_not_counted(self):
+        self.given_a_short_wait_of_half_a_second()
+        self.fails()
+        self.now += 0.25
+        self.notes.note(PAIR, B_SERVER, [A_SERVER])
+        self.assertEqual(self.order(), PAIR)
+
+    def test_a_failure_the_short_wait_after_another_is_counted(self):
+        """So a server that is really down is put back by the second lookup sent to it after
+        the first was found to have failed."""
+        self.given_a_short_wait_of_half_a_second()
+        self.fails()
+        self.now += 0.5
+        self.notes.note(PAIR, B_SERVER, [A_SERVER])
+        self.assertEqual(self.order(), [B_SERVER, A_SERVER])
+
+    def given_a_short_wait_of_half_a_second(self):
+        """Make SPARE_AFTER half a second for the rest of the test: a length that adds up
+        exactly, so the test can stand on the very edge of it."""
+        patch = mock.patch.object(server, "SPARE_AFTER", 0.5)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_log_says_nothing_of_two_failures_at_the_same_moment(self):
+        for _ in range(2):
+            self.notes.note(PAIR, B_SERVER, [A_SERVER])
+        self.assertEqual(self.said, [])
+
+    def test_a_failure_straight_after_an_answer_is_counted(self):
+        """An answer wipes the whole record, the time of the last failure with it."""
+        self.fails()
+        self.answers()
+        self.notes.note(PAIR, B_SERVER, [A_SERVER])             # at the very moment of the answer
+        self.assertEqual(self.notes.failures, {A_SERVER: 1})
+
+    def test_each_server_silent_in_one_lookup_is_counted_once(self):
+        """Both silent, as when the house's line is down: one failure each, not one between them."""
+        self.fails(answered=None)
+        self.assertEqual(self.notes.failures, {A_SERVER: 1, B_SERVER: 1})
+
+    # Many lookups at once.
+
+    def test_the_record_is_changed_only_while_the_lock_is_held(self):
+        """Every part of the record is swapped for one that notes whether the lock was held
+        each time it was changed, and the record is then taken through everything it does: a
+        server put behind the other and said, an answer, both failing, and a time that has run
+        out being cleared away by a lookup."""
+        held, notes = [], self.notes
+        for part in ("failures", "counted", "until", "behind", "said_at", "unsaid"):
+            setattr(notes, part, Watched(notes._lock, held))
+        self.fails(times=2)
+        self.answers()
+        self.fails(times=2, answered=None)
+        self.now += server.PASS_OVER_FOR
+        self.order()
+        self.assertTrue(len(held) > 12 and all(held), held)
+
+    def with_threads(self, count, job):
+        """Run `job(n)` on this many threads at once and wait for them all to end."""
+        go = threading.Event()
+
+        def run(n):
+            """Wait for the word, so that all the threads are at work together."""
             go.wait(30)
-            for _ in range(500):
-                self.notes.note(PAIR, B_SERVER, [A_SERVER])
+            job(n)
 
-        def read_often():
-            go.wait(30)
-            for _ in range(2000):
-                if sorted(self.notes.in_order(PAIR)) != PAIR:
-                    wrong.append(1)
-
-        threads = [threading.Thread(target=fail_often, daemon=True) for _ in range(8)]
-        threads.append(threading.Thread(target=read_often, daemon=True))
+        threads = [threading.Thread(target=run, args=(n,), daemon=True) for n in range(count)]
         for thread in threads:
             thread.start()
         go.set()
         for thread in threads:
             thread.join(60)
+
+    def test_many_threads_at_once_lose_no_failure(self):
+        """Eight threads note 500 failures each, with a ninth reading the order all the while;
+        every one must be counted. Each look at the clock is a second after the last, so no
+        two failures are at the same moment, and the count is kept in a dictionary that gives
+        the other threads a turn in the middle of every read: without the lock most of the
+        failures are lost, every time."""
+        self.notes = server.ServerNotes(clock=itertools.count(5000).__next__)
+        self.notes.failures = TakingTurns()
+        wrong = []
+
+        def fail_or_read_often(n):
+            for _ in range(500):
+                if n < 8:
+                    self.notes.note(PAIR, B_SERVER, [A_SERVER])
+                elif sorted(self.notes.in_order(PAIR)) != PAIR:
+                    wrong.append(1)
+
+        self.with_threads(9, fail_or_read_often)
         self.assertEqual((self.notes.failures, wrong), ({A_SERVER: 4000}, []))
 
-    def test_many_threads_failing_and_answering_leave_a_record_that_agrees_with_itself(self):
+    def test_many_threads_failing_and_answering_never_leave_the_record_at_odds_with_itself(self):
         """Whatever order the notes land in, a server is only ever asked last, or remembered as
-        put behind another, while failures are held against it."""
-        go = threading.Event()
+        put behind another, while failures are held against it, and each failure counted has
+        its time. That is looked at every time a note reads the clock, which it does with the
+        lock just taken: there, no other thread can be part of the way through a change. The
+        parts of the record give the other threads a turn in the middle of every read, so
+        without the lock a change half made is met at once."""
+        wrong = []
+        ticks = itertools.count(5000)
+
+        def clock():
+            """The next second; and a look at whether the record agrees with itself."""
+            notes = self.notes
+            failures, counted, until, behind = (set(part) for part in (notes.failures, notes.counted, notes.until, notes.behind))
+            if not (until <= failures and behind <= failures and counted == failures):
+                wrong.append((failures, counted, until, behind))
+            return next(ticks)
+
+        self.notes = server.ServerNotes(clock=clock)
+        self.notes.failures, self.notes.counted = TakingTurns(), TakingTurns()
 
         def fail_and_answer(n):
-            go.wait(30)
             for i in range(400):
                 if (i + n) % 3:
                     self.notes.note(PAIR, B_SERVER, [A_SERVER])
                 else:
                     self.notes.note(PAIR, A_SERVER)
 
-        threads = [threading.Thread(target=fail_and_answer, args=(n,), daemon=True) for n in range(8)]
-        for thread in threads:
-            thread.start()
-        go.set()
-        for thread in threads:
-            thread.join(60)
-        notes = self.notes
-        self.assertTrue(set(notes.until) <= set(notes.failures) and set(notes.behind) <= set(notes.failures),
-                        (notes.failures, notes.until, notes.behind))
+        self.with_threads(8, fail_and_answer)
+        self.assertEqual(wrong[:3], [])
 
     # What the log is told.
 
@@ -4044,11 +4360,16 @@ class StatusOfTheInternetsServers(Base):
         self.assertEqual(told, {"asked_first": server.UPSTREAMS[0][0], "answering": "", "passed_over": []})
 
     def test_the_status_is_read_from_what_is_held_against_the_houses_servers(self):
+        """Each look at the clock is a second after the last: two failures noted at the same
+        moment would count as one."""
         first, spare = server.UPSTREAMS
+        patch = mock.patch.object(server.HOUSE_SERVERS, "_clock", itertools.count(100).__next__)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(server.HOUSE_SERVERS.forget)
         with mock.patch.object(server, "say", lambda *words, **how: None):
             for _ in range(2):
                 server.HOUSE_SERVERS.note(server.UPSTREAMS, spare, [first])
-        self.addCleanup(server.HOUSE_SERVERS.forget)
         self.assertEqual(server.api_status()["internet_dns"],
                          {"asked_first": spare[0], "answering": spare[0], "passed_over": [first[0]]})
 

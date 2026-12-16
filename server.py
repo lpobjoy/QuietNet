@@ -231,6 +231,12 @@ UPSTREAM_TCP_WAIT = 4          # the same over TCP, where lookups are few (forwa
 # hundredths of a second, so this is long enough that the spare hears nothing on an ordinary day,
 # and short enough that a lost packet costs a lookup under half a second, not two and a half.
 SPARE_AFTER = 0.4
+# A server that is still silent is sent the question again each time this many seconds have gone
+# by, on the same socket, for as long as its time lasts. So a question or an answer lost on the
+# way (a moment's trouble on the house's own line loses both servers' at once) does not cost the
+# lookup its answer: the last asking leaves SPARE_AFTER + 2 seconds in, a tenth of a second
+# before the moment the spare used to be asked for the first time.
+ASK_AGAIN_AFTER = 1.0
 # A server that has not answered this many lookups running is asked last for PASS_OVER_FOR seconds,
 # then tried first again (ServerNotes). The log says so at most once in SERVER_SAY_QUIET seconds
 # for each server, however often a server in trouble comes and goes.
@@ -4915,6 +4921,17 @@ class ServerNotes:
     and had been silent for SPARE_AFTER seconds or more when the lookup ended, or could not be
     sent to at all. One that was asked a moment before another's answer came is not judged.
 
+    Lookups that were in hand together count as one failure, not one each. A phone asks about
+    one name two or three ways at the same moment (its IPv4 address, its IPv6 address), and when
+    that name is one the first server is slow to fetch, every one of those lookups ends with the
+    first server silent, though it was slow once and is not down. So a failure that comes less
+    than SPARE_AFTER seconds after the last one counted against the same server is not counted
+    (`counted` keeps that time): a lookup is found to have failed SPARE_AFTER seconds after it
+    was sent at the soonest (unless the system refused the sending outright), so two failures
+    closer together than that come from lookups that were waiting at the same time. A server
+    that is really down is still put back by its second failure, SPARE_AFTER seconds or more
+    after the first.
+
     This is for the house's ordinary servers (UPSTREAMS) only. The home router, which is asked
     about home-network names from a list of its own, is never noted here and never moved.
 
@@ -4943,6 +4960,7 @@ class ServerNotes:
         stand-in servers one after another."""
         with self._lock:
             self.failures = {}      # server -> how many lookups running it has not answered
+            self.counted = {}       # server -> the clock's reading when the last of those was counted
             self.until = {}         # server -> the clock's reading until which it is asked last
             # A server put behind another and not heard from since -> whether the log has said so.
             self.behind = {}
@@ -4974,7 +4992,8 @@ class ServerNotes:
     def note(self, servers, answered, silent=()):
         """Take note of how one lookup went. `servers` is the usual list, in its usual order;
         `answered` the server whose answer was taken (None if there was none); `silent` the
-        servers that did not answer it (see the class's notes for what counts).
+        servers that did not answer it (see the class's notes for what counts, and for why a
+        failure close behind another is not counted).
 
         Called for every lookup that goes to the internet, so the ordinary case, an answer from
         a server with nothing held against it and nobody silent, ends at the first line. Raises
@@ -4997,16 +5016,23 @@ class ServerNotes:
             self.answering = answered
             if answered in self.failures:
                 del self.failures[answered]
+                self.counted.pop(answered, None)
                 self.until.pop(answered, None)
                 if self.behind.pop(answered, False):
                     lines.append("The DNS server %s is answering lookups again, and is asked in its usual turn again."
                                  % answered[0])
+            fresh = []
             for server in silent:
+                last = self.counted.get(server)
+                if last is not None and now - last < SPARE_AFTER:
+                    continue                # in hand together with the last one counted: the same failure
+                fresh.append(server)
+                self.counted[server] = now
                 self.failures[server] = self.failures.get(server, 0) + 1
                 if self.failures[server] >= PASS_OVER_AFTER:
                     self.until[server] = now + PASS_OVER_FOR
             # Only once every silent server is marked: two that fail together have not changed places.
-            for server in silent:
+            for server in fresh:
                 line = self._put_behind(servers, server, now)
                 if line:
                     lines.append(line)
@@ -5040,8 +5066,9 @@ class ServerNotes:
     def view(self, servers):
         """How things stand now, for GET /api/status: "asked_first", the address of the server a
         lookup would be sent to first at this moment; "answering", the address of the server
-        whose answer was used for the last lookup sent to the internet ("" when that lookup got
-        no answer from any server, or none has been sent yet); and "passed_over", the addresses
+        whose answer was used for the last lookup sent to the internet over UDP, as nearly all
+        are ("" when that lookup got no answer from any server, or none has been sent yet;
+        lookups over TCP are not noted, see forward_tcp()); and "passed_over", the addresses
         of the servers that are being asked later than their usual turn (empty on an ordinary
         day, and while every server is failing)."""
         order = self.in_order(servers)
@@ -5071,7 +5098,7 @@ def sockets_with_answers(socks, seconds):
         return [key.fileobj for key, _ in watcher.select(max(0.0, seconds))]
 
 
-def ask_servers(data, servers, gap, wait, clock=None, readable=None):
+def ask_servers(data, servers, gap, wait, again=None, clock=None, readable=None):
     """Send one question to DNS servers over UDP and take the first good answer.
 
     The first server is asked at once. Each later one is asked as well once `gap` seconds have
@@ -5079,6 +5106,13 @@ def ask_servers(data, servers, gap, wait, clock=None, readable=None):
     far has failed outright; each has `wait` seconds from the moment it is asked. So with a gap
     as long as the wait the servers are asked strictly in turn, and with a short gap the spare is
     brought in early and the two are waited on together.
+
+    With `again`, a server that is still silent is sent the same question once more each time
+    that many seconds have gone by, on the same socket, until its `wait` is over (which the
+    asking again never lengthens). UDP promises nothing: a question or its answer can be lost on
+    the way, and when the house's own line drops everything for a second, both servers'
+    questions are lost together. Asked only once, such a lookup would end with no answer though
+    both servers were well. Without `again` (None) each server is sent the question once.
 
     Every server has a socket of its own, connect()ed to it, and an answer is taken only from
     that socket, with the question's two-byte id and the very question asked (same_question):
@@ -5090,26 +5124,48 @@ def ask_servers(data, servers, gap, wait, clock=None, readable=None):
 
     Returns (the reply or None, the server that gave it or None, the servers that failed: those
     that could not be sent to, whose socket gave an error, that used up their whole wait, or
-    that had been silent for `gap` seconds or more when another's answer was taken).
+    that had been silent for `gap` seconds or more when another's answer was taken). When this
+    computer cannot make a socket or cannot wait on them (it is out of file numbers, say), the
+    lookup ends at once with no reply, and no server is said to have failed because of it.
 
     `clock` and `readable` are time.monotonic and sockets_with_answers(); the tests give their
     own to try the waiting without waiting."""
     clock, readable = clock or time.monotonic, readable or sockets_with_answers
-    waiting = {}                    # socket -> (the server it is connected to, when that was asked)
+    # socket -> (the server it is connected to, when that was first asked, when it was last sent the question)
+    waiting = {}
     failed = []
     asked, next_at = 0, 0.0
     try:
         while True:
             now = clock()
-            for s in [s for s, (_, since) in waiting.items() if now - since >= wait]:
+            for s in [s for s, (_, since, _) in waiting.items() if now - since >= wait]:
                 failed.append(waiting.pop(s)[0])
                 s.close()
+            for s in [s for s, (_, _, sent) in waiting.items() if again is not None and now - sent >= again]:
+                up, since, _ = waiting[s]
+                try:
+                    s.send(data)
+                except (BlockingIOError, InterruptedError):
+                    pass                    # the system could not take it just now; the wait goes on
+                except OSError:
+                    # The same as an error on reading: the system says this server cannot be reached.
+                    del waiting[s]
+                    failed.append(up)
+                    s.close()
+                    continue
+                waiting[s] = (up, since, now)
             while asked < len(servers) and (not waiting or now >= next_at):
                 up = servers[asked]
                 asked, next_at = asked + 1, now + gap
-                s = None
                 try:
                     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                except OSError:
+                    # This computer could not make a socket (it is out of file numbers, say).
+                    # That is no server's fault, so none is blamed for it: were it counted, a
+                    # working server could be asked last for it. The lookup fails as if none
+                    # had answered, as it does just below when the waiting itself cannot be done.
+                    return None, None, failed
+                try:
                     # connect() makes the system discard packets from any other sender, so only the
                     # server we asked can answer. Without it, anyone who guessed the port and the
                     # two-byte id could slip in a forged answer.
@@ -5120,16 +5176,17 @@ def ask_servers(data, servers, gap, wait, clock=None, readable=None):
                     # nothing (Linux drops a damaged packet late) must not hold the lookup up.
                     s.setblocking(False)
                 except OSError:
-                    if s is not None:
-                        s.close()
+                    s.close()
                     failed.append(up)
                     continue
-                waiting[s] = (up, now)
+                waiting[s] = (up, now, now)
             if not waiting:
                 return None, None, failed
-            until = min(since for _, since in waiting.values()) + wait
+            until = min(since for _, since, _ in waiting.values()) + wait
             if asked < len(servers):
                 until = min(until, next_at)
+            if again is not None:
+                until = min(until, min(sent for _, _, sent in waiting.values()) + again)
             try:
                 ready = readable(list(waiting), until - now)
             except OSError:
@@ -5147,7 +5204,7 @@ def ask_servers(data, servers, gap, wait, clock=None, readable=None):
                     continue
                 if same_question(data, resp):
                     now = clock()
-                    failed.extend(up for other, (up, since) in waiting.items()
+                    failed.extend(up for other, (up, since, _) in waiting.items()
                                   if other is not s and now - since >= gap)
                     return resp, waiting[s][0], failed
     finally:
@@ -5163,16 +5220,20 @@ def forward_udp(data, servers=None):
     within SPARE_AFTER seconds the spare is asked as well, and the first good answer from either
     is taken; each has UPSTREAM_WAIT seconds from when it is asked, so with both silent the
     lookup fails after SPARE_AFTER + UPSTREAM_WAIT seconds (it used to be twice UPSTREAM_WAIT).
+    A server still silent is sent the question again every ASK_AGAIN_AFTER seconds of its time,
+    so that a packet lost on the way does not cost the lookup its answer (see ask_servers()).
     How it went is noted for the next lookup.
 
     `servers` replaces the usual list: it is how home-network names are sent to the router. A
-    list given this way is asked strictly in turn, in its own order, each server for the whole
-    of UPSTREAM_WAIT, and ServerNotes is neither read nor written: a router that does not answer
-    must never send a home name to the internet's servers, nor mark anything against them."""
+    list given this way is asked strictly in turn, in its own order, each server once and for
+    the whole of UPSTREAM_WAIT, as it always was, and ServerNotes is neither read nor written:
+    a router that does not answer must never send a home name to the internet's servers, nor
+    mark anything against them."""
     if servers:
         return ask_servers(data, servers, UPSTREAM_WAIT, UPSTREAM_WAIT)[0]
     usual = UPSTREAMS
-    resp, answered, failed = ask_servers(data, HOUSE_SERVERS.in_order(usual), SPARE_AFTER, UPSTREAM_WAIT)
+    resp, answered, failed = ask_servers(data, HOUSE_SERVERS.in_order(usual), SPARE_AFTER, UPSTREAM_WAIT,
+                                         ASK_AGAIN_AFTER)
     HOUSE_SERVERS.note(usual, answered, failed)
     return resp
 

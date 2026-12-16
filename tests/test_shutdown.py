@@ -58,7 +58,8 @@ STAND_IN_WAIT = 600
 # (The list used to be the one stand-in 24 times over, to make a lookup last a minute at two and
 # a half seconds a try. The program now asks a spare server early and remembers a server that
 # fails, by its address, so a list of one address many times over no longer means a long wait;
-# the wait is set outright instead, and each lookup sends the stand-in exactly one question.)
+# the wait is set outright instead. While a lookup waits, the stand-in is sent its question again
+# every second, so the test goes by the names asked about, not by how many questions came.)
 # Run with: the repository's folder, the stand-in's port, then the program's own arguments.
 WITH_A_STAND_IN_INTERNET = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import server; "
                             "server.UPSTREAMS = [('127.0.0.1', int(sys.argv.pop(1)))]; "
