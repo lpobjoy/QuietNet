@@ -602,7 +602,10 @@ class DashboardMakers(unittest.TestCase):
         cls.words = page[page.index("function addressWords(d, withHint){"):page.index("// Is the name shown for this device one the network suggested")]
 
     def test_the_card_is_at_the_foot_of_the_home_page(self):
-        self.assertIn("  ${makersCard(st)}`;\n}", self.page)
+        # The foot is a part of its own, below the list of cards (see drawHome in the page).
+        self.assertIn("function homeFoot(){\n  return makersCard(S.status || {});\n}", self.page)
+        frame = self.page[self.page.index("function viewHome(){"):self.page.index("function tile(d){")]
+        self.assertLess(frame.index('<div id="homeTiles"></div>'), frame.index('<div id="homeFoot"></div>'))
 
     def test_the_card_says_what_the_register_is_and_who_keeps_it(self):
         self.assertIn("<h2>Who made each device</h2>", self.card)
@@ -1445,6 +1448,363 @@ class DashboardDeviceMoves(unittest.TestCase):
 
     def test_the_other_dns_switch_says_what_it_can_cut_off(self):
         self.assertIn("will then have no internet at home until its setting is changed", self.switch)
+
+
+class DashboardFindADevice(unittest.TestCase):
+    """The search box and the three filters above the home page's list of devices. These checks
+    read the page's text: nothing is run in a browser, so what happens to the caret, the keyboard
+    and the three looks is tried by hand (docs/TESTING.md, "Find a device")."""
+
+    FILTERS = [("noname", "No name"), ("notusing", "Not using QuietNet"), ("nogroup", "In no group")]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+        cls.styles = cls.css[cls.css.index("/* Find a device:"):cls.css.index(".daychips{")]
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    def action(self, name):
+        """The script of one entry in the page's `actions` that is written over several lines."""
+        start = self.page.index("\n  %s(" % name)
+        return self.page[start:self.page.index("\n  },", start) + 5]
+
+    def listener(self, marker):
+        """One line of the page's script, found by a piece of text that is in it."""
+        start = self.page.rindex("\n", 0, self.page.index(marker)) + 1
+        return self.page[start:self.page.index("\n", start)]
+
+    # ----- the box, the buttons and the count: drawn once and kept
+
+    def test_the_frame_of_the_home_page_reads_nothing_that_changes(self):
+        # render() replaces the view whenever its text differs. A frame that read the state would
+        # differ at every refresh, and the box would be drawn again under the person typing in it.
+        frame = self.part("viewHome")
+        self.assertNotRegex(frame, r"\b(?:S|st)\.")                     # neither the page's state nor the status
+        for changing in ("cardOf(", "shownDevices(", "num(", "ago("):
+            self.assertNotIn(changing, frame, changing)
+
+    def test_the_search_box_is_in_the_frame(self):
+        self.assertIn('<input type="search" id="findBox"', self.part("viewHome"))
+
+    def test_the_search_box_has_a_label_that_can_be_seen(self):
+        self.assertIn('<label for="findBox">Search your devices</label>', self.part("viewHome"))
+
+    def test_the_search_box_does_not_correct_or_complete_what_is_typed(self):
+        box = self.part("viewHome")
+        box = box[box.index('<input type="search" id="findBox"'):]
+        box = box[:box.index(">")]
+        for setting in ('autocomplete="off"', 'autocapitalize="none"', 'autocorrect="off"', 'spellcheck="false"'):
+            self.assertIn(setting, box)
+
+    def test_there_are_exactly_three_filters(self):
+        table = self.page[self.page.index("const HOME_FILTERS = ["):]
+        table = table[:table.index("]];")]
+        self.assertEqual(re.findall(r"\['(\w+)', '([^']+)', ", table), self.FILTERS)
+
+    def test_each_filter_is_a_real_button_in_the_frame(self):
+        frame = self.part("viewHome")
+        self.assertIn('<button class="chip" data-act="homeonly" data-f="${esc(f[0])}" aria-pressed="false">${esc(f[1])} '
+                      '<span class="chip-n"></span></button>', frame)
+        self.assertEqual(frame.count("${HOME_FILTERS.map(chip).join('')}"), 1)
+
+    def test_the_filters_say_what_they_do(self):
+        # The three buttons are one group, named by the words in front of them, so that they stay
+        # together when the row wraps and a screen reader says what they are for.
+        self.assertIn('<div class="controls" role="group" aria-labelledby="onlyLabel"><span class="meta" id="onlyLabel">'
+                      'Show only</span>${HOME_FILTERS.map(chip).join(\'\')}</div>', self.part("viewHome"))
+
+    def test_a_filter_button_says_whether_it_is_on(self):
+        draw = self.part("drawTiles")
+        self.assertIn("b.setAttribute('aria-pressed', on ? 'true' : 'false');", draw)
+        self.assertIn("const on = S.homeOnly.has(f[0])", draw)
+
+    def test_a_filter_that_is_on_is_coloured_by_the_class_every_look_already_has(self):
+        self.assertIn("b.classList.toggle('on', on);", self.part("drawTiles"))
+        self.assertIn(".chip.on{", self.css)
+
+    def test_the_count_is_read_out_by_screen_readers_when_it_changes(self):
+        self.assertIn('<span id="findCount" role="status" tabindex="-1"></span>', self.part("viewHome"))
+
+    def test_the_frame_holds_the_three_parts_that_are_drawn_again(self):
+        frame = self.part("viewHome")
+        places = [frame.index('<div id="%s"></div>' % part) for part in ("homeTop", "homeTiles", "homeFoot")]
+        self.assertEqual(places, sorted(places))
+        self.assertLess(places[0], frame.index('id="findBox"'))
+        self.assertLess(frame.index('id="findBox"'), places[1])
+
+    # ----- what a card is searched by
+
+    def test_a_card_is_searched_by_its_names_its_detail_its_maker_its_address_and_its_group(self):
+        self.assertIn("return [deviceName(d), d.name, d.hint, d.hint_detail, d.maker, d.ip, group]", self.part("searchText"))
+
+    def test_every_address_the_pi_lists_for_a_device_is_searched(self):
+        text = self.part("searchText")
+        self.assertIn("const addresses = (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address);", text)
+        self.assertIn(".concat(addresses, macsOf(d),", text)
+
+    def test_a_hardware_address_is_searched_with_colons_and_with_dashes(self):
+        text = self.part("searchText")
+        self.assertIn("const pairs = macsOf(d).map(m => hardwareDigits(m).match(/[0-9a-f]{2}/g) || []);", text)
+        self.assertIn("pairs.map(p => p.join(':')), pairs.map(p => p.join('-'))", text)
+
+    def test_a_hardware_address_typed_with_nothing_between_its_pairs_is_found(self):
+        self.assertIn("return String(mac || '').toLowerCase().replace(/[^0-9a-f]/g, '');", self.part("hardwareDigits"))
+        match = self.part("matchesSearch")
+        self.assertIn("bare = macsOf(d).map(hardwareDigits)", match)
+        self.assertIn("(!!typedHardware(w) && bare.some(m => m.includes(typedHardware(w))))", match)
+
+    def test_a_short_everyday_word_is_not_read_as_a_hardware_address(self):
+        typed = self.part("typedHardware")
+        self.assertIn("if(!/^[0-9a-f:-]+$/.test(word)) return '';", typed)
+        self.assertIn("return digits.length >= 4 ? digits : '';", typed)
+
+    def test_the_group_is_searched_by_its_own_name(self):
+        # groupName() says "Group" for a group it cannot find; that stand-in must not be searched.
+        text = self.part("searchText")
+        self.assertIn("const group = d.group ? (S.groups.find(g => g.id === d.group) || {}).name : '';", text)
+        self.assertNotIn("groupName(", text)
+
+    def test_capitals_do_not_count(self):
+        self.assertIn(".join('\\n').toLowerCase();", self.part("searchText"))
+        self.assertIn("String(typed || '').toLowerCase()", self.part("searchWords"))
+
+    def test_each_word_typed_is_looked_for_by_itself(self):
+        self.assertIn(".split(/\\s+/).filter(Boolean);", self.part("searchWords"))
+        self.assertIn("return words.every(w => text.includes(w) || ", self.part("matchesSearch"))
+
+    def test_with_nothing_typed_every_card_matches(self):
+        self.assertIn("if(!words.length) return true;", self.part("matchesSearch"))
+
+    def test_a_field_an_older_pi_leaves_out_is_passed_over(self):
+        self.assertIn(".filter(Boolean).map(String).join(", self.part("searchText"))
+
+    # ----- the three filters
+
+    def test_no_name_shows_the_devices_with_no_name_of_any_kind(self):
+        self.assertIn("['noname', 'No name', d => !hasAName(d)],", self.page)
+
+    def test_not_using_quietnet_shows_the_devices_no_lookup_has_come_from(self):
+        self.assertIn("['notusing', 'Not using QuietNet', d => !usesQuietNet(d)],", self.page)
+        self.assertIn("function usesQuietNet(d){ return !!d.last; }", self.page)
+
+    def test_a_card_says_not_using_quietnet_yet_by_the_same_test_as_the_filter(self):
+        self.assertRegex(self.part("tile"), r"\$\{usesQuietNet\(d\)\s+\? `[^`]+`\s+: '<span class=\"muted\">Not using QuietNet yet</span>'\}")
+        self.assertEqual(self.page.count("Not using QuietNet yet</span>"), 1)
+
+    def test_the_device_page_says_not_using_quietnet_by_the_same_test_as_the_filter(self):
+        self.assertIn("${usesQuietNet(d) ? '' : `<div class=\"notice warn\"><b>This device isn't using QuietNet yet</b>",
+                      self.part("viewDevice"))
+
+    def test_in_no_group_leaves_out_this_computer_and_the_router(self):
+        self.assertIn("function inNoGroup(d){ return !d.group && !d.this_computer && d.kind !== 'hub'; }", self.page)
+        self.assertIn("['nogroup', 'In no group', d => inNoGroup(d)]];", self.page)
+
+    def test_filters_that_are_on_must_all_be_passed(self):
+        self.assertIn("return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || f[2](d));", self.part("passesFilters"))
+
+    def test_the_search_and_the_filters_narrow_the_list_together(self):
+        self.assertIn("return S.devices.filter(d => passesFilters(d) && matchesSearch(d, words));", self.part("shownDevices"))
+
+    def test_narrowing_never_changes_the_order_of_the_list(self):
+        self.assertNotIn("sort(", self.part("shownDevices"))
+        self.assertNotIn("sort(", self.part("homeTiles"))
+
+    def test_the_number_on_a_filter_counts_the_whole_list_by_the_filters_own_test(self):
+        draw = self.part("drawTiles")
+        self.assertIn("const f = HOME_FILTERS.find(x => x[0] === b.dataset.f)", draw)
+        self.assertIn("total = num(S.devices.filter(f[2]).length);", draw)
+        self.assertIn("if(n.textContent !== total) n.textContent = total;", draw)
+
+    # ----- the count, and nothing matching
+
+    def test_the_count_says_how_many_are_shown_out_of_how_many(self):
+        self.assertIn("return narrowed() ? num(shown) + ' of ' + whole : whole;", self.part("countWords"))
+        self.assertIn("words = countWords(shown.length, S.devices.length);", self.part("drawTiles"))
+
+    def test_one_device_is_not_called_devices(self):
+        self.assertIn("const whole = all === 1 ? '1 device' : num(all) + ' devices';", self.part("countWords"))
+
+    def test_the_list_counts_as_narrowed_when_something_is_typed_or_a_filter_is_on(self):
+        self.assertIn("return searchWords(S.homeSearch).length > 0 || S.homeOnly.size > 0;", self.part("narrowed"))
+
+    def test_the_count_is_put_on_the_page_as_text_never_as_html(self):
+        draw = self.part("drawTiles")
+        self.assertIn("if(count.textContent !== words) count.textContent = words;", draw)
+        self.assertNotIn("count.innerHTML", draw)
+
+    def test_when_nothing_matches_the_page_says_what_was_looked_for(self):
+        self.assertIn('`No device matches "${esc(typed)}"${on ? \' with \' + filters : \'\'}.`', self.part("nothingMatches"))
+        self.assertIn("if(!shown.length) return nothingMatches();", self.part("homeTiles"))
+
+    def test_when_only_filters_leave_nothing_the_page_says_that(self):
+        self.assertIn("`No device fits ${filters}.`", self.part("nothingMatches"))
+
+    def test_what_was_typed_is_escaped_when_it_is_shown_back(self):
+        nothing = self.part("nothingMatches")
+        self.assertIn("const typed = S.homeSearch.trim()", nothing)
+        self.assertIn('"${esc(typed)}"', nothing)
+        for raw in ("${typed}", "+ typed", "${S.homeSearch"):
+            self.assertNotIn(raw, self.page, raw)
+
+    def test_when_nothing_matches_a_button_goes_back_to_the_whole_list(self):
+        self.assertIn('<button class="btn primary" data-act="findclear">Show all devices</button>', self.part("nothingMatches"))
+
+    def test_while_the_list_is_narrowed_the_count_line_offers_the_whole_list(self):
+        self.assertIn('<button class="btn link" id="findClear" data-act="findclear" hidden>Show all devices</button>',
+                      self.part("viewHome"))
+        self.assertIn("$('findClear').hidden = !narrowed();", self.part("drawTiles"))
+
+    def test_show_all_devices_clears_what_was_typed_and_every_filter(self):
+        clear = self.action("findclear")
+        self.assertIn("S.homeSearch = ''; S.homeOnly.clear();", clear)
+        self.assertIn("drawTiles();", clear)
+
+    def test_show_all_devices_leaves_the_keyboard_on_the_count_not_in_the_box(self):
+        # The button pressed is gone afterwards. The box would bring a phone's keyboard up.
+        clear = self.action("findclear")
+        self.assertIn("if($('findCount')) $('findCount').focus();", clear)
+        self.assertNotIn("findBox", clear)
+
+    def test_a_house_with_no_devices_is_shown_no_search_box(self):
+        self.assertIn("$('finder').hidden = !S.devices.length;", self.part("drawTiles"))
+        self.assertIn('<div class="finder" id="finder" hidden>', self.part("viewHome"))
+
+    def test_a_house_with_no_devices_is_still_told_how_to_set_one_up(self):
+        tiles = self.part("homeTiles")
+        self.assertLess(tiles.index("if(!S.devices.length) return"), tiles.index("if(!shown.length) return nothingMatches();"))
+        self.assertIn("<p><b>No devices yet.</b></p>", tiles)
+
+    # ----- typing, the refresh every four seconds, and coming back
+
+    def test_typing_narrows_the_list_at_once_and_draws_nothing_else(self):
+        self.assertIn("if(e.target.id === 'findBox'){ S.homeSearch = e.target.value; drawTiles(); }", self.page)
+
+    def test_what_was_typed_is_kept_exactly_as_typed(self):
+        # Kept trimmed, it would differ from the box after a space, and the box would be written over.
+        self.assertNotIn("trim", self.listener("if(e.target.id === 'findBox')"))
+
+    def test_the_box_is_written_to_only_when_it_differs_from_what_is_held(self):
+        # Setting a box's text moves the caret to its end, even when the text is the same.
+        draw = self.part("drawTiles")
+        self.assertIn("if(box.value !== S.homeSearch) box.value = S.homeSearch;", draw)
+        self.assertEqual(draw.count("box.value ="), 1)
+
+    def test_typing_and_filtering_ask_the_pi_nothing(self):
+        for name in ("drawTiles", "shownDevices", "matchesSearch", "searchText", "passesFilters", "homeTiles", "tile",
+                     "nothingMatches", "countWords"):
+            self.assertNotIn("api(", self.part(name), name)
+            self.assertNotIn("refresh(", self.part(name), name)
+        for name in ("homeonly", "findclear"):
+            self.assertNotIn("api(", self.action(name), name)
+            self.assertNotIn("refresh(", self.action(name), name)
+
+    def test_the_frame_is_filled_whenever_it_is_on_the_page(self):
+        render = self.part("render")
+        self.assertIn("if($('homeTiles')) drawHome();", render)
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("drawHome();"))
+
+    def test_a_refresh_still_brings_every_part_of_the_home_page_up_to_date(self):
+        draw = self.part("drawHome")
+        for step in ("drawPart('homeTop', homeTop());", "drawTiles();", "drawPart('homeFoot', homeFoot());"):
+            self.assertIn(step, draw)
+        self.assertIn("drawPart('homeTiles', homeTiles(shown));", self.part("drawTiles"))
+
+    def test_the_timed_refresh_still_reaches_the_home_page(self):
+        soft = self.part("softRender")
+        self.assertIn("else if(S.tab !== 'setup' && !document.querySelector('details[open]')) render();", soft)
+        self.assertNotIn("findBox", soft)
+
+    def test_a_part_is_replaced_only_when_its_text_has_changed(self):
+        self.assertIn("if(el && drawnIn.get(el) !== h){ el.innerHTML = h; drawnIn.set(el, h); }", self.part("drawPart"))
+
+    def test_a_frame_put_on_the_page_afresh_has_its_parts_filled_again(self):
+        # What was last drawn is remembered against the element, and a fresh frame has new elements.
+        self.assertIn("const drawnIn = new WeakMap();", self.page)
+
+    def test_the_notices_and_switches_above_the_box_are_a_part_of_their_own(self):
+        top = self.part("homeTop")
+        for piece in ("${v6Warning(true)}", "${devicesNotice()}", "${movedNotices(null)}", "${deviceEvents()}",
+                      'id="junkSwitch"', "${otherDnsSwitch(st)}", "<h2>Your devices</h2>", 'data-act="scan"'):
+            self.assertIn(piece, top)
+        self.assertNotIn("findBox", top)
+
+    def test_what_was_typed_and_the_filters_are_kept_in_the_pages_state(self):
+        state = self.page[self.page.index("const S = {"):]
+        self.assertIn("homeSearch:'', homeOnly:new Set()};", state[:state.index("};") + 2])
+
+    def test_they_are_not_kept_in_the_address_a_cookie_or_the_browsers_storage(self):
+        for store in ("localStorage", "sessionStorage", "location.hash", "pushState", "replaceState"):
+            self.assertNotIn(store, self.page, store)
+        cookies = re.findall(r"document\.cookie = [^;]+;", self.page)
+        self.assertEqual(len(cookies), 1)
+        self.assertIn("qn_theme=", cookies[0])
+
+    def test_opening_a_device_leaves_the_search_and_the_filters_alone(self):
+        opened = self.listener("open(d){ S.device = d.device;")
+        self.assertIn("S.search = ''; S.filter = 'all';", opened)       # the device page's own, cleared as before
+        self.assertNotIn("homeSearch", opened)
+        self.assertNotIn("homeOnly", opened)
+
+    def test_coming_back_from_a_device_leaves_them_alone_too(self):
+        back = self.listener("back(){ S.device = null;")
+        self.assertNotIn("homeSearch", back)
+        self.assertNotIn("homeOnly", back)
+
+    def test_escape_in_the_box_clears_it(self):
+        keys = self.page[self.page.index("if(e.key !== 'Escape' || e.target.id !== 'findBox' || !S.homeSearch) return;"):]
+        keys = keys[:keys.index("});")]
+        self.assertIn("S.homeSearch = '';", keys)
+        self.assertIn("drawTiles();", keys)
+        self.assertNotIn("blur", keys)                                  # the keyboard stays in the box
+
+    def test_pressing_a_filter_turns_it_on_or_off_and_redraws_the_list_alone(self):
+        press = self.action("homeonly")
+        self.assertIn("S.homeOnly.has(d.f) ? S.homeOnly.delete(d.f) : S.homeOnly.add(d.f);", press)
+        self.assertIn("drawTiles();", press)
+        self.assertNotIn("render(", press)                              # the button pressed is kept, with the keyboard on it
+
+    def test_a_filter_the_page_does_not_have_is_not_switched_on(self):
+        self.assertIn("if(!HOME_FILTERS.some(f => f[0] === d.f)) return;", self.action("homeonly"))
+
+    # ----- the three looks
+
+    def test_the_new_styles_use_only_colour_and_size_names_every_look_sets(self):
+        used = set(re.findall(r"var\((--[a-z0-9-]+)\)", self.styles))
+        looks = [self.css[self.css.index(start):] for start in
+                 (':root, [data-theme="calm"]{', '[data-theme="household"]{', '[data-theme="control"]{')]
+        for name in used:
+            for look in looks:
+                self.assertIn(name + ":", look[:look.index("}")], name)
+
+    def test_the_new_styles_and_markup_carry_no_fixed_colours_or_inline_styles(self):
+        self.assertNotRegex(self.styles, r"#[0-9a-fA-F]{3,8}\b")
+        for name in ("viewHome", "tile", "homeTiles", "nothingMatches", "homeTop", "homeFoot"):
+            self.assertNotIn("style=", self.part(name), name)
+
+    def test_the_box_and_buttons_are_styled_by_classes_every_look_already_lays_out(self):
+        frame = self.part("viewHome")
+        self.assertIn('<div class="controls" role="search">', frame)
+        self.assertIn('<p class="row meta finder-count">', frame)
+        for rule in (".controls{", ".chip{", "input[type=search],", '[data-theme="calm"] .chip{', '[data-theme="control"] .chip{'):
+            self.assertIn(rule, self.css)
+
+    def test_the_calm_look_keeps_the_line_above_a_card_that_opens_a_part(self):
+        # Calm takes the line off the first card on a page; the list and the foot are parts of their own.
+        self.assertIn('[data-theme="calm"] #homeTiles .card:first-child,[data-theme="calm"] #homeFoot .card:first-child'
+                      '{border-top:1px solid var(--line-2);padding-top:16px}', self.css)
+        self.assertLess(self.css.index('[data-theme="calm"] #view .card:first-child{'),
+                        self.css.index('[data-theme="calm"] #homeTiles .card:first-child'))
+
+    def test_the_find_a_device_parts_have_no_emoji(self):
+        for name in ("viewHome", "tile", "homeTiles", "nothingMatches"):
+            self.assertNotRegex(self.part(name), "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
 
 class DashboardThemes(unittest.TestCase):

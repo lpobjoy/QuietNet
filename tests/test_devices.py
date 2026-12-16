@@ -1128,6 +1128,42 @@ class DeviceList(Api):
         d = devices[0]
         self.assertEqual((d["id"], d["ip"], d["n"], d["kind"], d["macs"], d["mac"]), (tv, NEW_SPOT, 2, "hw", [TV], TV))
 
+    def test_an_entry_says_when_the_device_was_first_seen(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=600)
+        self.lookup(OLD_SPOT)
+        self.assertAlmostEqual(self.devices()[0]["first"], self.now - 600, delta=2)
+
+    def test_when_a_device_was_first_seen_does_not_move_when_it_is_seen_again(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=600)
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        self.assertAlmostEqual(self.devices()[0]["first"], self.now - 600, delta=2)
+
+    def test_when_a_device_was_first_seen_is_read_from_memory(self):
+        # S.dev_first already holds it for every device: the list must not ask the database for it.
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        server.S.dev_first[server.S.hw_device[TV]] = 1234.5
+        self.assertEqual(self.devices()[0]["first"], 1234.5)
+
+    def test_a_device_whose_first_sighting_was_never_recorded_has_none(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        server.S.dev_first[server.S.hw_device[TV]] = 0
+        self.assertIsNone(self.devices()[0]["first"])
+
+    def test_an_address_listed_on_its_own_has_no_first_sighting(self):
+        self.lookup(OTHER)                              # no look has said which device is at this address
+        entry = self.devices()[0]
+        self.assertEqual((entry["ip"], entry["id"]), (OTHER, None))
+        self.assertIsNone(entry["first"])
+
+    def test_a_device_that_has_left_still_says_when_it_was_first_seen(self):
+        tv, _ = self.address_changes_hands()
+        gone = [d for d in self.devices(everything=True) if d["id"] == tv][0]
+        self.assertEqual(gone["ip"], "")
+        self.assertAlmostEqual(gone["first"], self.now - 600, delta=2)
+
     def test_an_entry_lists_the_addresses_the_device_has_and_recently_had(self):
         self.tv_moves()
         addresses = self.devices()[0]["addresses"]
@@ -1806,6 +1842,10 @@ class BeforeTheMove(OlderHousehold):
         self.assertEqual(set(listed), {OLD_SPOT, NEW_SPOT, OTHER, "192.168.1.99", V6_A, PI, ROUTER})
         self.assertEqual((listed[OTHER]["id"], listed[OTHER]["kind"], listed[OTHER]["name"]), (None, "addr", "Sam's phone"))
         self.assertEqual(listed[OTHER]["addresses"][0]["address"], OTHER)
+
+    def test_the_device_list_by_address_has_no_first_sightings(self):
+        # When a device was first seen is kept with the device tables, which are not there yet.
+        self.assertEqual({d["first"] for d in server.api_devices()}, {None})
 
     def test_activity_ignores_a_device_number(self):
         self.assertIsNone(server.device_number("1"))
