@@ -462,6 +462,11 @@ class State:
     hints = {}              # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
     own_addresses = set()   # every address this computer has on the home network, one for each connection
     kind_due = {}           # hardware address -> when its lookups are next read for what it is (kinds_from_lookups)
+    clears_running = 0      # how many requests to forget history are under way (clear_history)
+    clears_done = 0         # how many have finished: a reading of lookups that one overlapped is thrown away
+    names_unsaved = False   # a name could not be saved, and the log has said so (save_heard)
+    own_cards = {}          # each of this computer's home addresses -> its card's hardware address ('' if not known)
+    own_scan_mac = ""       # the hardware address the last network scan found at this computer's own address ('' on Linux)
     services = []           # the catalogue from services.json
     svc_names = {}          # service id -> friendly name
     dom2svc = {}            # address -> service id
@@ -995,7 +1000,12 @@ def init_db():
             if clean_mac(mac):
                 db.execute("INSERT OR IGNORE INTO known_macs VALUES(?,?,?,?)", (clean_mac(mac), ip, ts, ts))
         db.commit()
-    load_saved_names()
+    S.own_scan_mac = clean_mac(get_setting("own_scan_mac", ""))
+    try:
+        load_saved_names()
+    except Exception as e:
+        # Saved names are a convenience; a start that fails leaves the house without DNS.
+        say("Could not read the names saved for devices, so they will be found afresh:", e, flush=True)
     gid = get_setting("new_device_group", "")
     S.new_device_group = int(gid) if gid.isdigit() and int(gid) in S.group_names else None
     S.device_warnings, S.device_notices = {}, []
@@ -1181,26 +1191,42 @@ def clear_history(ip=None, device=None):
 
     The log's lines about lookups go too, whoever's history it is: they name what devices asked
     for, and a line does not say whose history it belongs to closely enough to pick some out.
-    So does what the device's lookups were taken to say it is (forget_lookup_kinds)."""
+    So does what the device's lookups were taken to say it is (forget_lookup_kinds): for `ip`
+    alone, the guess of the device listed at that address. While a clear is under way no device's
+    lookups are read for what it is (S.clears_running; see kinds_from_lookups)."""
     LOG.forget("lookup")
-    forget_lookup_kinds(device, everyone=device is None and not ip)
-    if device is not None:
-        steps = [(CLEAR_BY_NUMBER_SQL, device)] + [(CLEAR_UNFILED_SQL, addr) for addr in device_addresses(device)]
-    elif ip:
-        steps = [(CLEAR_DEVICE_SQL, str(ip))]
-    else:
-        sql("DELETE FROM queries", commit=True)
-        forget_old_copy(at_once=True)
-        return
-    top = sql("SELECT MAX(id) FROM queries")[0][0] or 0
-    for statement, whose in steps:
-        while True:
+    everyone = device is None and not ip
+    # The guess is forgotten twice: at once, so the device's card changes straight away, and again
+    # when the rows are gone, because the name-finding round may read them while they are going.
+    whose = device if device is not None else (address_holder(str(ip)) if ip and S.devices_ready else None)
+    with db_lock:
+        S.clears_running += 1
+    try:
+        forget_lookup_kinds(whose, everyone=everyone)
+        if device is not None:
+            steps = [(CLEAR_BY_NUMBER_SQL, device)] + [(CLEAR_UNFILED_SQL, addr) for addr in device_addresses(device)]
+        elif ip:
+            steps = [(CLEAR_DEVICE_SQL, str(ip))]
+        else:
+            sql("DELETE FROM queries", commit=True)
+            forget_old_copy(at_once=True)
+            steps = []
+        top = (sql("SELECT MAX(id) FROM queries")[0][0] or 0) if steps else 0
+        for statement, whose_rows in steps:
+            while True:
+                with db_lock:
+                    n = db.execute(statement, (whose_rows, top, PRUNE_BATCH)).rowcount
+                    db.commit()
+                if n < PRUNE_BATCH:
+                    break
+                time.sleep(0.05)             # give the history writer and the dashboard a turn at the lock
+    finally:
+        try:
+            forget_lookup_kinds(whose, everyone=everyone)
+        finally:
             with db_lock:
-                n = db.execute(statement, (whose, top, PRUNE_BATCH)).rowcount
-                db.commit()
-            if n < PRUNE_BATCH:
-                break
-            time.sleep(0.05)                 # give the history writer and the dashboard a turn at the lock
+                S.clears_running -= 1
+                S.clears_done += 1
 
 
 def oldest_to_drop():
@@ -1486,7 +1512,7 @@ def rebuild_address_map():
     old one in a single step, so a lookup reading it never sees it half made."""
     known = dict(S.map6)
     known.update(S.map4)
-    for addr in ["127.0.0.1", "::1", S.local_ip] + list(S.v6_own):
+    for addr in ["127.0.0.1", "::1", S.local_ip] + sorted(S.own_addresses) + list(S.v6_own):
         if addr:
             known[addr] = S.pi_device
     S.addr_device = known
@@ -1498,7 +1524,8 @@ def rebuild_address_map():
 # S.addr_rules changes, which says whose rules a lookup from each address gets. It is put
 # together (rebuild_rule_map) from, strongest first:
 #
-#   1. this computer's own addresses: always the fixed "pi" device;
+#   1. this computer's own addresses (each one it has on the home network, S.own_addresses):
+#      always the fixed "pi" device;
 #   2. the IPv4 neighbour table as last looked at (S.rules4, from note_ipv4_addresses): every
 #      address confirmed just now, as in S.addr_device, AND an address whose entry has gone stale,
 #      as long as the device it names is not confirmed anywhere else, AND an address whose entry
@@ -1563,7 +1590,9 @@ def rebuild_rule_map():
                 rules[addr] = S.addr_only[addr]
             else:
                 rules.pop(addr, None)
-        for addr in ["127.0.0.1", "::1", S.local_ip] + list(S.v6_own):
+        # Last, so that nothing above can give one of this computer's addresses to a device:
+        # not a device made at its Wi-Fi address before QuietNet knew that address was its own.
+        for addr in ["127.0.0.1", "::1", S.local_ip] + sorted(S.own_addresses) + list(S.v6_own):
             if addr:
                 rules[addr] = S.pi_device
         S.addr_rules = rules
@@ -1712,6 +1741,18 @@ def note_ipv4_addresses(table=None, now=None):
     with db_lock:
         if not S.devices_ready:
             return
+        # This computer's own cards are never made devices. The one proof that it has given an
+        # address up: the table lists it, live, under a hardware address that is not that card's
+        # (Linux never lists an address it still holds under another machine's). Then whoever
+        # has the address is a device like any other, from this look on.
+        own = set(S.own_addresses) - {S.local_ip}
+        for ip in sorted(own & set(seen_at)):
+            card = S.own_cards.get(ip, "")
+            if card and seen_at[ip][0] != card and seen_at[ip][1] != "stale":
+                own.discard(ip)
+                S.own_addresses = S.own_addresses - {ip}
+            else:
+                del seen_at[ip]
         if router and router in seen_at and seen_at[router][0] != S.hub_mac:
             set_hub_mac(seen_at[router][0], now)
         mapped, by_mac = {}, {}                 # mapped: address -> (device, confirmed just now?)
@@ -1779,7 +1820,8 @@ def note_ipv4_addresses(table=None, now=None):
         # address, or the table would name them; and if the device were dropped here, its first
         # lookup after waking would get only the whole house's rules.
         rules = {addr: number for addr, number in S.rules4.items()
-                 if addr not in seen_at and number not in listed and S.device_kind.get(number) == "hw"}
+                 if addr not in seen_at and addr not in own and number not in listed
+                 and S.device_kind.get(number) == "hw"}
         rules.update(held)
         rules.update(known)
         # Who had each address last, for the next look's "did it change hands?". Kept while the
@@ -1787,7 +1829,7 @@ def note_ipv4_addresses(table=None, now=None):
         # entry reads stale until this computer first answers it), dropped once the device is
         # listed anywhere, or once a device QuietNet knows has spoken from the address since.
         had = {addr: number for addr, number in S.had4.items()
-               if number not in listed and S.device_kind.get(number) == "hw"
+               if addr not in own and number not in listed and S.device_kind.get(number) == "hw"
                and (addr not in seen_at or S.hw_device.get(seen_at[addr][0]) is None)}
         had.update(rules)
         S.had4 = had
@@ -2404,7 +2446,7 @@ def device_addresses(number):
     without a lock."""
     kind = S.device_kind.get(number)
     if kind == "pi":
-        return [S.local_ip] + sorted(S.v6_own)[:MAX_LISTED_ADDRESSES - 1]
+        return ([S.local_ip] + sorted(S.own_addresses - {S.local_ip}) + sorted(S.v6_own))[:MAX_LISTED_ADDRESSES]
     uses, current = dict(S.addr_use), S.addr_device
     mine = [(":" in addr, -use[2], addr) for addr, use in uses.items()
             if use[0] == number and current.get(addr, number) == number]
@@ -2555,7 +2597,7 @@ def build_devices(now):
     are 30 days old."""
     shared = {mac for (mac,) in db.execute("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
     router = home_router() or S.router
-    this_computer = {"127.0.0.1", "::1", S.local_ip}
+    this_computer = {"127.0.0.1", "::1", S.local_ip} | set(S.own_addresses)
     numbers = {}
 
     def make(kind, key, first):
@@ -2683,7 +2725,12 @@ def move_rules_to_devices(now):
       - CERTAIN evidence only moves rules onto a device: the old record of which hardware address
         the rules under an address belong to (device_mac; failing that, the hardware address noted
         when "cut live connections" was switched on). Paused or not: a pause meant "these are that
-        device's, and it is not here".
+        device's, and it is not here". That holds at a number this computer now has on its
+        other connection too (S.own_addresses), so long as the card's own hardware address is
+        known (S.own_cards) and the record names another: the device had the number first, and
+        its internet switch must not be left on this computer, where it would apply to nothing.
+        With no record, or with the card not known, what is under such a number is kept with
+        this computer, as it always was for its main address.
       - With no such record, a group or rules stay with the NUMBER: they go to a device known only
         by that address, and keep applying to lookups from it, as rules kept under an address
         always did. When a device QuietNet can tell apart is seen there, it is given them for now
@@ -2713,7 +2760,11 @@ def move_rules_to_devices(now):
     before the move has them as they were), the version is saved, and the report is kept for the
     home page."""
     router = home_router() or S.router
-    this_computer = {"127.0.0.1", "::1", S.local_ip}
+    this_computer = {"127.0.0.1", "::1", S.local_ip} | set(S.own_addresses)
+    # This computer's other addresses, each with the hardware address of the card that has it
+    # ('' where that could not be read), and every hardware address this computer is known to have.
+    others = {addr: S.own_cards.get(addr, "") for addr in set(S.own_addresses) - {S.local_ip}}
+    own_cards = {mac for mac in S.own_cards.values() if mac}
     shared = {mac for (mac,) in db.execute("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
     groups = dict(db.execute("SELECT id, name FROM groups"))
     schedules = dict(db.execute("SELECT id, name FROM schedules"))
@@ -2802,7 +2853,7 @@ def move_rules_to_devices(now):
     counts = {"moved": 0, "held": 0, "conflicts": 0, "names_lost": 0}
     for addr in sorted(carried):
         things, mac = carried[addr], owner.get(addr, "")
-        if addr in this_computer:
+        if addr in this_computer and not (mac and addr in others and others[addr] and mac not in own_cards):
             number, certain = pi, True
         elif router and addr == router:
             number, certain = hub, True
@@ -3168,6 +3219,7 @@ def device_keeper():
             if (not S.devices_ready and S.devices_state != "failed" and time.monotonic() >= retry_at
                     and (S.local_ip != "127.0.0.1" or time.monotonic() - started >= MOVE_ADDRESS_WAIT)):
                 S.router_checked = None             # look for the router again now (home_router)
+                own_addresses_now()                 # the move decides once which old history is this computer's
                 move_to_devices()
                 retry_at = time.monotonic() + MOVE_RETRY
             if S.devices_ready and S.history_fill and (filling is None or not filling.is_alive()):
@@ -3177,6 +3229,7 @@ def device_keeper():
             say("Could not move the household's data to the device tables:", e, flush=True)
         try:
             if S.devices_ready:
+                own_addresses_now()                 # so a card that has just joined is never made a device
                 note_ipv4_addresses()
                 if time.monotonic() - tidied >= TIDY_EVERY:
                     tidied = time.monotonic()
@@ -3935,6 +3988,8 @@ def live_cut_devices(table=None):
             fresh_at.setdefault(mac, set()).add(ip)
     held, out = S.rules4, {}
     for ip, (mac, fresh) in entries.items():
+        if ip == S.local_ip or ip in S.own_addresses:
+            continue                        # this computer is never steered, at any of its addresses
         number = held.get(ip)
         kind = S.device_kind.get(number)
         if not live_cut_on(number):
@@ -5224,14 +5279,46 @@ def refresh_local_ip():
     return True
 
 
+def own_addresses_now():
+    """refresh_own_addresses for the device keeper, which must go on to its look whatever happens
+    here: with the addresses known before if they can't be read."""
+    try:
+        refresh_own_addresses()
+    except Exception:
+        pass
+
+
 def refresh_own_addresses():
     """Note every address this computer has on the home network (S.own_addresses), one for each
     connection it has to it (home_connections). They are all this computer: none is listed as a
-    device, asked for a name, or held to a household rule. Where the connections can't be read,
-    what was known is kept."""
-    found = {c["address"] for c in home_connections()}
-    if found:
+    device, asked for a name, or held to a household rule, and when the set changes the maps that
+    say whose rules a lookup gets are put together again. Each card's hardware address is noted
+    too (S.own_cards), which is how a look knows this computer's card from another machine that
+    has since been given the address. Where the connections can't be read, what was known is
+    kept. Run by the address watcher, at each round of looking for names, and before each look
+    at the neighbour table (device_keeper)."""
+    connections = home_connections()
+    found = {c["address"] for c in connections}
+    if not found:
+        return
+    cards = {c["address"]: clean_mac(enforcer.mac_of_interface(c["card"]) or "") if c.get("card") else ""
+             for c in connections}
+    with db_lock:
+        S.own_cards = cards
+        if found == S.own_addresses:
+            return
         S.own_addresses = found
+        if S.devices_ready:
+            # Whose rules a lookup from each address gets must agree at once: a device made at the
+            # Wi-Fi address before it was known to be this computer's must not keep it, in the
+            # maps or in what the looks carry forward (this computer has spoken from it since).
+            with rule_map_lock:
+                S.rules4 = {addr: number for addr, number in S.rules4.items() if addr not in found}
+            S.had4 = {addr: number for addr, number in S.had4.items() if addr not in found}
+            S.map4 = {addr: number for addr, number in S.map4.items() if addr not in found}
+            rebuild_address_map()
+            rebuild_rule_map()
+    rules_changed()
 
 
 def address_watcher():
@@ -6389,6 +6476,8 @@ def separate_by_hand(number, mac, rules, seen, table=None):
                        (new, followed, "asked", now))
         if rules == "copy":
             copy_device_rules(number, new)
+        # What its lookups were taken to say it is was read from history that stays behind.
+        forget_kinds_of([mac], save=False)
         add_event((device_addresses(number) + [""])[0],
                   "You separated the hardware address %s from %s. It is a device of its own again, %s. Its history "
                   "so far stays with %s.%s"
@@ -7189,6 +7278,10 @@ def look_for_names():
         pass                            # the addresses known before will do
     own = S.own_addresses | {S.local_ip}
     devices = {ip: mac for ip, mac in neighbours().items() if ip not in own}
+    try:
+        forget_shared_names()
+    except Exception as e:
+        say("Could not drop the names kept for a range extender:", e, flush=True)
     if not S.hints:
         S.hints = hints_by_device({}, {})   # just started: show the names kept from before, without waiting for the round
     try:
@@ -7218,8 +7311,14 @@ def kinds_from_lookups(devices, now=None):
     comes back to a device only after LOOKUP_KIND_AGAIN (LOOKUP_KIND_RETRY if nothing was found).
     Only for a device known by its own hardware address: a Wi-Fi range extender's is several
     devices, and this computer and the router are not household devices. Needs the device tables.
+
+    A guess is withdrawn when a reading with a fair number of lookups (names.SMALL_SAMPLE) no
+    longer finds anything, so a phone read as a doorbell in its first minutes is put right at the
+    next reading; a reading with only a few lookups (the device is asleep or away) leaves it be.
+    Nothing is read while history is being forgotten, and a reading that a clear overlapped is
+    thrown away: the guess must not be put back from rows that are on their way out.
     `now` is the steady clock's time, for the tests."""
-    if not S.devices_ready or read_db is None:
+    if not S.devices_ready or read_db is None or S.clears_running:
         return
     now = time.monotonic() if now is None else now
     due = []
@@ -7229,11 +7328,23 @@ def kinds_from_lookups(devices, now=None):
                 and now >= S.kind_due.get(mac, 0):
             due.append((S.kind_due.get(mac, 0), mac, number))
     for _, mac, number in sorted(due)[:LOOKUP_KINDS_A_ROUND]:
+        cleared = S.clears_done
         counts = dict(read_sql(LOOKUP_KIND_SQL, (number, time.time() - 86400, LOOKUP_KIND_ROWS)))
+        if S.clears_running or S.clears_done != cleared:
+            return                      # history was being forgotten meanwhile: read again next round
         kind = names.kind_from_lookups(counts)
-        S.kind_due[mac] = now + (LOOKUP_KIND_AGAIN if kind else LOOKUP_KIND_RETRY)
         if kind:
             NAMER.tell(mac, "lookups", kind)
+            if S.clears_running or S.clears_done != cleared:
+                forget_kinds_of([mac])      # a clear came and went while this was being saved
+                return
+        elif names.lookups_counted(counts) >= names.SMALL_SAMPLE:
+            # Withdrawn for the device: a merged device's other hardware address was told the
+            # same guess when it was the one on the network.
+            told = [m for m, n in list(S.hw_device.items()) if n == number and NAMER.has(m, "lookups")]
+            if told:
+                forget_kinds_of(told)
+        S.kind_due[mac] = now + (LOOKUP_KIND_AGAIN if kind else LOOKUP_KIND_RETRY)
     if len(S.kind_due) > 4 * names.MAX_LEARNT:
         S.kind_due = {}                 # a house does not have this many devices; start again
 
@@ -7248,15 +7359,37 @@ def forget_lookup_kinds(device=None, everyone=False):
         macs = [mac for mac, number in list(S.hw_device.items()) if number == device and device is not None]
         if not macs:
             return
+    forget_kinds_of(macs)
+
+
+def forget_kinds_of(macs, save=True):
+    """Forget the guess from lookups kept for these hardware addresses (every one if None), in
+    memory and in the saved copy, and let their lookups be read again at the next round. With
+    `save` false the change is left for the caller to save with the rest of what it is doing."""
     NAMER.forget("lookups", macs)
     with db_lock:
         if macs is None:
             db.execute("DELETE FROM device_names WHERE source='lookups'")
         else:
             db.executemany("DELETE FROM device_names WHERE source='lookups' AND mac=?", [(mac,) for mac in macs])
-        db.commit()
+        if save:
+            db.commit()
     for mac in list(S.kind_due) if macs is None else macs:
         S.kind_due.pop(mac, None)
+
+
+def forget_shared_names():
+    """Drop everything kept and saved against a hardware address that turned out to be a Wi-Fi
+    range extender's (S.shared_macs): it stands for every device behind the extender, and what was
+    heard from one of them in the minutes before that was known must not name the others. Their
+    names are remembered by address from then on. Run at each round of looking for names."""
+    macs = [mac for mac in list(S.shared_macs) if NAMER.has(mac)]
+    if not macs:
+        return
+    NAMER.forget(None, macs)
+    with db_lock:
+        db.executemany("DELETE FROM device_names WHERE mac=?", [(mac,) for mac in macs])
+        db.commit()
 
 
 MAX_SAVED_NAMES = 8192          # rows kept in device_names: a few sources for each of a great many devices
@@ -7266,15 +7399,25 @@ def save_heard(mac, key, entry, when):
     """Save what one source said about the device with this hardware address (NAMER's on_heard),
     in place of what that source said before. This is what lets a device keep its name through a
     restart and through the hours when it is asleep or switched off. Called from the name-finding
-    thread, never on a lookup."""
+    thread, never on a lookup. If it can't be written the fault is passed back, so that NAMER
+    hands the same thing over again at its next round, and the log says so once."""
     mac = clean_mac(mac)
-    if not mac or db is None:
+    if not mac:
         return
-    with db_lock:
-        db.execute("""INSERT INTO device_names(mac, source, heard, said) VALUES(?,?,?,?)
-                      ON CONFLICT(mac, source) DO UPDATE SET heard=excluded.heard, said=excluded.said""",
-                   (mac, str(key), when, json.dumps(entry)))
-        db.commit()
+    try:
+        if db is None:
+            raise RuntimeError("the database is not open")
+        with db_lock:
+            db.execute("""INSERT INTO device_names(mac, source, heard, said) VALUES(?,?,?,?)
+                          ON CONFLICT(mac, source) DO UPDATE SET heard=excluded.heard, said=excluded.said""",
+                       (mac, str(key), when, json.dumps(entry)))
+            db.commit()
+    except Exception as e:
+        if not S.names_unsaved:
+            S.names_unsaved = True      # said once, not at every round
+            say("Could not save a device's name; it will be tried again at each round:", e, flush=True)
+        raise
+    S.names_unsaved = False
 
 
 def load_saved_names():
@@ -7284,7 +7427,7 @@ def load_saved_names():
     for mac, key, heard, said in sql("SELECT mac, source, heard, said FROM device_names ORDER BY heard"):
         try:
             entry = json.loads(said)
-        except ValueError:
+        except (ValueError, TypeError):     # not JSON, or nothing there at all
             continue
         if isinstance(entry, dict):
             rows.append((mac, key, heard, entry))
@@ -7295,7 +7438,9 @@ def forget_old_names(now=None):
     """Drop saved names nobody will ask for again, each hour: those not heard for KEEP_DAYS whose
     device QuietNet no longer knows (a device it still knows, such as one the owner named, keeps
     what was heard about it however long it is away), and beyond MAX_SAVED_NAMES the longest
-    unheard. On an older database with no device tables, age alone decides."""
+    unheard. On an older database with no device tables, age alone decides. A guess from lookups
+    goes at KEEP_DAYS whoever the device is: one that readings still support is saved again each
+    day, so an old one was read from history that has itself been dropped by now."""
     cutoff = (time.time() if now is None else now) - KEEP_DAYS * 86400
     with db_lock:
         before = db.total_changes
@@ -7303,6 +7448,7 @@ def forget_old_names(now=None):
             db.execute("DELETE FROM device_names WHERE heard<? AND mac NOT IN (SELECT mac FROM device_hw)", (cutoff,))
         else:
             db.execute("DELETE FROM device_names WHERE heard<?", (cutoff,))
+        db.execute("DELETE FROM device_names WHERE source='lookups' AND heard<?", (cutoff,))
         db.execute("DELETE FROM device_names WHERE rowid IN "
                    "(SELECT rowid FROM device_names ORDER BY heard DESC LIMIT -1 OFFSET ?)", (MAX_SAVED_NAMES,))
         changed = db.total_changes != before
@@ -7317,15 +7463,26 @@ def hints_by_device(found, devices):
     found for (`devices` is the {ip: hardware address} that was asked about). A device keeps its
     suggested name whatever address it has next, and a device that was not asked about this time
     (switched off, asleep, away) has the name kept for it from earlier (NAMER.kept_suggestions).
+    For a device the owner merged from several hardware addresses, the name of the one heard from
+    most recently is used; one that has only a detail never replaces another's name. A hardware
+    address that stands for several devices, or is at more than one address just now, files
+    nothing under a device: a range extender's own old card must not take the name of a device
+    behind it, and a device listed at its old address too keeps the name kept for it.
     On an older database there are no device numbers and the answer is as given."""
     hints = dict(found)
     if S.devices_ready:
-        for mac, hint in NAMER.kept_suggestions().items():
+        for mac, hint in NAMER.kept_suggestions().items():      # the longest unheard first
             number = S.hw_device.get(mac)
             if number is not None and S.device_kind.get(number) == "hw":
-                hints.setdefault(number, hint)
+                held = hints.get(number)
+                if held is None or hint.get("name") or not held.get("name"):
+                    hints[number] = hint
+        at = collections.Counter(clean_mac(mac) for mac in devices.values())
         for ip, hint in found.items():
-            number = S.hw_device.get(clean_mac(devices.get(ip, "")))
+            mac = clean_mac(devices.get(ip, ""))
+            if at[mac] > 1 or mac in S.shared_macs or mac in S.hw_unsettled:
+                continue        # what was found at one of several addresses is that address's, not the device's
+            number = S.hw_device.get(mac)
             if number is not None and S.device_kind.get(number) == "hw":
                 hints[number] = hint
     return hints
@@ -7347,7 +7504,8 @@ def reverse_name(ip):
 # go out by every connection this computer has to the home network (S.own_addresses).
 NAMER = names.Namer(reverse=lambda ip: reverse_name(ip), on_address=lambda mac, address: note_dhcp(mac, address),
                     on_heard=lambda mac, key, entry, when: save_heard(mac, key, entry, when),
-                    local_addresses=lambda: sorted(S.own_addresses, key=lambda a: a != S.local_ip))
+                    local_addresses=lambda: sorted(S.own_addresses, key=lambda a: a != S.local_ip),
+                    shared=lambda mac: mac in S.shared_macs or mac in S.hw_unsettled)
 NAMES_WANTED = threading.Event()
 
 
@@ -7584,6 +7742,7 @@ def scan_network():
                 continue
             if addr in subnet and addr not in skip:
                 found[ip] = mac
+        mine = clean_mac(found.get(S.local_ip, ""))     # macOS lists this computer's own; Linux does not
         found.setdefault(S.local_ip, "")
         hosts, asked = {}, queue.Queue()
 
@@ -7613,9 +7772,17 @@ def scan_network():
                               mac=excluded.mac, ts=excluded.ts,
                               host=CASE WHEN excluded.host='' THEN seen.host ELSE excluded.host END""",
                            (ip, found[ip], host, now))
-            # Only this computer's own row is written without a hardware address. One left at an
-            # address it no longer has would go on being listed as a device of its own.
+            # This computer's own row is the only one written without a hardware address (or,
+            # where the system lists it, with its own). One left at an address it no longer has
+            # would go on being listed as a device of its own.
             db.execute("DELETE FROM seen WHERE mac='' AND ip!=?", (S.local_ip,))
+            if mine:
+                db.execute("DELETE FROM seen WHERE mac=? AND ip!=?", (found[S.local_ip], S.local_ip))
+            # Remembered by the scan itself: a row at this address written about whoever had the
+            # number before must never be taken for this computer's own hardware address.
+            db.execute("INSERT INTO settings(key,value) VALUES('own_scan_mac',?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (mine,))
+            S.own_scan_mac = mine
             db.commit()
         NAMES_WANTED.set()          # ask the devices just found for their names now, not in two minutes
     except Exception as e:
@@ -7712,13 +7879,20 @@ NEWEST_BY_ADDRESS_SQL = """
     WHERE x IS NOT NULL"""
 
 
-def own_scan_row(ip, mac, host, own, me):
+def own_scan_row(ip, mac, host, own, me, mine=""):
     """Is this row of a network scan this computer itself at another address, and so not a device
-    to list? True for an address of one of its other connections (`own`), and for a row with no
+    to list? True for an address of one of its other connections (`own`); for a row with no
     hardware address that carries this computer's own name (`me`, from own_host_name) anywhere
-    but at its present address: a scan writes a row without a hardware address only for this
-    computer, so that is where it used to be. The next scan deletes such rows (scan_network)."""
-    return ip in own or (not clean_mac(mac) and ip != S.local_ip and bool(me) and (host or "").lower() == me)
+    but at its present address: on Linux a scan writes a row without a hardware address only for
+    this computer, so that is where it used to be; and for a row elsewhere with the hardware
+    address a scan found at this computer's own address (`mine`, S.own_scan_mac: macOS lists its
+    own). The next scan deletes such rows (scan_network)."""
+    if ip in own:
+        return True
+    if ip == S.local_ip:
+        return False
+    mac = clean_mac(mac)
+    return (bool(mine) and mac == mine) or (not mac and bool(me) and (host or "").lower() == me)
 
 
 def own_host_name():
@@ -7794,8 +7968,8 @@ def api_devices(everything=False):
     # This computer's other connections to the home network (its Wi-Fi, when it is on a cable):
     # they are this computer, on its own card, and never a device of their own.
     own = set(S.own_addresses) - {S.local_ip}
-    me = own_host_name()
-    scanned = [row for row in scanned if not own_scan_row(row[0], row[1], row[2], own, me)]
+    me, my_mac = own_host_name(), S.own_scan_mac
+    scanned = [row for row in scanned if not own_scan_row(row[0], row[1], row[2], own, me, my_mac)]
     for ip, mac, _, ts in scanned:
         mac = clean_mac(mac)
         if mac and mac not in shared and hw.get(mac) in kinds:
@@ -7979,14 +8153,17 @@ def api_devices_by_address():
 
     # Two small questions, each answered straight from an index, in place of one that read every
     # row of up to 30 days of history on every dashboard refresh.
+    # What was recorded under another of this computer's addresses counts on its own entry.
+    own, me = set(S.own_addresses) - {S.local_ip}, own_host_name()
     for ip, last in read_sql(LAST_SEEN_SQL):
-        entry(ip)["last"] = last
+        d = entry(S.local_ip if ip in own else ip)
+        d["last"] = max(d["last"], last or 0)
     for ip, n, nb in read_sql("""SELECT client, COUNT(*), COALESCE(SUM(blocked), 0) FROM queries INDEXED BY q_ts
                             WHERE ts>? GROUP BY client""", (since,)):
-        entry(ip).update(n=n, nb=nb)
-    own, me = set(S.own_addresses) - {S.local_ip}, own_host_name()
+        d = entry(S.local_ip if ip in own else ip)
+        d.update(n=d["n"] + n, nb=d["nb"] + nb)
     for ip, mac, host, ts in sql("SELECT ip, mac, host, ts FROM seen"):
-        if own_scan_row(ip, mac, host, own, me):
+        if own_scan_row(ip, mac, host, own, me, S.own_scan_mac):
             continue
         d = entry(ip)
         d.update(mac=mac, on_network=ts)
@@ -7995,6 +8172,8 @@ def api_devices_by_address():
     # Every address whose rules belong to a known hardware address is listed even before it has
     # used QuietNet or been found by a scan.
     for ip, mac in list(S.dev_mac.items()):
+        if ip in own:
+            continue
         d = entry(ip)
         d["mac"] = d["mac"] or mac
     at = {clean_mac(d["mac"]): d["ip"] for d in out.values() if ":" not in d["ip"] and clean_mac(d["mac"])}
