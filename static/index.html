@@ -1922,9 +1922,21 @@ function groupChoices(){
 // device has the address now. With the number alone the Pi refuses, and the row says so. A row for
 // an address no device is known for yet has only the address to send.
 function savedBy(key){ const id = deviceId(key); return id ? {device:id} : byDevice(key); }
+// The name a save takes from a row: what its box holds, as the Pi would keep it. But a box nobody
+// has typed in says nothing new about a device that already has a name of its owner's. A box that
+// has the keyboard is never written to (drawNamingRow), so after the device was named from another
+// browser it may still be empty, or still hold the name QuietNet found; Enter there only moves on,
+// and must not take the other person's name away or put the found one over it. So for such a row
+// the name is the device's own, and nothing is sent.
+function nameInBox(row){ return !row.touched && row.name ? row.name : nameToSend(row.box.value); }
+// The group a save takes from a row, by the same rule: what the group choice holds ('' for no
+// group), but only once someone has chosen there, since a choice that has the keyboard is not
+// written to either. Otherwise, and where the house has no group and the choice is hidden, it is
+// the device's own.
+function groupChosen(row){ return row.sel.hidden || !row.groupTouched ? row.group : row.sel.value; }
 // What Save sends for a row: the two calls that already exist, each only when its value has
-// changed. `name` is what the box holds as the Pi would keep it, and `group` what the group choice
-// holds ('' for no group); row.name and row.group are what the device has now.
+// changed. `name` is the name the save takes from the row (nameInBox) and `group` the group
+// (groupChosen); row.name and row.group are what the device has now.
 function changesToSend(row, name, group){
   const who = savedBy(row.key), calls = [];
   if(name !== row.name) calls.push(['/api/device-name', Object.assign({}, who, {name:name})]);
@@ -1943,6 +1955,10 @@ function savedWords(was, now){
   const group = now.group === was.group ? '' : now.group ? 'put in the group ' + groupName(+now.group) : 'taken out of its group';
   return name && group ? name + ', and ' + group + '.' : name ? name + '.' : group ? 'It was ' + group + '.' : '';
 }
+// What a saved row adds when something was typed in its box while the save was on its way (a slow
+// line, or QuietNet reached from away from home): the keyboard has not moved on, and the box now
+// holds more than was saved.
+const TYPED_SINCE = 'What you typed while this was being saved is still in the box and has not been saved: check it, then press Enter.';
 // Why a save failed. A refusal carries the Pi's own sentence (api() sets e.status). With no answer
 // at all there is only the browser's own wording ("Failed to fetch"), which tells a person nothing.
 function whyNotSaved(e){
@@ -2601,10 +2617,17 @@ function focusNextBox(row){
 // words, what was typed is left exactly as it is, and the keyboard stays where it was. A second
 // Enter while the first save is still on its way does nothing, so one row is never skipped. A row
 // whose device is no longer listed sends nothing. The row stays where it is whatever happens.
+//
+// The answer can take a while (through the relay, half a second is ordinary), and the person does
+// not wait for it. So the keyboard is moved on only from where Enter left it: if it is in another
+// row by then, or anywhere else, it is not pulled away; and if something was typed in this box
+// meanwhile, it stays here with what was typed, and the row says that this has not been saved
+// (TYPED_SINCE). Keys typed during the wait are not thrown away: a browser cannot hold back text a
+// phone's keyboard composes, and letters lost from the start of the next name would be worse.
 async function saveNamingRow(row, moveOn){
   if(!row || row.saving) return;
   if(row.gone){ sayOnRow(row); return; }
-  const typed = row.box.value, name = nameToSend(typed), group = row.sel.hidden ? row.group : row.sel.value;
+  const typed = row.box.value, name = nameInBox(row), group = groupChosen(row);
   const was = {name:row.name, group:row.group}, now = {name:row.name, group:row.group};
   const calls = changesToSend(row, name, group);
   let failed = null;
@@ -2623,13 +2646,15 @@ async function saveNamingRow(row, moveOn){
     // Something typed or chosen while the save was on its way is newer than what was saved: it stays marked.
     if(now.name !== was.name && row.box.value === typed) row.touched = false;
     if(now.group !== was.group && row.sel.value === group) row.groupTouched = false;
-    row.note = failed ? {text:notSavedWords(failed, was, now), bad:true} : {text:savedWords(was, now), bad:false};
+    const typedSince = row.box.value !== typed;
+    row.note = failed ? {text:notSavedWords(failed, was, now), bad:true}
+      : {text:savedWords(was, now) + (typedSince ? ' ' + TYPED_SINCE : ''), bad:false};
   }else if(!moveOn){
     // Save pressed with nothing to send. (Enter says nothing: moving to the next row is its answer.)
     row.note = {text:row.name ? 'Nothing has changed since this was saved.' : 'Type a name in the box first.', bad:false};
   }
   if(!$('namingRows') || !document.contains(row.el)) return;         // the view was left while the save was on its way
-  if(!failed && moveOn) focusNextBox(row);
+  if(!failed && moveOn && document.activeElement === row.box && row.box.value === typed) focusNextBox(row);
   drawNaming();
   if(calls.length) refresh();
 }

@@ -1909,6 +1909,16 @@ class TheApiByDevice(Api, Setup):
         self.assertEqual((status, out), (400, {"error": "QuietNet doesn't know that device."}))
         self.assertEqual(server.S.dev_group, {})
 
+    def test_no_group_sent_by_a_number_quietnet_does_not_know_is_answered_ok_and_changes_nothing(self):
+        # Taking a device nothing is known about out of its group changes nothing, so it is not
+        # refused. "Name your devices" may send it for a device merged or forgotten a moment ago:
+        # no other device may lose its group for it.
+        gid = self.ok("/api/group", {"name": "Kids"})["id"]
+        self.ok("/api/device-group", {"device": self.phone, "group": gid})
+        status, out = self.post("/api/device-group", {"device": 99999, "group": None})
+        self.assertEqual((status, out), (200, {"ok": True}))
+        self.assertEqual(server.S.dev_group, {self.phone: gid})
+
     def test_a_group_can_be_given_by_number(self):
         gid = self.ok("/api/group", {"name": "Kids"})["id"]
         self.ok("/api/device-group", {"device": self.phone, "group": gid})
