@@ -55,7 +55,9 @@ MAX_DEVICES = 256            # the most devices asked about in one round
 MAX_FETCHES = 16             # the most UPnP descriptions downloaded in one round
 MAX_LEARNT = 1024            # the most entries kept in any table of things heard
 MAX_NAME = 40                # the longest suggested name (the same limit as a name typed in)
-KEEP_SECONDS = 6 * 3600      # how long a name heard once is still suggested without being heard again
+KEEP_SECONDS = 6 * 3600      # how long a name heard for a device with no known hardware address is still suggested
+HEARD_AGAIN = 86400          # how often an unchanged name is passed on again, so the saved copy shows it is still heard
+MAX_CONNECTIONS = 4          # the most connections to the home network a call to a group address is sent on
 DESCRIPTION_KEEP = 3600      # how long a downloaded UPnP description is reused before asking again
 
 MDNS = ("224.0.0.251", 5353)
@@ -68,7 +70,9 @@ PRIORITY = ("dhcp", "mdns", "netbios", "ssdp", "dns")
 LABELS = {"dhcp": "DHCP", "mdns": "Bonjour", "netbios": "Windows network", "ssdp": "UPnP", "dns": "router"}
 # Where a model or maker is looked for, best first. What a device's open ports suggest comes last:
 # it is a guess, and anything the device said of itself is better.
-DETAIL_ORDER = ("mdns", "ssdp", "dhcp", "ports")
+# "lookups" is what the names a device looks up say it is (kind_from_lookups). A telling one (a
+# doorbell maker's own names) comes before the open ports; a broad one ("an Apple device") after.
+DETAIL_ORDER = ("mdns", "ssdp", "dhcp", "lookups", "ports", "lookups broad")
 PRIVATE_NOTE = "Private Wi-Fi address, so probably a phone, tablet or laptop"
 # Endings that only mean "on the home network" and are dropped from a suggested name.
 HOME_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain")
@@ -98,6 +102,64 @@ TELLTALE = (
     ("A computer that takes remote logins", (22,), any),
     ("Has a web page of its own", (80, 443, 8080), any),
 )
+# Where a device that answers on a telltale port serves its UPnP description, for devices that do
+# not answer the UPnP call. Sonos speakers answer it only when it arrives over Wi-Fi, and many home
+# routers do not pass it from a cable to their Wi-Fi devices; the speaker's own page says which
+# room it is in. Checked against an Era 300 and a Play:3 on 16 December 2026.
+DESCRIPTION_AT = ((1400, "/xml/device_description.xml"),)
+
+# What the names a device looks up suggest it is: (what to say, the least share of its lookups,
+# whether it is only a broad guess, the names). A name counts with everything beneath it. A
+# telling line names something only that kind of device looks up, and needs a tenth of the
+# device's lookups, so that a phone with the doorbell's app on it is not called a doorbell. A
+# broad line says only whose system the device runs. Every one is worded as a guess. Checked
+# against a real household on 16 December 2026 (Ring, Echo, Sky, Nintendo, Xbox, Steam, Govee,
+# GivEnergy, Home Connect, TP-Link, Oneisall, Apple).
+LOOKUP_SIGNS = (
+    ("Probably a Ring camera or doorbell", 0.10, False, ("ring.com", "ring.amazon.dev", "ring.devices.a2z.com")),
+    ("Probably an Amazon Echo", 0.10, False, ("acsechocaptiveportal.com", "amazonalexa.com")),
+    ("Probably a Sky box or Sky TV", 0.10, False, ("xcal.tv", "comcast.net", "comcast.com")),
+    ("Probably a Nintendo console", 0.10, False,
+     ("nintendo.net", "nintendo.com", "nintendowifi.net", "nintendoswitch.com")),
+    ("Probably an Xbox", 0.10, False, ("xboxlive.com", "xbox.com", "gamepass.com")),
+    ("Probably a PlayStation", 0.10, False,
+     ("playstation.net", "playstation.com", "sonyentertainmentnetwork.com")),
+    ("Probably a computer with Steam games on it", 0.10, False,
+     ("steampowered.com", "steamserver.net", "steamcontent.com", "steamstatic.com")),
+    ("Probably a Sonos speaker", 0.10, False, ("sonos.com",)),
+    ("Probably a Philips Hue bridge", 0.10, False, ("meethue.com",)),
+    ("Probably a Roku", 0.10, False, ("roku.com",)),
+    ("Probably a Samsung TV", 0.10, False,
+     ("samsungcloudsolution.com", "samsungcloudsolution.net", "samsungacr.com")),
+    ("Probably an LG TV", 0.10, False, ("lgtvsdp.com", "lgtvcommon.com", "lgsmartad.com")),
+    ("Probably a Govee light", 0.10, False, ("govee.com",)),
+    ("Probably a GivEnergy inverter or battery", 0.10, False, ("givenergy.cloud",)),
+    ("Probably a Bosch or Siemens home appliance", 0.10, False, ("home-connect.com", "homeconnectegw.com")),
+    ("Probably a TP-Link or Tapo device", 0.10, False, ("tplinknbu.com", "tplinkcloud.com", "tplinkra.com")),
+    ("Probably a pet gadget (Oneisall)", 0.10, False, ("oneisallpet.com",)),
+    ("Probably a smart-home gadget run from the Tuya or Smart Life app", 0.10, False,
+     ("tuyaeu.com", "tuyaus.com", "tuyacn.com", "iot-dns.com")),
+    ("Probably a Shelly switch or sensor", 0.10, False, ("shelly.cloud",)),
+    ("Probably a Meross smart-home device", 0.10, False, ("meross.com",)),
+    ("Probably a tado heating control", 0.10, False, ("tado.com",)),
+    ("Probably a Hive heating hub", 0.10, False, ("hivehome.com",)),
+    ("Probably a Google Nest device", 0.10, False, ("nest.com",)),
+    ("Probably an HP printer", 0.10, False, ("hpeprint.com", "hpconnected.com")),
+    ("Probably an Epson printer", 0.10, False, ("epsonconnect.com",)),
+    ("Probably an Apple device", 0.20, True,
+     ("apple.com", "icloud.com", "mzstatic.com", "apple-dns.net", "icloud-content.com", "cdn-apple.com",
+      "aaplimg.com")),
+    ("Probably a Windows computer", 0.03, True, ("msftncsi.com", "msftconnecttest.com", "windowsupdate.com")),
+    ("Probably an Android phone or tablet, or another Google device", 0.03, True,
+     ("connectivitycheck.gstatic.com", "connectivitycheck.android.com", "android.clients.google.com",
+      "android.googleapis.com")),
+)
+SIGN_OF_NAME = {name: n for n, sign in enumerate(LOOKUP_SIGNS) for name in sign[3]}
+SIGN_LEAST_LOOKUPS = 2       # the fewest matching lookups that say anything at all
+# Names every kind of device asks for to set its clock. They say nothing about what it is, and on
+# a quiet gadget they would drown out the two or three lookups that do.
+CLOCK_NAMES = ("ntp.org", "nist.gov")
+
 TELLTALE_PORTS = tuple(sorted({port for _, ports, _ in TELLTALE for port in ports}))
 PORT_SECONDS = 0.7           # how long one port is given to answer
 PROBED_AT_ONCE = 4           # devices tried at the same moment
@@ -571,7 +633,8 @@ def location_allowed(url, ip):
 
 def parse_description(body):
     """The friendly name, maker and model from a UPnP device description:
-    {"name", "manufacturer", "model"}, or None if it is refused or can't be read.
+    {"name", "manufacturer", "model"}, or None if it is refused or can't be read. A description
+    that names the room the device is in (a Sonos speaker's does) has "room" as well.
 
     Refused outright: anything declaring its own document type or entities (the way to make an XML
     reader expand a small document into a huge one), and anything with zero bytes in it (which
@@ -589,6 +652,9 @@ def parse_description(body):
     for field, key in (("friendlyName", "name"), ("manufacturer", "manufacturer"), ("modelName", "model")):
         child = next((el for el in device if str(el.tag).split("}")[-1] == field), None)
         out[key] = printable(child.text or "", 80) if child is not None else ""
+    room = next((el for el in device if str(el.tag).split("}")[-1] == "roomName"), None)
+    if room is not None and printable(room.text or "", 80):
+        out["room"] = printable(room.text or "", 80)     # a Sonos speaker: the room its owner put it in
     return out
 
 
@@ -602,9 +668,10 @@ def fetch_description(url, ip, timeout=FETCH_SECONDS, connect=socket.create_conn
     The request is made over a plain connection rather than with http.client, because a time
     limit there applies to each read, not to the whole answer: a device sending one byte at a
     time could keep it going for hours. Here the time left is set again before every read. The
-    request asks for HTTP/1.0, so the answer comes whole rather than in pieces; an answer sent
-    in pieces anyway ('chunked') is refused. `connect` is socket.create_connection, which the
-    tests replace."""
+    request asks for HTTP/1.0, so that the answer comes whole rather than in pieces. Some devices
+    send it in pieces all the same ('chunked': every Sonos speaker does); those are joined up
+    (join_pieces), under the same limits on size and time, counted before the joining. `connect`
+    is socket.create_connection, which the tests replace."""
     if not location_allowed(url, ip):
         return None
     parts = urlsplit(url)
@@ -620,7 +687,7 @@ def fetch_description(url, ip, timeout=FETCH_SECONDS, connect=socket.create_conn
         sock = connect((ip, port), timeout)
         sock.settimeout(max(0.01, end - time.monotonic()))
         sock.sendall(request)
-        data, head = b"", None
+        data, head, pieces = b"", None, False
         while True:
             left = end - time.monotonic()
             if left <= 0:
@@ -635,12 +702,19 @@ def fetch_description(url, ip, timeout=FETCH_SECONDS, connect=socket.create_conn
                     head, data = data.split(b"\r\n\r\n", 1)
                     if not description_headers_ok(head):
                         return None
+                    pieces = sent_in_pieces(head)
                 elif len(data) > MAX_HEADERS:
                     return None
             if head is not None and len(data) > MAX_DESCRIPTION:
                 return None
+            if pieces and data.endswith(b"\r\n0\r\n\r\n"):
+                break                                    # the last piece is in; don't wait for the device to hang up
         if head is None:
             return None
+        if pieces:
+            data = join_pieces(data)
+            if data is None:
+                return None
     except (OSError, ValueError):
         return None
     finally:
@@ -652,9 +726,41 @@ def fetch_description(url, ip, timeout=FETCH_SECONDS, connect=socket.create_conn
     return parse_description(data)
 
 
+def sent_in_pieces(head):
+    """Do these headers say the answer comes in pieces ('Transfer-Encoding: chunked')?"""
+    for line in head.decode("latin-1").split("\r\n")[1:]:
+        key, _, value = line.partition(":")
+        if key.strip().lower() == "transfer-encoding" and value.strip().lower() == "chunked":
+            return True
+    return False
+
+
+def join_pieces(data):
+    """The body of an answer sent in pieces, joined up, or None if it is not laid out as one:
+    each piece is its length in hexadecimal on a line of its own, then that many bytes, then a
+    line break, and a piece of length 0 ends it. Nothing is read beyond what was received, a
+    length that runs past the end is refused, and so is anything that ends before the last piece."""
+    out, pos = [], 0
+    while True:
+        end = data.find(b"\r\n", pos)
+        if end < 0 or end - pos > 64:
+            return None
+        length = data[pos:end].split(b";")[0].strip()
+        if not length or len(length) > 8 or any(ch not in b"0123456789abcdefABCDEF" for ch in length):
+            return None
+        size, start = int(length, 16), end + 2
+        if size == 0:
+            return b"".join(out)
+        if start + size + 2 > len(data) or data[start + size:start + size + 2] != b"\r\n":
+            return None
+        out.append(data[start:start + size])
+        pos = start + size + 2
+
+
 def description_headers_ok(head):
     """May the answer with these headers (the bytes before the blank line) be read on? Only a
-    '200 OK' answer, not sent in pieces, and not declaring itself bigger than MAX_DESCRIPTION."""
+    '200 OK' answer, sent whole or in pieces but not packed any other way, and not declaring
+    itself bigger than MAX_DESCRIPTION."""
     lines = head.decode("latin-1").split("\r\n")
     status = lines[0].split()
     if len(status) < 2 or not status[0].upper().startswith("HTTP/1.") or status[1] != "200":
@@ -662,7 +768,7 @@ def description_headers_ok(head):
     for line in lines[1:]:
         key, _, value = line.partition(":")
         key, value = key.strip().lower(), value.strip().lower()
-        if key == "transfer-encoding" and value != "identity":
+        if key == "transfer-encoding" and value not in ("identity", "chunked"):
             return False
         if key == "content-length" and value.isdigit() and int(value) > MAX_DESCRIPTION:
             return False
@@ -679,6 +785,51 @@ def kind_from_ports(open_ports):
         if how(port in open_ports for port in ports):
             return words
     return ""
+
+
+def keeps_time(host):
+    """Is this a name devices look up only to set their clocks (pool.ntp.org, time.apple.com)?"""
+    first = host.split(".")[0]
+    return (first.startswith(("time", "ntp")) or first.endswith(("ntp", "time"))
+            or any(host == name or host.endswith("." + name) for name in CLOCK_NAMES))
+
+
+def sign_of(host):
+    """Which line of LOOKUP_SIGNS a looked-up name belongs to (its number), or None. The name
+    itself is tried first, then each name above it, so 'fw.ring.amazon.dev' finds 'ring.amazon.dev'."""
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        found = SIGN_OF_NAME.get(".".join(parts[i:]))
+        if found is not None:
+            return found
+    return None
+
+
+def kind_from_lookups(counts):
+    """What a device probably is, going by the names it looked up: `counts` is {name: how many
+    times}. Returns {"kind": the words, "broad": whether it is only a broad guess}, or None when
+    its lookups say nothing.
+
+    A line of LOOKUP_SIGNS counts when at least SIGN_LEAST_LOOKUPS of the lookups, and the line's
+    own share of them, were for its names; lookups that only set the clock are left out of the
+    sum. Of several, a telling line beats a broad one, then the one with the most lookups wins."""
+    total, seen = 0, collections.Counter()
+    for host, n in counts.items():
+        host = str(host).lower().rstrip(".")
+        if not host or keeps_time(host):
+            continue
+        total += n
+        index = sign_of(host)
+        if index is not None:
+            seen[index] += n
+    best = None
+    for index, n in seen.items():
+        words, least, broad, _ = LOOKUP_SIGNS[index]
+        if n >= SIGN_LEAST_LOOKUPS and n >= least * total:
+            rank = (not broad, n, -index)
+            if best is None or rank > best[0]:
+                best = (rank, words, broad)
+    return {"kind": best[1], "broad": best[2]} if best else None
 
 
 def open_ports(ip, connect, ports=TELLTALE_PORTS, seconds=PORT_SECONDS):
@@ -723,22 +874,31 @@ def detail_for(key, entry):
         return vendor_words(entry.get("vendor", ""))
     if key == "ports":
         return kind_from_ports(entry.get("open", ()))
+    if key in ("lookups", "lookups broad"):
+        return printable(entry.get("kind", ""), 80) if bool(entry.get("broad")) == (key == "lookups broad") else ""
     return ""
 
 
 def choose(by, domain=""):
     """The suggestion for one device from what each source said ({source key: entry}):
     {"name", "source", "detail"}. The name comes from the first source in PRIORITY with a usable
-    name; the detail (model or maker) from the first in DETAIL_ORDER that has one."""
+    name; the detail (model or maker) from the first in DETAIL_ORDER that has one.
+
+    One name comes before all of those: the room a device says it is in (a Sonos speaker). Its
+    owner chose that name for it, where what it calls itself to the router is its model
+    ("SonosZP", the same for every speaker in the house)."""
     name = source = detail = ""
-    for key in PRIORITY:
+    room = tidy_name((by.get("ssdp") or {}).get("room", ""), domain)
+    if room:
+        name, source = room, LABELS["ssdp"]
+    for key in () if name else PRIORITY:
         entry = by.get(key) or {}
         candidate = tidy_name(entry.get("friendly") or entry.get("name", ""), domain)
         if candidate:
             name, source = candidate, LABELS[key]
             break
     for key in DETAIL_ORDER:
-        detail = detail_for(key, by.get(key) or {})
+        detail = detail_for(key, by.get(key.split()[0]) or {})
         if detail:
             break
     return {"name": name, "source": source, "detail": detail[:80]}
@@ -789,22 +949,33 @@ class Namer:
 
     round() asks every source at once, each on its own thread, and waits at most ROUND_SECONDS;
     a source still busy then is left behind and not started again until it has finished. What
-    each source said is kept per device (with its hardware address, so a reused address doesn't
-    inherit the last device's name) for KEEP_SECONDS, because phones in particular answer only
-    when awake. The two listeners (start_listeners) add what devices announce in between.
+    each source said is kept against the device's hardware address (self.kept) until that source
+    says something different: most devices say their name only as they join the network, and a
+    phone answers only when awake, so a name heard once has to last. Each thing newly heard is
+    passed to `on_heard`, which server.py saves, and recall() puts the saved ones back at start-up,
+    so a restart forgets nothing. A device whose hardware address is not known is remembered by
+    its address alone, for KEEP_SECONDS. The two listeners (start_listeners) add what devices
+    announce in between.
 
     The network is reached only through make_socket and connect, which the tests replace."""
 
     def __init__(self, reverse=None, make_socket=socket.socket, connect=socket.create_connection,
-                 domain_file="/etc/resolv.conf", packet_capture=None, on_address=None):
+                 domain_file="/etc/resolv.conf", packet_capture=None, on_address=None,
+                 on_heard=None, local_addresses=None):
         """`reverse` is the reverse-lookup function (ip -> name or ''), supplied by server.py.
         `packet_capture` says whether the DHCP listener reads packets without holding port 67
         (see open_dhcp_listener); by default it does wherever the system offers it (Linux).
         `on_address(hardware address, address)` is called, if given, whenever a device is heard
         saying which IPv4 address it is taking (see dhcp_address); server.py uses it to know at
-        once when an address changes hands."""
+        once when an address changes hands. `on_heard(hardware address, source, what it said,
+        when)` is called, if given, for each thing newly heard about a device, so it can be saved.
+        `local_addresses()` gives this computer's own addresses on the home network, one for each
+        connection it has to it (see _to_group); with none given, calls go out by one connection."""
         self.reverse = reverse
         self.on_address = on_address
+        self.on_heard = on_heard
+        self.local_addresses = local_addresses
+        self.kept = collections.OrderedDict()            # hardware address -> {source key: (time heard, entry)}
         self.packet_capture = hasattr(socket, "AF_PACKET") if packet_capture is None else packet_capture
         self.make_socket = make_socket
         self.connect = connect
@@ -856,8 +1027,10 @@ class Namer:
 
     def _keep(self, devices, results):
         """Store what each source found this round against each device, and forget entries older
-        than KEEP_SECONDS and devices whose hardware address has changed."""
+        than KEEP_SECONDS and devices whose hardware address has changed. What was found for a
+        device whose hardware address is known is also kept against that (self.kept), for good."""
         now = time.monotonic()
+        news = []
         with self.lock:
             for ip, mac in devices.items():
                 slot = self.cache.get(ip)
@@ -870,22 +1043,95 @@ class Namer:
                     old = slot["by"].get(key)
                     if entry and (old is None or old[0] <= when):
                         slot["by"][key] = (when, entry)
+                        if mac:
+                            news += self._hold(mac, key, entry)
                 slot["by"] = {k: v for k, v in slot["by"].items() if now - v[0] < KEEP_SECONDS}
                 remember(self.cache, ip, slot)
             for ip in [ip for ip, slot in self.cache.items() if not slot["by"] and ip not in devices]:
                 del self.cache[ip]
+        self._pass_on(news)
+
+    def _hold(self, mac, key, entry):
+        """Keep what one source said about the device with this hardware address, in place of
+        what it said before. Returns what is to be passed on to on_heard, as a list: the entry if
+        it is new or different, or was last passed on more than HEARD_AGAIN ago; otherwise
+        nothing. Call holding self.lock."""
+        wall = time.time()
+        mine = self.kept.get(mac) or {}
+        old = mine.get(key)
+        fresh = old is None or old[1] != entry or wall - old[0] >= HEARD_AGAIN
+        mine[key] = (wall, dict(entry)) if fresh else old
+        remember(self.kept, mac, mine)
+        return [(mac, key, dict(entry), wall)] if fresh else []
+
+    def _pass_on(self, news):
+        """Hand each thing newly heard to on_heard. A fault there is the saving's, never the round's."""
+        for mac, key, entry, wall in news if self.on_heard is not None else ():
+            try:
+                self.on_heard(mac, key, entry, wall)
+            except Exception:
+                pass
+
+    def tell(self, mac, key, entry):
+        """Take something learnt elsewhere about the device with this hardware address (server.py
+        works out what a device is from its lookups), as if a source had said it."""
+        if not mac or not entry:
+            return
+        with self.lock:
+            news = self._hold(mac, key, entry)
+        self._pass_on(news)
+
+    def recall(self, rows):
+        """Start again from what was saved: `rows` are (hardware address, source key, when heard,
+        what it said), as on_heard was given them. Everything kept before is replaced."""
+        kept = collections.OrderedDict()
+        for mac, key, when, entry in rows:
+            if mac and isinstance(entry, dict) and entry:
+                kept.setdefault(mac, {})[str(key)] = (when or 0, dict(entry))
+        while len(kept) > MAX_LEARNT:
+            kept.popitem(last=False)
+        with self.lock:
+            self.kept = kept
+
+    def forget(self, key=None, macs=None):
+        """Drop what is kept from one source (`key`; all of them if None) for these hardware
+        addresses (every device if None). The saved copy is the caller's to delete."""
+        with self.lock:
+            for mac in list(self.kept) if macs is None else [m for m in macs if m in self.kept]:
+                if key is None:
+                    del self.kept[mac]
+                else:
+                    self.kept[mac].pop(key, None)
+                    if not self.kept[mac]:
+                        del self.kept[mac]
 
     def suggestions(self):
-        """The current suggestion for every remembered device that has a name or a detail."""
+        """The current suggestion for every remembered address that has a name or a detail. For a
+        device whose hardware address is known, everything kept against it counts, however long
+        ago it was heard."""
         domain = home_domain(self.domain_file)
         now = time.monotonic()
         out = {}
         with self.lock:
             for ip, slot in self.cache.items():
-                by = {k: entry for k, (when, entry) in slot["by"].items() if now - when < KEEP_SECONDS}
+                by = {k: entry for k, (_, entry) in (self.kept.get(slot["mac"]) or {}).items()}
+                by.update((k, entry) for k, (when, entry) in slot["by"].items() if now - when < KEEP_SECONDS)
                 hint = choose(by, domain)
                 if hint["name"] or hint["detail"]:
                     out[ip] = hint
+        return out
+
+    def kept_suggestions(self):
+        """The suggestion for every device there is anything kept about, by hardware address:
+        {hardware address: {"name", "source", "detail"}}. This is what lets a device that is
+        switched off, or has not been asked yet since a restart, still be shown by its name."""
+        domain = home_domain(self.domain_file)
+        out = {}
+        with self.lock:
+            for mac, mine in self.kept.items():
+                hint = choose({k: entry for k, (_, entry) in mine.items()}, domain)
+                if hint["name"] or hint["detail"]:
+                    out[mac] = hint
         return out
 
     # ----- the sources: each takes ({ip: mac}, deadline) and returns {ip: entry}
@@ -923,6 +1169,29 @@ class Namer:
         except OSError:
             pass
 
+    def _to_group(self, sock, data, where):
+        """Send one packet to a group address (Bonjour's, UPnP's) by every connection this
+        computer has to the home network. A computer joined by cable and Wi-Fi sends such a call
+        by one of them only, and many home routers do not pass it from the cable to their Wi-Fi
+        devices, which then never hear it: Sonos speakers answered only the call sent over Wi-Fi.
+        With one connection, or none known, it is sent the ordinary way."""
+        own = []
+        if self.local_addresses is not None:
+            try:
+                own = [a for a in self.local_addresses() if usable_address(a)][:MAX_CONNECTIONS]
+            except Exception:
+                own = []
+        sent = 0
+        for address in own if len(own) > 1 else ():
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
+            except OSError:
+                continue
+            self._send(sock, data, where)
+            sent += 1
+        if not sent:
+            self._send(sock, data, where)
+
     def ask_mdns(self, devices, deadline):
         """Ask over Bonjour which name each device has: once to the Bonjour group address (a few
         devices per packet) and once directly to each device (Apple devices answer that), from a
@@ -946,7 +1215,7 @@ class Namer:
                         pass
                     sock.bind(("", 0))
                     for i in range(0, len(ips), 20):
-                        self._send(sock, mdns_query([reverse_pointer(ip) for ip in ips[i:i + 20]]), MDNS)
+                        self._to_group(sock, mdns_query([reverse_pointer(ip) for ip in ips[i:i + 20]]), MDNS)
                     for ip in ips:
                         self._send(sock, mdns_query([reverse_pointer(ip)]), (ip, MDNS[1]))
                     self._collect(sock, deadline, MDNS_WAIT, heard)
@@ -1000,8 +1269,10 @@ class Namer:
         return found
 
     def ask_ssdp(self, devices, deadline):
-        """Make one UPnP 'who is there?' call, then download the description of each device that
-        answered (only from its own address; see location_allowed). A description is reused for
+        """Make one UPnP 'who is there?' call (by every connection: see _to_group), then download
+        the description of each device that answered (only from its own address; see
+        location_allowed), and of each that the port source found serving one (DESCRIPTION_AT).
+        A description is reused for
         DESCRIPTION_KEEP seconds, and at most MAX_FETCHES are downloaded per round. A description
         address is noted as soon as its download starts, and one that fails is not tried again
         for DESCRIPTION_KEEP seconds either, so a device that never answers properly costs one
@@ -1023,13 +1294,22 @@ class Namer:
                 except OSError:
                     pass
                 sock.bind(("", 0))
-                self._send(sock, M_SEARCH, SSDP)
+                self._to_group(sock, M_SEARCH, SSDP)
                 self._collect(sock, deadline, SSDP_WAIT, heard)
         except OSError:
             pass
         now = time.monotonic()
         found, to_fetch = {}, []
         with self.lock:
+            for ip, mac in devices.items():
+                # A device that did not answer but is known to serve its description (a Sonos
+                # speaker on Wi-Fi, which the call may never have reached) is asked for it directly.
+                last = self.probed.get(ip)
+                if ip in where or not last or (mac and last["mac"] and last["mac"] != mac):
+                    continue
+                pages = ["http://%s:%d%s" % (ip, port, page) for port, page in DESCRIPTION_AT if port in last["open"]]
+                if pages:
+                    where[ip] = pages
             for ip, urls in sorted(where.items()):
                 kept = [self.descriptions[u][1] for u in urls
                         if u in self.descriptions and now - self.descriptions[u][0] < DESCRIPTION_KEEP]

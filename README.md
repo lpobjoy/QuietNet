@@ -15,7 +15,7 @@ See what every device in your home is talking to, block the adverts and trackers
 - **Schedules** — block apps, services or all internet automatically at set times (bedtime, homework, school nights), per device, group or whole house.
 - **Kill switch** — one button stops all internet everywhere until you turn it back on.
 - **Cut live connections** (Raspberry Pi) — optionally stop a device even mid-stream, not just new connections. See below.
-- **Finds the devices on your network**, with their hardware addresses and a suggested name for each, found by asking the devices themselves (Bonjour, the Windows network, UPnP, DHCP and the router). One click uses the suggestion. A device that gives no name is described from the ports it answers on ("Probably an Amazon Echo or Fire device"), and an optional download says who made each one.
+- **Finds the devices on your network**, with their hardware addresses and a suggested name for each, found by asking the devices themselves (Bonjour, the Windows network, UPnP, DHCP and the router). One click uses the suggestion. A name found once is kept for the device, through restarts and while it is switched off. A Sonos speaker is named by its room. A device that gives no name is described from what it looks up ("Probably a Ring camera or doorbell") or the ports it answers on ("Probably an Amazon Echo or Fire device"), and an optional download says who made each one.
 - **Gives the commands for a fixed address** (Raspberry Pi): the address devices are pointed at must not change, so QuietNet works out, from the Pi's network as it is, the two commands that fix it, for the address you choose.
 - **Pause advert blocking for 10 minutes** when a website or app misbehaves.
 

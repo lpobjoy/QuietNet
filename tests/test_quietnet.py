@@ -117,7 +117,7 @@ class Base(unittest.TestCase):
         for table in ("blocked", "allowed", "groups", "device_group", "service_blocks",
                       "internet_off", "schedules", "queries", "enforced", "device_mac", "known_macs", "events",
                       "shared_macs", "device", "device_hw", "address_use", "moved_address", "devices",
-                      "group_member", "live_cut", "device_follow", "rule_conflict"):
+                      "group_member", "live_cut", "device_follow", "rule_conflict", "device_names"):
             server.sql("DELETE FROM %s" % table, commit=True)
         server.sql("DELETE FROM settings WHERE key IN ('macs_seeded', 'rules_move_report')", commit=True)
         server.sql("DELETE FROM settings WHERE key IN ('other_dns_all', 'no_ipv6_all', 'ipv6_steer', 'time_elsewhere')",
@@ -125,6 +125,10 @@ class Base(unittest.TestCase):
         server.init_db()
         server.S.junk_on, server.S.paused_until = True, 0
         server.S.enforced, server.S.resolved = set(), {}
+        # This computer has one connection, and no device's lookups have been read for what it is.
+        server.S.own_addresses, server.S.kind_due = set(), {}
+        with server.NAMER.lock:
+            server.NAMER.cache.clear()
         # No home router, and never look one up: the routing table is the real machine's.
         server.S.router, server.S.router_checked = "", float("inf")
         # No IPv6 view of the real machine: nothing matched, no home range, no own addresses.

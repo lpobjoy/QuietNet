@@ -169,6 +169,17 @@ Three additions to device names, after a household's three Echo speakers showed 
 - **The register is not QuietNet's and is not shipped.** It is fetched from the IEEE's site when the owner asks, and stays on the Pi; about 4 MB to download, about 40,000 names in memory. There is no automatic refresh. If the IEEE moves the file or changes its layout the download fails with a message and the old register is kept.
 - **Through the relay the register's card and the makers appear only once the relay has been redeployed,** since the relay serves its own copy of the page.
 
+### 110. Names that are kept, and what lookups say a device is: tried on a Mac, not on a Pi (16 December)
+
+Names heard are now saved against the device, a Sonos speaker gives its room, a device is described from what it looks up, and name-finding calls go out by every connection.
+
+- **Tried on a Mac against one real household, not on a Pi.** From a Mac on Wi-Fi, three real Sonos speakers were read as "Office 2", "Dining room" and "Kitchen" with their models, and the table of lookups was checked against that household's history (Ring, Echo, Sky, Nintendo, Xbox, Steam, Govee, GivEnergy, Home Connect, TP-Link). The saving, the restart and the two-connection sending have only been run in the tests. Manual steps 103 to 107.
+- **Sending by both connections is untried on a Pi.** The call is sent once with each of the Pi's addresses chosen as the way out. On a Pi whose system drops packets that arrive by a different connection from the one it would answer by (strict reverse-path filtering), answers to the Wi-Fi call could be dropped; Raspberry Pi OS does not set that by default. Sonos speakers are read either way, because they are asked directly.
+- **A guess from lookups can be wrong.** It is worded "Probably ...", needs a tenth of the device's lookups, and gives way to anything the device reported about itself, but a computer used only for one maker's games or apps will be described as that maker's device. The owner's own name always wins, and the guess is never used as a name.
+- **The table of names is one household's.** `LOOKUP_SIGNS` covers the devices seen in one UK home plus well-known ones. A device whose maker is not in it gets no guess. Each new line needs a name only that kind of device looks up.
+- **A name is kept until its source says something different.** A device handed on with its hardware address unchanged (a second-hand TV) shows its old name until it next says a new one. A phone using a private Wi-Fi address is a new device when that address changes, as before.
+- **Suggestions from before this change are not carried over.** The first start after updating has no saved names; they are heard again as devices rejoin or answer, and from then on they stay.
+
 ### 109. The log and the full log: tried on a Mac, not on a Pi; no switch on the page (16 December)
 
 QuietNet now keeps what it says in memory (`GET /api/log`), and the owner can switch on a full log with a line for every lookup and request (`POST /api/full-log`).
@@ -442,6 +453,19 @@ The Python security fixes published during 2026 were checked against the modules
 This check used the published release notes. It is not a scan of the built image, which needs a tool such as `docker scout` or `trivy` run against the image itself.
 
 ## Fixed
+
+### Found in a real household: devices losing their names (16 December)
+
+Watching a real household through the full log: 68 devices, 35 with no name, three Sonos speakers all called "SonosZP", and the Pi itself listed twice more as a device. See issue 110 for what is still untried.
+
+| Problem | What was done |
+| --- | --- |
+| **A name was forgotten six hours after it was heard, and every name at each restart.** The name finder kept what it heard in memory only (`KEEP_SECONDS`). A device says its DHCP name once, as it joins, so the name faded while the device stayed connected, and an update wiped them all. | Saved against the hardware address (`device_names`, `save_heard()`), kept until that source says something different, given back at start-up, and shown for devices that are switched off. |
+| **No Sonos speaker ever gave its room or model.** The speaker sends its description in pieces (`chunked`) even when asked for it whole, and `fetch_description()` refused such answers. On a Pi on a cable the speakers also never heard the UPnP call. | Answers in pieces are joined up under the same limits (`join_pieces()`); a device answering on port 1400 is asked for its description directly (`DESCRIPTION_AT`); the room is used as the name. |
+| **Devices that announce nothing stayed "Unnamed device"** though their lookups said plainly what they were (cameras, set-top boxes, consoles, an inverter). | Described from the names they look up (`kind_from_lookups()`, `LOOKUP_SIGNS`). |
+| **Bonjour and UPnP calls went out by one connection only**, so devices on the other side of the router from it never heard them. | Sent by every connection this computer has to the home network (`Namer._to_group()`). |
+| **This computer was listed as other devices**: its Wi-Fi address while it was on a cable, and an address it used to have, each as a device named after the Pi. | Every address it has is this computer (`S.own_addresses`); its old scan rows are not listed and the next scan deletes them. |
+| **The full log showed a device with a found name by its address alone**, and read "answered with no addresses" for a complete answer to an HTTPS-record question. | It names a device as the dashboard does, and says how many records such an answer had. |
 
 ### Found in a real household: a Pi on cable and Wi-Fi at once (14 December)
 

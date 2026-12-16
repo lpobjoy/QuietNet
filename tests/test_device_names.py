@@ -1,0 +1,407 @@
+"""Checks that what is learnt about a device stays with it: names heard are saved against the
+hardware address and given back after a restart, a device that is switched off is still shown by
+its name, what a device looks up says what it probably is, this computer's other connections are
+never listed as devices, and the full log names a device as the dashboard does.
+
+Run with:  python3 -m unittest discover tests
+
+Standard library only. The neighbour table, the scan's socket and this computer's own name are
+stand-ins, so nothing reads the real network. The name finder's own tests are in test_names.py.
+"""
+import os
+import struct
+import sys
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_quietnet import Base, server, query, fake_answer  # noqa: E402
+from test_dashboard_api import Api  # noqa: E402
+from test_device_moves import Setup, PI, PI_MAC, ROUTER, ROUTER_MAC, PHONE, TV, EXTENDER, OLD, NEW, OTHER  # noqa: E402
+from test_devices import drain  # noqa: E402
+from test_full_log import WithALog, texts  # noqa: E402
+
+WIFI = "192.168.1.61"                   # this computer's second connection to the home network
+RING = {"kind": "Probably a Ring camera or doorbell", "broad": False}
+
+
+def saved():
+    """Every saved row, as {(hardware address, source): what it said}."""
+    return {(mac, key): server.json.loads(said)
+            for mac, key, said in server.sql("SELECT mac, source, said FROM device_names")}
+
+
+class Saving(Base, Setup):
+    def setUp(self):
+        super().setUp()
+        self.start_clean()
+        self.look({OLD: PHONE})
+        drain()
+        self.phone = self.number(PHONE)
+
+    def test_what_is_heard_about_a_device_is_saved_against_its_hardware_address(self):
+        server.save_heard("00:11:22:33:44:01".upper(), "dhcp", {"name": "Sams-iPad"}, 1000.0)
+        self.assertEqual(server.sql("SELECT mac, source, heard, said FROM device_names"),
+                         [(PHONE, "dhcp", 1000.0, '{"name": "Sams-iPad"}')])
+
+    def test_what_a_source_says_next_replaces_what_it_said_before(self):
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, 1000.0)
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-new-iPad"}, 2000.0)
+        server.save_heard(PHONE, "mdns", {"name": "Sams-iPad.local"}, 2000.0)
+        self.assertEqual(saved(), {(PHONE, "dhcp"): {"name": "Sams-new-iPad"}, (PHONE, "mdns"): {"name": "Sams-iPad.local"}})
+
+    def test_nothing_is_saved_without_a_hardware_address(self):
+        server.save_heard("", "dhcp", {"name": "x"}, 1000.0)
+        server.save_heard("not an address", "dhcp", {"name": "x"}, 1000.0)
+        self.assertEqual(saved(), {})
+
+    def test_the_name_finder_saves_what_it_hears_as_it_hears_it(self):
+        server.NAMER._keep({OLD: PHONE}, {"dhcp": {OLD: {"name": "Sams-iPad"}}})
+        self.assertEqual(saved(), {(PHONE, "dhcp"): {"name": "Sams-iPad"}})
+
+    def test_saved_names_are_given_back_to_the_name_finder_at_start_up(self):
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, 1000.0)
+        server.NAMER.recall([])
+        server.init_db()
+        self.assertEqual(server.NAMER.kept[PHONE]["dhcp"], (1000.0, {"name": "Sams-iPad"}))
+
+    def test_a_saved_row_that_cannot_be_read_is_left_out(self):
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, 1000.0)
+        server.sql("INSERT INTO device_names VALUES(?,?,?,?)", (TV, "dhcp", 1.0, "{not json"), commit=True)
+        server.sql("INSERT INTO device_names VALUES(?,?,?,?)", (TV, "mdns", 1.0, '"a string"'), commit=True)
+        server.load_saved_names()
+        self.assertEqual(list(server.NAMER.kept), [PHONE])
+
+    def test_a_device_that_was_not_asked_about_is_still_shown_by_its_kept_name(self):
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, 1000.0)
+        server.load_saved_names()
+        hint = {"name": "Sams iPad", "source": "DHCP", "detail": ""}
+        self.assertEqual(server.hints_by_device({}, {}), {self.phone: hint})
+
+    def test_after_a_restart_kept_names_show_before_the_first_round_has_finished(self):
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, 1000.0)
+        server.load_saved_names()
+        during = []
+        with mock.patch.object(server, "neighbours", lambda: {}), \
+                mock.patch.object(server, "home_connections", lambda: []), \
+                mock.patch.object(server.NAMER, "round", lambda devices: during.append(dict(server.S.hints)) or {}), \
+                mock.patch.object(server.S, "hints", {}):
+            server.look_for_names()
+        self.assertEqual(during[0][self.phone]["name"], "Sams iPad")
+
+    def test_a_name_found_now_comes_before_the_one_kept(self):
+        server.save_heard(PHONE, "dns", {"name": "ipad"}, 1000.0)
+        server.load_saved_names()
+        now = {"name": "Sams iPad", "source": "Bonjour", "detail": ""}
+        self.assertEqual(server.hints_by_device({OLD: now}, {OLD: PHONE})[self.phone], now)
+
+    def test_a_kept_name_for_the_router_or_this_computer_is_filed_under_no_device(self):
+        for mac in (ROUTER_MAC, PI_MAC, "00:11:22:33:44:99"):
+            server.save_heard(mac, "dns", {"name": "hub"}, 1000.0)
+        server.load_saved_names()
+        self.assertEqual(server.hints_by_device({}, {}), {})
+
+    def test_old_names_for_a_device_no_longer_known_are_dropped(self):
+        long_ago = time.time() - (server.KEEP_DAYS + 1) * 86400
+        server.save_heard("00:11:22:33:44:99", "dhcp", {"name": "gone"}, long_ago)
+        server.save_heard("00:11:22:33:44:98", "dhcp", {"name": "new, not filed yet"}, time.time())
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, long_ago)
+        server.load_saved_names()
+        server.forget_old_names()
+        self.assertEqual(sorted(mac for mac, _ in saved()), [PHONE, "00:11:22:33:44:98"])
+        self.assertEqual(sorted(server.NAMER.kept), [PHONE, "00:11:22:33:44:98"])
+
+    def test_no_more_rows_are_saved_than_the_limit(self):
+        for n in range(6):
+            server.save_heard("00:11:22:33:55:%02x" % n, "dhcp", {"name": "x"}, time.time() - n)
+        with mock.patch.object(server, "MAX_SAVED_NAMES", 4):
+            server.forget_old_names()
+        self.assertEqual(sorted(mac for mac, _ in saved()), ["00:11:22:33:55:%02x" % n for n in range(4)])
+
+    def test_on_a_database_not_moved_yet_age_alone_decides(self):
+        long_ago = time.time() - (server.KEEP_DAYS + 1) * 86400
+        server.save_heard(PHONE, "dhcp", {"name": "Sams-iPad"}, long_ago)
+        server.save_heard(TV, "dhcp", {"name": "Den"}, time.time())
+        with mock.patch.object(server.S, "devices_ready", False):
+            server.forget_old_names()
+        self.assertEqual([mac for mac, _ in saved()], [TV])
+
+
+class WhatLookupsSay(Base, Setup):
+    def setUp(self):
+        super().setUp()
+        self.start_clean()
+        self.look({OLD: PHONE, NEW: TV})
+        drain()
+        self.phone, self.tv = self.number(PHONE), self.number(TV)
+
+    def looked_up(self, number, domain, times=1, ago=60):
+        """Put lookups by a device in the history."""
+        for _ in range(times):
+            server.sql("INSERT INTO queries(ts,client,domain,blocked,device) VALUES(?,?,?,0,?)",
+                       (time.time() - ago, OLD, domain, number))
+        server.sql("SELECT 1", commit=True)
+
+    def test_a_devices_lookups_say_what_it_probably_is(self):
+        self.looked_up(self.tv, "fw-eventstream.prod.gws.ring.amazon.dev", 40)
+        self.looked_up(self.tv, "2.pool.ntp.org", 9)
+        server.kinds_from_lookups({NEW: TV})
+        self.assertEqual(saved(), {(TV, "lookups"): RING})
+        self.assertEqual(server.hints_by_device({}, {})[self.tv],
+                         {"name": "", "source": "", "detail": "Probably a Ring camera or doorbell"})
+
+    def test_what_a_device_probably_is_shows_on_its_card(self):
+        self.looked_up(self.tv, "fw.ring.com", 12)
+        server.kinds_from_lookups({NEW: TV})
+        with mock.patch.object(server.S, "hints", server.hints_by_device({}, {})):
+            card = next(d for d in server.api_devices() if d["id"] == self.tv)
+        self.assertEqual((card["hint"], card["hint_detail"]), ("", "Probably a Ring camera or doorbell"))
+
+    def test_lookups_older_than_a_day_do_not_count(self):
+        self.looked_up(self.tv, "fw.ring.com", 12, ago=2 * 86400)
+        server.kinds_from_lookups({NEW: TV})
+        self.assertEqual(saved(), {})
+
+    def test_another_devices_lookups_do_not_count(self):
+        self.looked_up(self.phone, "fw.ring.com", 12)
+        server.kinds_from_lookups({NEW: TV})
+        self.assertEqual(saved(), {})
+
+    def test_only_the_newest_lookups_are_read(self):
+        self.looked_up(self.tv, "fw.ring.com", 12, ago=3600)
+        self.looked_up(self.tv, "www.example.org", 5, ago=60)
+        with mock.patch.object(server, "LOOKUP_KIND_ROWS", 5):
+            server.kinds_from_lookups({NEW: TV})
+        self.assertEqual(saved(), {})
+
+    def test_the_lookups_are_found_through_the_index_on_the_device(self):
+        plan = " | ".join(row[-1] for row in server.sql("EXPLAIN QUERY PLAN " + server.LOOKUP_KIND_SQL, (1, 0, 10)))
+        self.assertIn("q_device_ts", plan)
+        self.assertNotIn("SCAN queries", plan)
+
+    def readings(self, devices, now):
+        """Which devices' lookups one round reads, by device number."""
+        read = []
+        with mock.patch.object(server, "read_sql", lambda statement, args=(): read.append(args[0]) or []):
+            server.kinds_from_lookups(devices, now=now)
+        return read
+
+    def test_a_device_whose_lookups_said_nothing_is_read_again_after_an_hour(self):
+        self.assertEqual(self.readings({NEW: TV}, 1000), [self.tv])
+        self.assertEqual(self.readings({NEW: TV}, 1000 + server.LOOKUP_KIND_RETRY - 1), [])
+        self.assertEqual(self.readings({NEW: TV}, 1000 + server.LOOKUP_KIND_RETRY), [self.tv])
+
+    def test_a_device_whose_lookups_said_something_is_left_for_six_hours(self):
+        self.looked_up(self.tv, "fw.ring.com", 12)
+        server.kinds_from_lookups({NEW: TV}, now=1000)
+        self.assertEqual(self.readings({NEW: TV}, 1000 + server.LOOKUP_KIND_AGAIN - 1), [])
+        self.assertEqual(self.readings({NEW: TV}, 1000 + server.LOOKUP_KIND_AGAIN), [self.tv])
+
+    def test_only_a_few_devices_are_read_in_one_round_the_longest_unread_first(self):
+        with mock.patch.object(server, "LOOKUP_KINDS_A_ROUND", 1):
+            first = self.readings({OLD: PHONE, NEW: TV}, 1000)
+            second = self.readings({OLD: PHONE, NEW: TV}, 1001)
+            self.assertEqual(self.readings({OLD: PHONE, NEW: TV}, 1002), [])
+        self.assertEqual(sorted(first + second), sorted([self.phone, self.tv]))
+
+    def test_this_computer_the_router_and_unknown_devices_are_never_read(self):
+        self.assertEqual(self.readings({PI: PI_MAC, ROUTER: ROUTER_MAC, OTHER: "00:11:22:33:44:99", "192.168.1.90": ""}, 1000), [])
+
+    def test_a_range_extenders_hardware_address_is_never_read(self):
+        self.look({OTHER: EXTENDER}, later=60)
+        drain()
+        with mock.patch.object(server.S, "shared_macs", {EXTENDER}):
+            self.assertEqual(self.readings({OTHER: EXTENDER}, 1000), [])
+
+    def test_on_a_database_not_moved_yet_nothing_is_read(self):
+        with mock.patch.object(server.S, "devices_ready", False):
+            self.assertEqual(self.readings({NEW: TV}, 1000), [])
+
+    def test_forgetting_a_devices_history_forgets_what_its_lookups_said(self):
+        for mac in (PHONE, TV):
+            server.NAMER.tell(mac, "lookups", RING)
+        server.NAMER.tell(TV, "dhcp", {"name": "Den"})
+        server.S.kind_due = {PHONE: 9e9, TV: 9e9}
+        server.clear_history(device=self.tv)
+        self.assertEqual(saved(), {(PHONE, "lookups"): RING, (TV, "dhcp"): {"name": "Den"}})
+        self.assertEqual(sorted(server.NAMER.kept[TV]), ["dhcp"])
+        self.assertEqual(server.S.kind_due, {PHONE: 9e9})
+
+    def test_forgetting_everyones_history_forgets_what_everyones_lookups_said(self):
+        for mac in (PHONE, TV):
+            server.NAMER.tell(mac, "lookups", RING)
+        server.NAMER.tell(TV, "dhcp", {"name": "Den"})
+        server.S.kind_due = {PHONE: 9e9}
+        server.clear_history()
+        self.assertEqual(saved(), {(TV, "dhcp"): {"name": "Den"}})
+        self.assertEqual(server.S.kind_due, {})
+
+    def test_a_round_of_looking_for_names_reads_lookups_and_leaves_this_computer_out(self):
+        self.looked_up(self.tv, "fw.ring.com", 12)
+        server.S.own_addresses = {PI, WIFI}
+        asked = []
+        with mock.patch.object(server, "neighbours", lambda: {PI: PI_MAC, WIFI: "00:11:22:33:44:61", NEW: TV}), \
+                mock.patch.object(server, "home_connections", lambda: []), \
+                mock.patch.object(server.NAMER, "round", lambda devices: asked.append(devices) or {}), \
+                mock.patch.object(server.S, "hints", {}):
+            server.look_for_names()
+            self.assertEqual(server.S.hints[self.tv]["detail"], "Probably a Ring camera or doorbell")
+        self.assertEqual(asked, [{NEW: TV}])
+
+    def test_a_fault_reading_lookups_does_not_stop_the_names_being_looked_for(self):
+        with mock.patch.object(server, "neighbours", lambda: {NEW: TV}), \
+                mock.patch.object(server, "home_connections", mock.Mock(side_effect=OSError("no tool"))), \
+                mock.patch.object(server, "kinds_from_lookups", mock.Mock(side_effect=ValueError("bad row"))), \
+                mock.patch.object(server, "say", lambda *a, **k: None), \
+                mock.patch.object(server.NAMER, "round", lambda devices: {NEW: {"name": "Den", "source": "DHCP", "detail": ""}}), \
+                mock.patch.object(server.S, "hints", {}):
+            server.look_for_names()
+            self.assertEqual(server.S.hints[self.tv]["name"], "Den")
+
+
+class ThisComputersOtherConnections(Api, Setup):
+    def setUp(self):
+        super().setUp()
+        self.start_clean()
+
+    def listed(self):
+        """Every card in the device list, by the address it is listed under."""
+        return {d["ip"]: d for d in self.get("/api/devices?all=1")[1]}
+
+    def scanned(self, ip, mac="", host="", ago=60):
+        """Put a row in the network scan's table."""
+        server.sql("INSERT INTO seen(ip,mac,host,ts) VALUES(?,?,?,?)", (ip, mac, host, time.time() - ago), commit=True)
+
+    def test_every_connection_this_computer_has_is_this_computer(self):
+        server.S.own_addresses = {PI, WIFI}
+        self.assertTrue(server.is_this_computer(WIFI))
+        self.assertFalse(server.is_this_computer(OLD))
+
+    def test_its_addresses_are_read_from_its_connections(self):
+        with mock.patch.object(server, "home_connections", lambda: [{"address": PI}, {"address": WIFI}]):
+            server.refresh_own_addresses()
+        self.assertEqual(server.S.own_addresses, {PI, WIFI})
+
+    def test_addresses_known_before_are_kept_when_the_connections_cannot_be_read(self):
+        server.S.own_addresses = {PI, WIFI}
+        with mock.patch.object(server, "home_connections", lambda: []):
+            server.refresh_own_addresses()
+        self.assertEqual(server.S.own_addresses, {PI, WIFI})
+
+    def test_its_other_connection_is_not_listed_as_a_device(self):
+        self.scanned(PI)
+        self.scanned(WIFI, "00:11:22:33:44:61", "quitnet")
+        self.assertIn(WIFI, self.listed())
+        server.S.own_addresses = {PI, WIFI}
+        cards = self.listed()
+        self.assertNotIn(WIFI, cards)
+        self.assertEqual([a["address"] for a in cards[PI]["addresses"]], [PI, WIFI])
+
+    def test_lookups_from_its_other_connection_count_as_its_own(self):
+        server.S.own_addresses = {PI, WIFI}
+        server.sql("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,0)", (time.time() - 5, WIFI, "example.org"),
+                   commit=True)
+        cards = self.listed()
+        self.assertNotIn(WIFI, cards)
+        self.assertEqual(cards[PI]["n"], 1)
+
+    def test_an_address_it_used_to_have_is_not_listed_as_a_device(self):
+        self.scanned(OTHER, "", "QuitNet")
+        with mock.patch.object(server, "own_host_name", lambda: "quitnet"):
+            self.assertNotIn(OTHER, self.listed())
+
+    def test_another_devices_row_is_listed_even_without_a_hardware_address(self):
+        self.scanned(OTHER, "", "printer")
+        self.scanned(NEW, "", "")
+        with mock.patch.object(server, "own_host_name", lambda: "quitnet"):
+            self.assertLessEqual({OTHER, NEW}, set(self.listed()))
+
+    def test_a_device_that_shares_its_name_but_has_a_hardware_address_is_listed(self):
+        self.scanned(OTHER, "00:11:22:33:44:77", "quitnet")
+        with mock.patch.object(server, "own_host_name", lambda: "quitnet"):
+            self.assertIn(OTHER, self.listed())
+
+    def test_with_its_own_name_unknown_nothing_is_hidden(self):
+        self.scanned(OTHER, "", "")
+        with mock.patch.object(server, "own_host_name", lambda: ""):
+            self.assertIn(OTHER, self.listed())
+
+    def test_on_a_database_not_moved_yet_the_same_rows_are_left_out(self):
+        self.scanned(WIFI, "00:11:22:33:44:61", "quitnet")
+        self.scanned(OTHER, "", "quitnet")
+        self.scanned(NEW, "", "printer")
+        server.S.own_addresses = {PI, WIFI}
+        with mock.patch.object(server.S, "devices_ready", False), \
+                mock.patch.object(server, "own_host_name", lambda: "quitnet"):
+            listed = {d["ip"] for d in server.api_devices()}
+        self.assertEqual(listed & {WIFI, OTHER, NEW}, {NEW})
+
+    def test_a_scan_forgets_the_row_it_wrote_for_an_address_this_computer_has_left(self):
+        self.scanned(OTHER, "", "quitnet")
+        self.scanned(NEW, "00:11:22:33:44:06", "tv")
+        self.neighbours_now = {OLD: PHONE}
+        subnet = server.ipaddress.IPv4Network("192.168.1.0/24")
+        with mock.patch.object(server, "home_subnet", lambda ip: subnet), \
+                mock.patch.object(server, "reverse_name", lambda ip: ""), \
+                mock.patch.object(server.socket, "socket", mock.MagicMock()), \
+                mock.patch.object(server.time, "sleep", lambda s: None):
+            server.scan_network()
+        self.assertEqual({ip for (ip,) in server.sql("SELECT ip FROM seen")}, {PI, OLD, NEW})
+
+
+class NamedInTheLog(WithALog, Base, Setup):
+    def setUp(self):
+        super().setUp()
+        self.start_clean()
+        self.look({OLD: PHONE})
+        drain()
+        self.phone = self.number(PHONE)
+        self.fresh_log()
+        with server.answer_cache_lock:
+            server.answer_cache.clear()
+
+    def line(self, qtype=1, forwarder=fake_answer):
+        """The log's line for one lookup by the phone."""
+        server.answer_query(query("example.org", qtype), OLD, forwarder)
+        lines = texts(self.book, "lookup")
+        self.assertEqual(len(lines), 1, lines)
+        return lines[0]
+
+    def test_a_device_is_named_by_the_name_found_for_it(self):
+        with mock.patch.object(server.S, "hints", {self.phone: {"name": "Sams iPad", "source": "DHCP", "detail": ""}}):
+            self.assertIn("%s (Sams iPad) asked for example.org" % OLD, self.line())
+
+    def test_the_name_its_owner_gave_comes_first(self):
+        server.set_device_name(self.phone, "Sam's tablet")
+        with mock.patch.object(server.S, "hints", {self.phone: {"name": "Sams iPad", "source": "DHCP", "detail": ""}}):
+            self.assertIn("%s (Sam's tablet) asked" % OLD, self.line())
+
+    def test_a_device_with_no_name_at_all_is_shown_by_its_address_alone(self):
+        self.assertIn("%s asked for example.org" % OLD, self.line())
+
+    def answer(self, records, code=0):
+        """A forwarder whose answer carries this many records, none of them an address."""
+        def forward(data, *more):
+            record = b"\xc0\x0c\x00\x41\x00\x01" + struct.pack(">IH", 300, 3) + b"\x00\x01\x00"
+            return data[:2] + bytes([0x81, 0x80 | code]) + struct.pack(">HHHH", 1, records, 0, 0) + data[12:] + record * records
+        return forward
+
+    def test_an_answer_that_is_not_about_addresses_says_how_many_records_it_has(self):
+        self.assertIn("(HTTPS): answered with 2 records", self.line(65, self.answer(2)))
+
+    def test_one_record_is_not_called_records(self):
+        self.assertIn("(HTTPS): answered with 1 record (", self.line(65, self.answer(1)))
+
+    def test_an_empty_answer_to_such_a_question_says_there_is_none(self):
+        self.assertIn("(HTTPS): answered that there is none", self.line(65, self.answer(0)))
+
+    def test_an_empty_answer_to_a_question_about_addresses_still_says_no_addresses(self):
+        self.assertIn("(A): answered with no addresses", self.line(1, self.answer(0)))
+
+    def test_a_name_that_does_not_exist_is_still_said_plainly(self):
+        self.assertIn('(HTTPS): answered "no such name"', self.line(65, self.answer(0, code=3)))
+
+
+if __name__ == "__main__":
+    unittest.main()
