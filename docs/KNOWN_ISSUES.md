@@ -175,8 +175,10 @@ Names heard are now saved against the device, a Sonos speaker gives its room, a 
 
 - **Tried on a Mac against one real household, not on a Pi.** From a Mac on Wi-Fi, three real Sonos speakers were read as "Office 2", "Dining room" and "Kitchen" with their models, and the table of lookups was checked against that household's history (Ring, Echo, Sky, Nintendo, Xbox, Steam, Govee, GivEnergy, Home Connect, TP-Link). The saving, the restart and the two-connection sending have only been run in the tests. Manual steps 103 to 107.
 - **Sending by both connections is untried on a Pi.** The call is sent once with each of the Pi's addresses chosen as the way out. On a Pi whose system drops packets that arrive by a different connection from the one it would answer by (strict reverse-path filtering), answers to the Wi-Fi call could be dropped; Raspberry Pi OS does not set that by default. Sonos speakers are read either way, because they are asked directly.
-- **A guess from lookups can be wrong.** It is worded "Probably ...", needs a tenth of the device's lookups, and gives way to anything the device reported about itself, but a computer used only for one maker's games or apps will be described as that maker's device. The owner's own name always wins, and the guess is never used as a name.
+- **A guess from lookups can be wrong.** It is worded "Probably ...", needs its share of the device's lookups (a tenth for a telling line; a third when there are fewer than thirty to go on), gives way to anything the device reported about itself and to Apple's, Windows' or Android's own names when there are more of those, and is withdrawn when a later reading no longer finds it. But a device that looks up little besides one maker's names (a tablet used only for that maker's app, with its own system's lookups going elsewhere) will be described as that maker's device until its lookups say otherwise. The owner's own name always wins, and the guess is never used as a name.
 - **The table of names is one household's.** `LOOKUP_SIGNS` covers the devices seen in one UK home plus well-known ones. A device whose maker is not in it gets no guess. Each new line needs a name only that kind of device looks up.
+- **A device behind a Wi-Fi range extender keeps a found name for six hours only,** as every device did before: the extender's hardware address stands for all of them, so nothing can be kept against it. In the minutes before an extender is recognised (three looks), a name heard from one device behind it can show on another; it is dropped as soon as the extender is known.
+- **An older device card for this computer's other address may remain.** If a device was made at the Pi's Wi-Fi address before this version (it could be, from old history), it no longer decides any lookup's rules and its history shows on this computer's card, but a name or rules the owner gave it stay in the database, unused.
 - **A name is kept until its source says something different.** A device handed on with its hardware address unchanged (a second-hand TV) shows its old name until it next says a new one. A phone using a private Wi-Fi address is a new device when that address changes, as before.
 - **Suggestions from before this change are not carried over.** The first start after updating has no saved names; they are heard again as devices rejoin or answer, and from then on they stay.
 
@@ -466,6 +468,26 @@ Watching a real household through the full log: 68 devices, 35 with no name, thr
 | **Bonjour and UPnP calls went out by one connection only**, so devices on the other side of the router from it never heard them. | Sent by every connection this computer has to the home network (`Namer._to_group()`). |
 | **This computer was listed as other devices**: its Wi-Fi address while it was on a cable, and an address it used to have, each as a device named after the Pi. | Every address it has is this computer (`S.own_addresses`); its old scan rows are not listed and the next scan deletes them. |
 | **The full log showed a device with a found name by its address alone**, and read "answered with no addresses" for a complete answer to an HTTPS-record question. | It names a device as the dashboard does, and says how many records such an answer had. |
+
+### Found by review before it reached a Pi: the names change (16 December)
+
+Four independent reviewers read the change above, each followed by a checker who tried to disprove the findings. Nineteen stood.
+
+| Problem | What was done |
+| --- | --- |
+| **Devices behind a range extender were given each other's names**, saved afresh at every round: names were kept against a hardware address that stands for all of them. | A hardware address that is shared (`S.shared_macs`), at two addresses at once (`S.hw_unsettled`) or at more than one address in the round is never kept against (`Namer._keep()`, `shared`); what was kept before is dropped (`forget_shared_names()`). |
+| **This computer's second address was still held to household rules** when a device had been made there before, so the kill switch or the new-device group could block the Pi's own lookups. | Both address maps give every own address to this computer, last (`rebuild_address_map()`, `rebuild_rule_map()`); its card is never made a device; the maps are rebuilt when the set changes. |
+| **Forgetting a device's history could leave the guess from its lookups for good**: forgotten first, rows deleted after, and a name round in between saved it again. Clearing by address never forgot it; a separated hardware address kept it. | Forgotten again when the rows are gone; nothing read during a clear (`S.clears_running`, `S.clears_done`); by address too; left behind on Separate. |
+| **A guess from lookups was never withdrawn**, and two lookups among a handful could set it. | A third of the lookups below thirty (`SMALL_SAMPLE`); withdrawn when a fuller reading no longer finds it; dropped after 30 days unsupported. |
+| **A phone or computer using a maker's app could be called the maker's device**, and a newspaper with "time" in its name was taken for a clock lookup. | A telling line gives way to a broad one with more lookups (`SITS_BESIDE` for the exceptions); bare public websites removed; `keeps_time()` matches whole words. |
+| **A saved row with nothing in it stopped the program starting.** | Left out; no fault giving names back can stop a start. |
+| **A name that could not be saved was not tried again for a day.** | Handed over again at the next round (`Namer._pass_on()`); `save_heard()` passes the fault back and the log says so once. |
+| **A merged device that was away showed its oldest name.** | The hardware address heard from most recently gives the name (`hints_by_device()`). |
+| **An address nothing had been seen at kept the old device's name without limit.** | Forgotten after six hours unseen (`slot["seen"]`). |
+| **A description was reused by web address alone**, so a speaker taking another's address got the other's room. | Reused only for the hardware address it was downloaded from. |
+| **On macOS this computer's old row was neither hidden nor deleted.** | Known by the hardware address the scan found at its present address (`own_scan_mac()`). |
+| **On a database not yet moved, history under this computer's second address listed it as a device.** | Counted on this computer's own entry. |
+| **Tests that would pass whatever the code did**, manual steps that named a control that does not exist, and docs that no longer matched. | Tests serve a good description in bad pieces and one over the size limit; steps 104 and 105 reworded; the docs corrected. |
 
 ### Found in a real household: a Pi on cable and Wi-Fi at once (14 December)
 

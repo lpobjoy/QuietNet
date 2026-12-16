@@ -390,6 +390,7 @@ class Upnp(unittest.TestCase):
 class DescriptionServer(BaseHTTPRequestHandler):
     """A stand-in for a device's UPnP description, on 127.0.0.1. What it sends depends on the path."""
     GOOD = b"<root><device><friendlyName>Den TV</friendlyName><manufacturer>Samsung</manufacturer></device></root>"
+    HUGE = GOOD[:-16] + b"<x>" + b"x" * (names.MAX_DESCRIPTION + 10) + b"</x>" + GOOD[-16:]
 
     def log_message(self, *a):
         """Keep the test output quiet."""
@@ -416,7 +417,14 @@ class DescriptionServer(BaseHTTPRequestHandler):
         pieces = {"/chunked": b"3e\r\n" + self.GOOD[:62] + b"\r\n" + b"%x; note=1\r\n" % len(self.GOOD[62:])
                   + self.GOOD[62:] + b"\r\n0\r\n\r\n",
                   "/chunked-short": b"ffff\r\n<root>\r\n0\r\n\r\n", "/chunked-unended": b"5\r\n<root\r\n",
-                  "/chunked-nonsense": b"zz\r\n<root/>\r\n0\r\n\r\n"}.get(self.path)
+                  "/chunked-nonsense": b"zz\r\n<root/>\r\n0\r\n\r\n",
+                  # A good description, laid out wrongly in one way each: no closing piece, a
+                  # length one too long, no line break after a piece.
+                  "/chunked-cut": b"%x\r\n" % len(self.GOOD) + self.GOOD + b"\r\n",
+                  "/chunked-long": b"%x\r\n" % (len(self.GOOD) + 1) + self.GOOD + b"\r\n0\r\n\r\n",
+                  "/chunked-nobreak": b"%x\r\n" % len(self.GOOD) + self.GOOD + b"0\r\n\r\n",
+                  # ... and laid out properly, but bigger than a description may be.
+                  "/chunked-huge": b"%x\r\n" % len(self.HUGE) + self.HUGE + b"\r\n0\r\n\r\n"}.get(self.path)
         if pieces or self.path == "/chunked-open" or self.path == "/gzip":
             coding = b"gzip" if self.path == "/gzip" else b"chunked"
             self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: " + coding + b"\r\n\r\n" + (pieces or b""))
@@ -494,6 +502,15 @@ class FetchingDescriptions(unittest.TestCase):
     def test_pieces_that_are_not_laid_out_properly_are_refused(self):
         for path in ("/chunked-short", "/chunked-unended", "/chunked-nonsense"):
             self.assertIsNone(self.fetch(path, timeout=0.5), path)
+
+    def test_a_good_description_in_badly_laid_out_pieces_is_refused(self):
+        self.assertEqual(names.parse_description(DescriptionServer.GOOD)["name"], "Den TV")
+        for path in ("/chunked-cut", "/chunked-long", "/chunked-nobreak"):
+            self.assertIsNone(self.fetch(path), path)
+
+    def test_an_answer_in_pieces_bigger_than_a_description_may_be_is_refused(self):
+        self.assertEqual(names.parse_description(DescriptionServer.HUGE)["name"], "Den TV")
+        self.assertIsNone(self.fetch("/chunked-huge"))
 
     def test_an_answer_packed_any_other_way_is_refused(self):
         self.assertIsNone(self.fetch("/gzip", timeout=0.5))
@@ -672,6 +689,47 @@ class WhatLookupsSay(unittest.TestCase):
     def test_of_two_telling_lines_the_one_with_more_lookups_wins(self):
         kind = names.kind_from_lookups({"a3-eu.oneisallpet.com": 5, "h3-eu.iot-dns.com": 4})
         self.assertEqual(kind["kind"], "Probably a pet gadget (Oneisall)")
+
+    def test_two_lookups_among_a_handful_say_nothing_yet(self):
+        counts = {"site%d.example.org" % n: 1 for n in range(15)}
+        counts["app.ring.com"] = 2
+        self.assertIsNone(names.kind_from_lookups(counts))
+
+    def test_a_quiet_gadget_with_few_lookups_is_still_read(self):
+        kind = names.kind_from_lookups({"device.govee.com": 6, "pool.ntp.org": 24})
+        self.assertEqual(kind["kind"], "Probably a Govee light")
+
+    def test_a_tablet_whose_owner_uses_a_consoles_app_stays_an_apple_device(self):
+        kind = names.kind_from_lookups({"cc.prod.gaikai.playstation.net": 100, "gateway.icloud.com": 800, "example.org": 100})
+        self.assertEqual(kind, {"kind": "Probably an Apple device", "broad": True})
+
+    def test_a_windows_computer_with_the_xbox_app_is_not_called_an_xbox(self):
+        kind = names.kind_from_lookups({"title.mgt.xboxlive.com": 80, "www.msftconnecttest.com": 200, "example.org": 500})
+        self.assertEqual(kind, {"kind": "Probably a Windows computer", "broad": True})
+
+    def test_an_xbox_that_looks_up_a_few_of_windows_own_names_is_still_an_xbox(self):
+        kind = names.kind_from_lookups({"title.mgt.xboxlive.com": 18, "dns.msftncsi.com": 4, "example.org": 8})
+        self.assertEqual(kind["kind"], "Probably an Xbox")
+
+    def test_a_makers_public_website_is_not_a_sign_of_its_device(self):
+        visits = {"www.nintendo.com": 40, "www.playstation.com": 40, "www.xbox.com": 40, "mail.comcast.net": 40}
+        self.assertIsNone(names.kind_from_lookups(visits))
+
+    def test_only_names_that_set_the_clock_count_as_clock_names(self):
+        for host in ("time.apple.com", "time-ios.apple.com", "time1.google.com", "ntp.ubuntu.com", "2.pool.ntp.org",
+                     "0.uk.pool.ntp.org", "time.nist.gov", "time-a-g.nist.gov", "sntp.example.org", "time.akamai.com"):
+            self.assertTrue(names.keeps_time(host), host)
+        for host in ("timesofindia.indiatimes.com", "facetime.apple.com", "timeanddate.com", "www.timeanddate.com",
+                     "www.nist.gov", "realtime.ably.io", "showtime.com", "timeline.example.org", "uptime.example.org"):
+            self.assertFalse(names.keeps_time(host), host)
+
+    def test_a_news_site_with_time_in_its_name_is_counted_like_any_other(self):
+        counts = {"timesofindia.indiatimes.com": 60, "store.steampowered.com": 3, "www.bbc.co.uk": 20}
+        self.assertIsNone(names.kind_from_lookups(counts))
+        self.assertEqual(names.lookups_counted(counts), 83)
+
+    def test_lookups_that_set_the_clock_are_not_counted(self):
+        self.assertEqual(names.lookups_counted({"pool.ntp.org": 24, "time.apple.com": 9, "Device.Govee.com.": 6}), 6)
 
     def test_every_line_is_a_guess_short_enough_to_show(self):
         for words, least, broad, domains in names.LOOKUP_SIGNS:
@@ -955,6 +1013,72 @@ class KeptNames(unittest.TestCase):
         self.namer._keep({PC: TV_MAC}, {})
         self.assertEqual(self.namer.suggestions()[PC]["name"], "Den")
 
+    def test_two_addresses_under_one_hardware_address_do_not_share_a_name(self):
+        self.namer._keep({TV: TV_MAC, PC: TV_MAC}, {"dhcp": {TV: {"name": "Den"}}})
+        self.assertEqual(sorted(self.namer.suggestions()), [TV])
+        self.assertEqual((self.heard, dict(self.namer.kept)), ([], {}))
+
+    def shared_namer(self):
+        """A name finder told that every hardware address stands for several devices."""
+        return names.Namer(make_socket=FakeSocket, connect=mock.Mock(), domain_file="/nonexistent/resolv.conf",
+                           packet_capture=False, on_heard=lambda *said: self.heard.append(said), shared=lambda mac: True)
+
+    def test_what_is_heard_behind_a_range_extender_is_remembered_by_address_only(self):
+        namer = self.shared_namer()
+        namer._keep({TV: TV_MAC}, {"dhcp": {TV: {"name": "Den"}}})
+        namer._keep({PC: TV_MAC}, {})
+        self.assertEqual({ip: hint["name"] for ip, hint in namer.suggestions().items()}, {TV: "Den"})
+        self.assertEqual((self.heard, dict(namer.kept)), ([], {}))
+
+    def test_what_was_kept_before_it_was_known_to_be_an_extender_is_not_used(self):
+        namer = self.shared_namer()
+        namer.recall([(TV_MAC, "dhcp", 1000.0, {"name": "Den"})])
+        namer._keep({PC: TV_MAC}, {})
+        self.assertEqual((namer.suggestions(), namer.kept_suggestions()), ({}, {}))
+
+    def test_nothing_told_about_a_range_extender_is_kept(self):
+        namer = self.shared_namer()
+        namer.tell(TV_MAC, "lookups", {"kind": "Probably a Ring camera or doorbell", "broad": False})
+        self.assertEqual((self.heard, dict(namer.kept)), ([], {}))
+
+    def test_a_fault_in_the_question_about_sharing_counts_as_not_shared(self):
+        namer = names.Namer(make_socket=FakeSocket, connect=mock.Mock(), domain_file="/nonexistent/resolv.conf",
+                            packet_capture=False, shared=mock.Mock(side_effect=KeyError("gone")))
+        namer._keep({TV: TV_MAC}, {"dhcp": {TV: {"name": "Den"}}})
+        self.assertIn(TV_MAC, namer.kept)
+
+    def test_an_address_nothing_has_been_seen_at_for_a_while_is_forgotten(self):
+        self.hear()
+        self.namer.cache[TV]["seen"] -= names.KEEP_SECONDS + 1
+        self.assertEqual(self.namer.suggestions(), {})
+        self.namer._keep({PC: PHONE_MAC}, {})
+        self.assertNotIn(TV, self.namer.cache)
+        self.assertEqual(self.namer.kept_suggestions()[TV_MAC]["name"], "Den")
+
+    def test_a_device_still_on_the_network_keeps_its_address(self):
+        self.hear()
+        self.age()
+        self.namer.cache[TV]["seen"] -= names.KEEP_SECONDS + 1
+        self.namer._keep({TV: TV_MAC}, {})
+        self.assertEqual(self.namer.suggestions()[TV]["name"], "Den")
+
+    def test_a_save_that_fails_is_handed_over_again_at_the_next_round(self):
+        tries = []
+
+        def failing_once(*said):
+            tries.append(said[:3])
+            if len(tries) == 1:
+                raise OSError("disk full")
+        self.namer.on_heard = failing_once
+        for _ in range(3):
+            self.hear()
+        self.assertEqual(tries, [(TV_MAC, "dhcp", {"name": "Den"})] * 2)
+
+    def test_it_can_be_asked_whether_anything_is_kept_for_a_device(self):
+        self.hear()
+        self.assertTrue(self.namer.has(TV_MAC) and self.namer.has(TV_MAC, "dhcp"))
+        self.assertFalse(self.namer.has(TV_MAC, "lookups") or self.namer.has(PHONE_MAC))
+
     def test_what_is_newly_heard_is_passed_on_to_be_saved(self):
         self.hear()
         self.assertEqual([said[:3] for said in self.heard], [(TV_MAC, "dhcp", {"name": "Den"})])
@@ -1119,6 +1243,20 @@ class EveryConnection(unittest.TestCase):
         fetched, found = self.fetches(namer, {TV: TV_MAC, PHONE: PHONE_MAC})
         self.assertEqual(fetched, [("http://192.168.1.60:1400/xml/device_description.xml", TV)])
         self.assertEqual(found, {TV: {"room": "Kitchen"}})
+
+    def test_a_description_is_read_once_and_reused_for_the_same_device(self):
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [1400]}
+        self.assertEqual(len(self.fetches(namer, {TV: TV_MAC})[0]), 1)
+        fetched, found = self.fetches(namer, {TV: TV_MAC})
+        self.assertEqual((fetched, found), ([], {TV: {"room": "Kitchen"}}))
+
+    def test_a_description_is_not_reused_for_another_device_at_the_address(self):
+        namer = self.namer(None)
+        namer.probed[TV] = {"when": time.monotonic(), "mac": TV_MAC, "open": [1400]}
+        self.fetches(namer, {TV: TV_MAC})
+        namer.probed[TV] = {"when": time.monotonic(), "mac": PHONE_MAC, "open": [1400]}
+        self.assertEqual(len(self.fetches(namer, {TV: PHONE_MAC})[0]), 1)
 
     def test_a_device_that_answered_the_call_is_asked_only_where_it_said(self):
         loc = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.60:1400/other.xml\r\n\r\n"

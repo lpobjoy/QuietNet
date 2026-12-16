@@ -129,6 +129,8 @@ class Base(unittest.TestCase):
         server.S.own_addresses, server.S.kind_due = set(), {}
         with server.NAMER.lock:
             server.NAMER.cache.clear()
+            server.NAMER.kept.clear()
+        server.S.clears_running, server.S.clears_done, server.S.names_unsaved = 0, 0, False
         # No home router, and never look one up: the routing table is the real machine's.
         server.S.router, server.S.router_checked = "", float("inf")
         # No IPv6 view of the real machine: nothing matched, no home range, no own addresses.

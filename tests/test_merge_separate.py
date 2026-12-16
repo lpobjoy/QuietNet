@@ -1273,6 +1273,17 @@ class WithoutALookStraightAfter(TwoDevices):
         self.assertFalse(blocked_for(AT_WIFI))
         self.assertTrue(blocked_for(AT_CABLE))
 
+    def test_a_separated_hardware_address_does_not_keep_what_the_lookups_said(self):
+        merged = self.merge(self.cable, self.wifi)
+        guess = {"kind": "Probably a Ring camera or doorbell", "broad": False}
+        for mac in (CABLE, WIFI):
+            server.NAMER.tell(mac, "lookups", guess)
+        server.NAMER.tell(WIFI, "dhcp", {"name": "Den"})
+        _, preview = server.separate_preview(merged, WIFI)
+        server.separate_by_hand(merged, WIFI, "none", preview["marker"])
+        self.assertEqual(sorted(server.sql("SELECT mac, source FROM device_names")), sorted([(CABLE, "lookups"), (WIFI, "dhcp")]))
+        self.assertFalse(server.NAMER.has(WIFI, "lookups"))
+
     def test_ipv6_addresses_follow_the_separated_hardware_address(self):
         merged = self.merge(self.cable, self.wifi)
         self.look6({V6_A: stale(WIFI)})

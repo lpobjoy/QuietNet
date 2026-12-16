@@ -110,20 +110,21 @@ DESCRIPTION_AT = ((1400, "/xml/device_description.xml"),)
 
 # What the names a device looks up suggest it is: (what to say, the least share of its lookups,
 # whether it is only a broad guess, the names). A name counts with everything beneath it. A
-# telling line names something only that kind of device looks up, and needs a tenth of the
-# device's lookups, so that a phone with the doorbell's app on it is not called a doorbell. A
-# broad line says only whose system the device runs. Every one is worded as a guess. Checked
-# against a real household on 16 December 2026 (Ring, Echo, Sky, Nintendo, Xbox, Steam, Govee,
-# GivEnergy, Home Connect, TP-Link, Oneisall, Apple).
+# telling line names a maker's own names, which its devices ask for all day. The maker's phone
+# app and website use some of them too, so three things stand between a phone or a computer and
+# the wrong words: a telling line needs a tenth of the device's lookups; with few lookups to go on
+# it needs a third (SMALL_SAMPLE); and it gives way when a broad line has more lookups than it
+# (see kind_from_lookups). A broad line says only whose system the device runs. Every one is
+# worded as a guess. Checked against every device of a real household on 16 December 2026 (Ring,
+# Echo, Sky, Nintendo, Xbox, Steam, Sonos, Hue, Govee, GivEnergy, Home Connect, TP-Link, Oneisall,
+# HP, Apple): no phone, tablet or computer there was given a telling line.
 LOOKUP_SIGNS = (
     ("Probably a Ring camera or doorbell", 0.10, False, ("ring.com", "ring.amazon.dev", "ring.devices.a2z.com")),
     ("Probably an Amazon Echo", 0.10, False, ("acsechocaptiveportal.com", "amazonalexa.com")),
-    ("Probably a Sky box or Sky TV", 0.10, False, ("xcal.tv", "comcast.net", "comcast.com")),
-    ("Probably a Nintendo console", 0.10, False,
-     ("nintendo.net", "nintendo.com", "nintendowifi.net", "nintendoswitch.com")),
-    ("Probably an Xbox", 0.10, False, ("xboxlive.com", "xbox.com", "gamepass.com")),
-    ("Probably a PlayStation", 0.10, False,
-     ("playstation.net", "playstation.com", "sonyentertainmentnetwork.com")),
+    ("Probably a Sky box or Sky TV", 0.10, False, ("xcal.tv",)),
+    ("Probably a Nintendo console", 0.10, False, ("nintendo.net", "nintendowifi.net")),
+    ("Probably an Xbox", 0.10, False, ("xboxlive.com", "gamepass.com")),
+    ("Probably a PlayStation", 0.10, False, ("playstation.net", "sonyentertainmentnetwork.com")),
     ("Probably a computer with Steam games on it", 0.10, False,
      ("steampowered.com", "steamserver.net", "steamcontent.com", "steamstatic.com")),
     ("Probably a Sonos speaker", 0.10, False, ("sonos.com",)),
@@ -156,9 +157,20 @@ LOOKUP_SIGNS = (
 )
 SIGN_OF_NAME = {name: n for n, sign in enumerate(LOOKUP_SIGNS) for name in sign[3]}
 SIGN_LEAST_LOOKUPS = 2       # the fewest matching lookups that say anything at all
+SMALL_SAMPLE = 30            # with fewer lookups than this to go on (a device just joined, a quiet gadget) ...
+SMALL_SAMPLE_SHARE = 1 / 3   # ... a line needs this share of them, whatever its own least share
+# A telling line gives way when a broad line has more lookups than it: an iPad whose owner plays
+# on a console's phone app is an Apple device, and a Windows computer with the Xbox app is a
+# Windows computer. These telling lines are the exceptions, each with the broad lines it may sit
+# beside: a computer with Steam on it is a Windows computer as well.
+SITS_BESIDE = {"Probably a computer with Steam games on it": ("Probably a Windows computer",)}
 # Names every kind of device asks for to set its clock. They say nothing about what it is, and on
-# a quiet gadget they would drown out the two or three lookups that do.
-CLOCK_NAMES = ("ntp.org", "nist.gov")
+# a quiet gadget they would drown out the two or three lookups that do. A name counts as one when
+# it is under one of these, or its first part is one of CLOCK_WORDS alone or followed by a digit
+# or a dash (time.apple.com, time-ios.apple.com, ntp1.example.com): never merely because it
+# starts with the word (timesofindia, timeline, facetime).
+CLOCK_NAMES = ("ntp.org",)
+CLOCK_WORDS = re.compile(r"(time|ntp|sntp)([-0-9].*)?")
 
 TELLTALE_PORTS = tuple(sorted({port for _, ports, _ in TELLTALE for port in ports}))
 PORT_SECONDS = 0.7           # how long one port is given to answer
@@ -788,9 +800,9 @@ def kind_from_ports(open_ports):
 
 
 def keeps_time(host):
-    """Is this a name devices look up only to set their clocks (pool.ntp.org, time.apple.com)?"""
-    first = host.split(".")[0]
-    return (first.startswith(("time", "ntp")) or first.endswith(("ntp", "time"))
+    """Is this a name devices look up only to set their clocks (pool.ntp.org, time.apple.com)?
+    See CLOCK_NAMES for what counts."""
+    return (CLOCK_WORDS.fullmatch(host.split(".")[0]) is not None
             or any(host == name or host.endswith("." + name) for name in CLOCK_NAMES))
 
 
@@ -805,6 +817,13 @@ def sign_of(host):
     return None
 
 
+def lookups_counted(counts):
+    """How many of a device's lookups ({name: how many times}) count towards what it is: all but
+    those that only set its clock."""
+    hosts = ((str(host).lower().rstrip("."), n) for host, n in counts.items())
+    return sum(n for host, n in hosts if host and not keeps_time(host))
+
+
 def kind_from_lookups(counts):
     """What a device probably is, going by the names it looked up: `counts` is {name: how many
     times}. Returns {"kind": the words, "broad": whether it is only a broad guess}, or None when
@@ -812,7 +831,12 @@ def kind_from_lookups(counts):
 
     A line of LOOKUP_SIGNS counts when at least SIGN_LEAST_LOOKUPS of the lookups, and the line's
     own share of them, were for its names; lookups that only set the clock are left out of the
-    sum. Of several, a telling line beats a broad one, then the one with the most lookups wins."""
+    sum. With fewer than SMALL_SAMPLE lookups in the sum the share needed is at least
+    SMALL_SAMPLE_SHARE: two lookups out of seventeen by a phone that has just joined say nothing,
+    where three out of three by an inverter say a good deal. A telling line does not count when a
+    broad line has more lookups than it, unless it may sit beside that one (SITS_BESIDE): the
+    device is then a phone or a computer that uses the maker's app. Of the lines that count, a
+    telling one beats a broad one, then the one with the most lookups wins."""
     total, seen = 0, collections.Counter()
     for host, n in counts.items():
         host = str(host).lower().rstrip(".")
@@ -823,12 +847,18 @@ def kind_from_lookups(counts):
         if index is not None:
             seen[index] += n
     best = None
+    broad_lines = [(LOOKUP_SIGNS[index][0], n) for index, n in seen.items() if LOOKUP_SIGNS[index][2]]
     for index, n in seen.items():
         words, least, broad, _ = LOOKUP_SIGNS[index]
-        if n >= SIGN_LEAST_LOOKUPS and n >= least * total:
-            rank = (not broad, n, -index)
-            if best is None or rank > best[0]:
-                best = (rank, words, broad)
+        if total < SMALL_SAMPLE:
+            least = max(least, SMALL_SAMPLE_SHARE)
+        if n < SIGN_LEAST_LOOKUPS or n < least * total:
+            continue
+        if not broad and any(m > n and other not in SITS_BESIDE.get(words, ()) for other, m in broad_lines):
+            continue
+        rank = (not broad, n, -index)
+        if best is None or rank > best[0]:
+            best = (rank, words, broad)
     return {"kind": best[1], "broad": best[2]} if best else None
 
 
@@ -954,14 +984,16 @@ class Namer:
     phone answers only when awake, so a name heard once has to last. Each thing newly heard is
     passed to `on_heard`, which server.py saves, and recall() puts the saved ones back at start-up,
     so a restart forgets nothing. A device whose hardware address is not known is remembered by
-    its address alone, for KEEP_SECONDS. The two listeners (start_listeners) add what devices
-    announce in between.
+    its address alone, for KEEP_SECONDS, and so is one whose hardware address stands for several
+    devices (`shared`: a Wi-Fi range extender shows every device behind it under its own hardware
+    address, and what one of them said must never be kept as another's). The two listeners
+    (start_listeners) add what devices announce in between.
 
     The network is reached only through make_socket and connect, which the tests replace."""
 
     def __init__(self, reverse=None, make_socket=socket.socket, connect=socket.create_connection,
                  domain_file="/etc/resolv.conf", packet_capture=None, on_address=None,
-                 on_heard=None, local_addresses=None):
+                 on_heard=None, local_addresses=None, shared=None):
         """`reverse` is the reverse-lookup function (ip -> name or ''), supplied by server.py.
         `packet_capture` says whether the DHCP listener reads packets without holding port 67
         (see open_dhcp_listener); by default it does wherever the system offers it (Linux).
@@ -970,11 +1002,14 @@ class Namer:
         once when an address changes hands. `on_heard(hardware address, source, what it said,
         when)` is called, if given, for each thing newly heard about a device, so it can be saved.
         `local_addresses()` gives this computer's own addresses on the home network, one for each
-        connection it has to it (see _to_group); with none given, calls go out by one connection."""
+        connection it has to it (see _to_group); with none given, calls go out by one connection.
+        `shared(hardware address)` says whether that hardware address stands for more than one
+        device (a range extender's, or one at two addresses at once); server.py supplies it."""
         self.reverse = reverse
         self.on_address = on_address
         self.on_heard = on_heard
         self.local_addresses = local_addresses
+        self.shared = shared
         self.kept = collections.OrderedDict()            # hardware address -> {source key: (time heard, entry)}
         self.packet_capture = hasattr(socket, "AF_PACKET") if packet_capture is None else packet_capture
         self.make_socket = make_socket
@@ -983,8 +1018,8 @@ class Namer:
         self.lock = threading.Lock()
         self.heard_dhcp = collections.OrderedDict()      # hardware address -> what it said when joining
         self.heard_mdns = collections.OrderedDict()      # ip -> {"when", "mac", "said"}: its Bonjour announcement
-        self.descriptions = collections.OrderedDict()    # UPnP description address -> (when, what it said)
-        self.cache = collections.OrderedDict()           # ip -> {"mac", "by": {source key: (when, entry)}}
+        self.descriptions = collections.OrderedDict()    # UPnP description address -> (when, what it said, whose)
+        self.cache = collections.OrderedDict()           # ip -> {"mac", "seen", "apart", "by": {source key: (when, entry)}}
         self.probed = collections.OrderedDict()          # ip -> {"when", "mac", "open"}: the ports it answered on
         self.busy = {}                                   # source key -> its thread from the last round
         self.listening = {}                              # listener name -> True if it is running
@@ -1028,28 +1063,46 @@ class Namer:
     def _keep(self, devices, results):
         """Store what each source found this round against each device, and forget entries older
         than KEEP_SECONDS and devices whose hardware address has changed. What was found for a
-        device whose hardware address is known is also kept against that (self.kept), for good."""
+        device whose hardware address is known, and its own, is also kept against that (self.kept),
+        for good. An address nothing has been seen at for KEEP_SECONDS is forgotten altogether, so
+        a device given it later starts with nothing."""
         now = time.monotonic()
         news = []
+        at = collections.Counter(mac for mac in devices.values() if mac)
         with self.lock:
             for ip, mac in devices.items():
                 slot = self.cache.get(ip)
                 if slot is None or (mac and slot["mac"] and slot["mac"] != mac):
                     slot = {"mac": mac, "by": {}}
                 slot["mac"] = mac or slot["mac"]
+                # `apart`: its hardware address stands for several devices (it is at more than one
+                # address in this very round, or the caller says so), so this address is
+                # remembered on its own, as if no hardware address were known.
+                slot["seen"], slot["apart"] = now, at[slot["mac"]] > 1 or self._shared(slot["mac"])
                 for key, found in results.items():
                     entry = dict(found.get(ip) or {})
                     when = entry.pop("_when", now)       # when it was heard, if not just now
                     old = slot["by"].get(key)
                     if entry and (old is None or old[0] <= when):
                         slot["by"][key] = (when, entry)
-                        if mac:
+                        if mac and not slot["apart"]:
                             news += self._hold(mac, key, entry)
                 slot["by"] = {k: v for k, v in slot["by"].items() if now - v[0] < KEEP_SECONDS}
                 remember(self.cache, ip, slot)
-            for ip in [ip for ip, slot in self.cache.items() if not slot["by"] and ip not in devices]:
+            for ip in [ip for ip, slot in self.cache.items() if ip not in devices
+                       and (not slot["by"] or now - slot.get("seen", now) >= KEEP_SECONDS)]:
                 del self.cache[ip]
         self._pass_on(news)
+
+    def _shared(self, mac):
+        """Does this hardware address stand for more than one device, as far as the caller knows
+        (see `shared` in __init__)? False for none, and when nobody can say."""
+        if not mac or self.shared is None:
+            return False
+        try:
+            return bool(self.shared(mac))
+        except Exception:
+            return False
 
     def _hold(self, mac, key, entry):
         """Keep what one source said about the device with this hardware address, in place of
@@ -1065,21 +1118,32 @@ class Namer:
         return [(mac, key, dict(entry), wall)] if fresh else []
 
     def _pass_on(self, news):
-        """Hand each thing newly heard to on_heard. A fault there is the saving's, never the round's."""
+        """Hand each thing newly heard to on_heard. A fault there is the saving's, never the
+        round's; but what could not be handed over is marked as not passed on yet, so the next
+        round tries again, where it would otherwise wait HEARD_AGAIN and be lost at a restart."""
         for mac, key, entry, wall in news if self.on_heard is not None else ():
             try:
                 self.on_heard(mac, key, entry, wall)
             except Exception:
-                pass
+                with self.lock:
+                    mine = self.kept.get(mac) or {}
+                    if mine.get(key) == (wall, entry):   # still the one that was not saved
+                        mine[key] = (0, entry)
 
     def tell(self, mac, key, entry):
         """Take something learnt elsewhere about the device with this hardware address (server.py
         works out what a device is from its lookups), as if a source had said it."""
-        if not mac or not entry:
+        if not mac or not entry or self._shared(mac):
             return
         with self.lock:
             news = self._hold(mac, key, entry)
         self._pass_on(news)
+
+    def has(self, mac, key=None):
+        """Is anything kept for the device with this hardware address (from this source, if given)?"""
+        with self.lock:
+            mine = self.kept.get(mac)
+            return bool(mine) and (key is None or key in mine)
 
     def recall(self, rows):
         """Start again from what was saved: `rows` are (hardware address, source key, when heard,
@@ -1107,14 +1171,18 @@ class Namer:
 
     def suggestions(self):
         """The current suggestion for every remembered address that has a name or a detail. For a
-        device whose hardware address is known, everything kept against it counts, however long
-        ago it was heard."""
+        device whose hardware address is known, and its own, everything kept against it counts,
+        however long ago it was heard. An address nothing has been seen at for KEEP_SECONDS has
+        none: the device that was there is suggested by its hardware address (kept_suggestions)."""
         domain = home_domain(self.domain_file)
         now = time.monotonic()
         out = {}
         with self.lock:
             for ip, slot in self.cache.items():
-                by = {k: entry for k, (_, entry) in (self.kept.get(slot["mac"]) or {}).items()}
+                if now - slot.get("seen", now) >= KEEP_SECONDS:
+                    continue
+                kept = {} if slot.get("apart") else self.kept.get(slot["mac"]) or {}
+                by = {k: entry for k, (_, entry) in kept.items()}
                 by.update((k, entry) for k, (when, entry) in slot["by"].items() if now - when < KEEP_SECONDS)
                 hint = choose(by, domain)
                 if hint["name"] or hint["detail"]:
@@ -1123,12 +1191,15 @@ class Namer:
 
     def kept_suggestions(self):
         """The suggestion for every device there is anything kept about, by hardware address:
-        {hardware address: {"name", "source", "detail"}}. This is what lets a device that is
-        switched off, or has not been asked yet since a restart, still be shown by its name."""
+        {hardware address: {"name", "source", "detail"}}, the longest unheard first. This is what
+        lets a device that is switched off, or has not been asked yet since a restart, still be
+        shown by its name. A hardware address that stands for several devices has none."""
         domain = home_domain(self.domain_file)
         out = {}
         with self.lock:
             for mac, mine in self.kept.items():
+                if self._shared(mac):
+                    continue
                 hint = choose({k: entry for k, (_, entry) in mine.items()}, domain)
                 if hint["name"] or hint["detail"]:
                     out[mac] = hint
@@ -1226,8 +1297,9 @@ class Namer:
 
     def _announced(self, devices, found):
         """What the Bonjour listener heard from each device in `devices` ({ip: hardware address}),
-        as {ip: entry}, for the devices `found` has nothing on. An announcement is used only while
-        it is younger than KEEP_SECONDS, and only for the device that made it: it is tied to the
+        as {ip: entry}, for the devices `found` has nothing on. An announcement is taken up only
+        while it is younger than KEEP_SECONDS (once taken up for a device whose hardware address
+        is known, it is kept like any other name), and only for the device that made it: it is tied to the
         hardware address that had the address when it was heard (or, if that wasn't known yet, in
         the first round after), and dropped once a different device has the address. Each entry
         carries '_when', the time it was heard, so keeping it does not make it look new."""
@@ -1311,8 +1383,11 @@ class Namer:
                 if pages:
                     where[ip] = pages
             for ip, urls in sorted(where.items()):
+                # A description is reused only for the device it was downloaded from: speakers
+                # that swap addresses all serve theirs at the same web address.
                 kept = [self.descriptions[u][1] for u in urls
-                        if u in self.descriptions and now - self.descriptions[u][0] < DESCRIPTION_KEEP]
+                        if u in self.descriptions and now - self.descriptions[u][0] < DESCRIPTION_KEEP
+                        and not (devices[ip] and self.descriptions[u][2] and self.descriptions[u][2] != devices[ip])]
                 if kept and kept[0]:
                     found[ip] = kept[0]
                 elif not kept:
@@ -1322,11 +1397,11 @@ class Namer:
             """Download the first readable description this device offered (None if none)."""
             for url in where[ip]:
                 with self.lock:                          # noted at once, so no later round starts it again
-                    remember(self.descriptions, url, (time.monotonic(), {}))
+                    remember(self.descriptions, url, (time.monotonic(), {}, devices[ip]))
                 desc = fetch_description(url, ip, min(FETCH_SECONDS, max(0.1, deadline - time.monotonic())),
                                          self.connect)
                 with self.lock:
-                    remember(self.descriptions, url, (time.monotonic(), desc or {}))
+                    remember(self.descriptions, url, (time.monotonic(), desc or {}, devices[ip]))
                 if desc:
                     return desc
             return None
