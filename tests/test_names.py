@@ -343,6 +343,12 @@ class Dhcp(unittest.TestCase):
         namer.hear_dhcp(dhcp_packet(3, b"\x0c\x02tv\x32\x04" + bytes([192, 168, 1, 71])), "0.0.0.0")
         self.assertEqual(namer.heard_dhcp["aa:bb:cc:00:11:22"]["name"], "tv")
 
+    def test_the_listener_notes_which_address_each_request_named(self):
+        namer = names.Namer()
+        namer.hear_dhcp(dhcp_packet(3, b"\x0c\x02tv\x32\x04" + bytes([192, 168, 1, 71])), "0.0.0.0")
+        namer.hear_dhcp(dhcp_packet(1, b"\x0c\x02tv"), "0.0.0.0")
+        self.assertEqual(dict(namer.dhcp_at), {"aa:bb:cc:00:11:22": "192.168.1.71"})
+
     def test_common_software_labels_are_put_in_plain_words(self):
         self.assertEqual(names.vendor_words("MSFT 5.0"), "Runs Windows")
         self.assertEqual(names.vendor_words("android-dhcp-13"), "Runs Android")
@@ -690,6 +696,17 @@ class WhatLookupsSay(unittest.TestCase):
         kind = names.kind_from_lookups({"a3-eu.oneisallpet.com": 5, "h3-eu.iot-dns.com": 4})
         self.assertEqual(kind["kind"], "Probably a pet gadget (Oneisall)")
 
+    def test_a_playstations_own_name_under_the_makers_website_is_a_sign(self):
+        console = {"telemetry-console.api.playstation.com": 300, "ps5.np.playstation.net": 40, "example.org": 200}
+        self.assertEqual(names.kind_from_lookups(console)["kind"], "Probably a PlayStation")
+        self.assertIsNone(names.kind_from_lookups({"m.np.playstation.com": 60, "www.playstation.com": 40, "example.org": 100}))
+
+    def test_where_windows_own_names_outnumber_xbox_lives_it_is_called_a_windows_computer(self):
+        # Stated, not accidental: there is no real Xbox's day of lookups to set a finer rule by.
+        more_windows = names.kind_from_lookups({"title.mgt.xboxlive.com": 400, "www.msftconnecttest.com": 401})
+        more_xbox = names.kind_from_lookups({"title.mgt.xboxlive.com": 401, "www.msftconnecttest.com": 400})
+        self.assertEqual((more_windows["kind"], more_xbox["kind"]), ("Probably a Windows computer", "Probably an Xbox"))
+
     def test_two_lookups_among_a_handful_say_nothing_yet(self):
         counts = {"site%d.example.org" % n: 1 for n in range(15)}
         counts["app.ring.com"] = 2
@@ -717,10 +734,13 @@ class WhatLookupsSay(unittest.TestCase):
 
     def test_only_names_that_set_the_clock_count_as_clock_names(self):
         for host in ("time.apple.com", "time-ios.apple.com", "time1.google.com", "ntp.ubuntu.com", "2.pool.ntp.org",
-                     "0.uk.pool.ntp.org", "time.nist.gov", "time-a-g.nist.gov", "sntp.example.org", "time.akamai.com"):
+                     "0.uk.pool.ntp.org", "time.nist.gov", "time-a-g.nist.gov", "sntp.example.org", "time.akamai.com",
+                     "pool.ntp.org", "ntp-g7g.amazon.com", "time-osx.g.aaplimg.com", "time.windows.com", "time.euro.apple.com"):
             self.assertTrue(names.keeps_time(host), host)
         for host in ("timesofindia.indiatimes.com", "facetime.apple.com", "timeanddate.com", "www.timeanddate.com",
-                     "www.nist.gov", "realtime.ably.io", "showtime.com", "timeline.example.org", "uptime.example.org"):
+                     "www.nist.gov", "realtime.ably.io", "showtime.com", "timeline.example.org", "uptime.example.org",
+                     "time.com", "www.time.com", "time.is", "time4learning.com", "time-out.com", "time2play.example.org",
+                     "time-machine.example.com"):
             self.assertFalse(names.keeps_time(host), host)
 
     def test_a_news_site_with_time_in_its_name_is_counted_like_any_other(self):
@@ -1061,6 +1081,64 @@ class KeptNames(unittest.TestCase):
         self.namer.cache[TV]["seen"] -= names.KEEP_SECONDS + 1
         self.namer._keep({TV: TV_MAC}, {})
         self.assertEqual(self.namer.suggestions()[TV]["name"], "Den")
+
+    def test_a_range_extenders_own_dhcp_name_goes_only_to_the_address_it_asked_for(self):
+        self.namer.heard_dhcp[TV_MAC] = {"name": "RE450-Extender", "vendor": ""}
+        self.namer.dhcp_at[TV_MAC] = PC
+        found = self.namer.ask_dhcp({TV: TV_MAC, PC: TV_MAC, PHONE: TV_MAC}, time.monotonic() + 1)
+        self.assertEqual(found, {PC: {"name": "RE450-Extender", "vendor": ""}})
+
+    def test_a_shared_hardware_address_whose_request_named_no_address_names_nobody(self):
+        self.namer.heard_dhcp[TV_MAC] = {"name": "RE450-Extender", "vendor": ""}
+        self.assertEqual(self.namer.ask_dhcp({TV: TV_MAC, PC: TV_MAC}, time.monotonic() + 1), {})
+        namer = self.shared_namer()
+        namer.heard_dhcp[TV_MAC] = {"name": "RE450-Extender", "vendor": ""}
+        self.assertEqual(namer.ask_dhcp({TV: TV_MAC}, time.monotonic() + 1), {})
+
+    def test_an_ordinary_devices_dhcp_name_follows_it_to_whatever_address_it_has(self):
+        self.namer.heard_dhcp[TV_MAC] = {"name": "Den", "vendor": ""}
+        self.namer.dhcp_at[TV_MAC] = TV
+        self.assertEqual(self.namer.ask_dhcp({PC: TV_MAC}, time.monotonic() + 1), {PC: {"name": "Den", "vendor": ""}})
+
+    def test_a_save_that_failed_is_tried_again_though_nothing_more_is_heard(self):
+        tries = []
+
+        def failing_once(*said):
+            tries.append(said[:3])
+            if len(tries) == 1:
+                raise OSError("disk full")
+        self.namer.on_heard = failing_once
+        self.hear(key="mdns")
+        for _ in range(3):
+            self.namer._keep({TV: TV_MAC}, {})
+        self.assertEqual(tries, [(TV_MAC, "mdns", {"name": "Den"})] * 2)
+        self.assertGreater(self.namer.kept[TV_MAC]["mdns"][0], 0)
+
+    def test_something_told_whose_save_failed_is_handed_over_at_the_devices_next_round(self):
+        guess, tries = {"kind": "Probably a Ring camera or doorbell", "broad": False}, []
+
+        def failing_once(*said):
+            tries.append(said[1])
+            if len(tries) == 1:
+                raise OSError("disk full")
+        self.namer.on_heard = failing_once
+        self.namer.tell(TV_MAC, "lookups", guess)
+        self.namer._keep({PC: PHONE_MAC}, {})
+        self.assertEqual(tries, ["lookups"])
+        self.namer._keep({TV: TV_MAC}, {})
+        self.assertEqual(tries, ["lookups", "lookups"])
+
+    def test_names_given_back_are_in_order_of_each_devices_newest_row(self):
+        self.namer.recall([(TV_MAC, "ports", 100.0, {"open": [1400]}), (PHONE_MAC, "dhcp", 500.0, {"name": "Old-Name"}),
+                           (TV_MAC, "dhcp", 900.0, {"name": "New-Name"})])
+        self.assertEqual(list(self.namer.kept), [PHONE_MAC, TV_MAC])
+        self.assertEqual(list(self.namer.kept_suggestions()), [PHONE_MAC, TV_MAC])
+
+    def test_a_saved_time_that_is_not_a_number_does_not_stop_a_round(self):
+        self.namer.recall([(TV_MAC, "dhcp", "yesterday", {"name": "Den"}), (PHONE_MAC, "dhcp", None, {"name": "Sam"})])
+        self.assertEqual((self.namer.kept[TV_MAC]["dhcp"][0], self.namer.kept[PHONE_MAC]["dhcp"][0]), (0, 0))
+        self.hear()
+        self.assertEqual([said[:3] for said in self.heard], [(TV_MAC, "dhcp", {"name": "Den"})])
 
     def test_a_save_that_fails_is_handed_over_again_at_the_next_round(self):
         tries = []

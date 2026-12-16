@@ -1284,6 +1284,18 @@ class WithoutALookStraightAfter(TwoDevices):
         self.assertEqual(sorted(server.sql("SELECT mac, source FROM device_names")), sorted([(CABLE, "lookups"), (WIFI, "dhcp")]))
         self.assertFalse(server.NAMER.has(WIFI, "lookups"))
 
+    def test_a_separation_that_fails_part_way_has_not_saved_the_guess_being_forgotten(self):
+        merged = self.merge(self.cable, self.wifi)
+        server.NAMER.tell(WIFI, "lookups", {"kind": "Probably a Ring camera or doorbell", "broad": False})
+        _, preview = server.separate_preview(merged, WIFI)
+        with mock.patch.object(server, "add_event", mock.Mock(side_effect=OSError("disk full"))):
+            with self.assertRaises(OSError):
+                server.separate_by_hand(merged, WIFI, "none", preview["marker"])
+        server.db.rollback()
+        self.assertEqual(server.sql("SELECT mac, source FROM device_names"), [(WIFI, "lookups")])
+        self.assertEqual(server.sql("SELECT device FROM device_hw WHERE mac=?", (WIFI,)), [(merged,)])
+        server.load_devices()               # put memory back in step with what was saved
+
     def test_ipv6_addresses_follow_the_separated_hardware_address(self):
         merged = self.merge(self.cable, self.wifi)
         self.look6({V6_A: stale(WIFI)})

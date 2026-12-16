@@ -1869,6 +1869,25 @@ class TheMove(OlderHousehold):
         self.assertEqual((server.S.devices_ready, server.S.devices_state), (True, "ready"))
 
 
+class TheMoveWithThisComputerOnTwoConnections(OlderHousehold):
+    """A Pi on a cable with its Wi-Fi left on: old history recorded under its Wi-Fi address is its own."""
+    SECOND = "192.168.1.61"
+
+    def household(self, old):
+        super().household(old)
+        old.execute("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,?)",
+                    (self.now - 50, self.SECOND, "wifi.example.com", 0))
+
+    def test_old_history_under_its_other_address_goes_to_this_computer(self):
+        server.S.own_addresses = {PI, self.SECOND}
+        self.assertEqual(server.move_to_devices(), "ready")
+        self.assertEqual(self.device_of(self.SECOND)[:2], ("pi", "pi"))
+
+    def test_an_address_not_known_to_be_its_own_becomes_a_device_known_by_that_address(self):
+        self.assertEqual(server.move_to_devices(), "ready")
+        self.assertEqual(self.device_of(self.SECOND)[:2], ("addr", "addr:" + self.SECOND))
+
+
 class TheMoveWithTrickyHouseholds(OlderHousehold):
     def household(self, old):
         now = self.now
@@ -2112,6 +2131,7 @@ class TheKeeper(OlderHousehold):
         # The keeper looks at the neighbours before its first pause: a stand-in, never the real table.
         with mock.patch.object(server.time, "sleep", stop), mock.patch.object(server, "fill_old_history") as fill, \
                 mock.patch.object(server, "note_ipv4_addresses"), \
+                mock.patch.object(server, "home_connections", lambda: []), \
                 mock.patch.object(server.enforcer, "interface_and_gateway", lambda: ("wlan0", ROUTER)):
             with self.assertRaises(self.Stop):
                 server.device_keeper()
@@ -2176,6 +2196,7 @@ class TheMoveWaitsForThisComputersAddress(OlderHousehold):
             """The stand-in routing table: the network card and the router, once there is one."""
             return ("wlan0", self.gateway) if self.gateway else (None, None)
         with mock.patch.object(server.time, "sleep", sleep), \
+                mock.patch.object(server, "home_connections", lambda: []), \
                 mock.patch.object(server.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(server.enforcer, "interface_and_gateway", routes), \
                 mock.patch.object(server, "move_to_devices", wraps=server.move_to_devices) as moving, \
@@ -2285,6 +2306,7 @@ class TheKeepersRounds(Devices):
             slept.append(seconds)
             clock[0] += seconds_per_pause
         with mock.patch.object(server.time, "sleep", sleep), \
+                mock.patch.object(server, "home_connections", lambda: []), \
                 mock.patch.object(server.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(server, "move_to_devices") as move, \
                 mock.patch.object(server, "note_ipv4_addresses") as look, \
@@ -2336,6 +2358,7 @@ class TheKeepersRounds(Devices):
                 if clock[0] > 3:
                     raise self.Stop()
             with mock.patch.object(server.time, "sleep", sleep), \
+                    mock.patch.object(server, "home_connections", lambda: []), \
                     mock.patch.object(server, "note_ipv4_addresses", side_effect=RuntimeError("no")) as look:
                 with self.assertRaises(self.Stop):
                     server.device_keeper()

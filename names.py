@@ -117,14 +117,17 @@ DESCRIPTION_AT = ((1400, "/xml/device_description.xml"),)
 # (see kind_from_lookups). A broad line says only whose system the device runs. Every one is
 # worded as a guess. Checked against every device of a real household on 16 December 2026 (Ring,
 # Echo, Sky, Nintendo, Xbox, Steam, Sonos, Hue, Govee, GivEnergy, Home Connect, TP-Link, Oneisall,
-# HP, Apple): no phone, tablet or computer there was given a telling line.
+# HP, Apple): no phone, tablet or computer there was given a telling line. Not tried against a
+# real PlayStation, smart TV or Android phone: those lines are from what such devices are known to
+# ask for. A whole name may be listed where the maker's website shares the rest of it.
 LOOKUP_SIGNS = (
     ("Probably a Ring camera or doorbell", 0.10, False, ("ring.com", "ring.amazon.dev", "ring.devices.a2z.com")),
     ("Probably an Amazon Echo", 0.10, False, ("acsechocaptiveportal.com", "amazonalexa.com")),
     ("Probably a Sky box or Sky TV", 0.10, False, ("xcal.tv",)),
     ("Probably a Nintendo console", 0.10, False, ("nintendo.net", "nintendowifi.net")),
     ("Probably an Xbox", 0.10, False, ("xboxlive.com", "gamepass.com")),
-    ("Probably a PlayStation", 0.10, False, ("playstation.net", "sonyentertainmentnetwork.com")),
+    ("Probably a PlayStation", 0.10, False,
+     ("playstation.net", "sonyentertainmentnetwork.com", "telemetry-console.api.playstation.com")),
     ("Probably a computer with Steam games on it", 0.10, False,
      ("steampowered.com", "steamserver.net", "steamcontent.com", "steamstatic.com")),
     ("Probably a Sonos speaker", 0.10, False, ("sonos.com",)),
@@ -167,10 +170,11 @@ SITS_BESIDE = {"Probably a computer with Steam games on it": ("Probably a Window
 # Names every kind of device asks for to set its clock. They say nothing about what it is, and on
 # a quiet gadget they would drown out the two or three lookups that do. A name counts as one when
 # it is under one of these, or its first part is one of CLOCK_WORDS alone or followed by a digit
-# or a dash (time.apple.com, time-ios.apple.com, ntp1.example.com): never merely because it
-# starts with the word (timesofindia, timeline, facetime).
+# or a dash and a short tag (time.apple.com, time-ios.apple.com, ntp1.example.com, time-a-g.nist.gov)
+# and the name has at least three parts: never merely because it starts with the word
+# (timesofindia, timeline, facetime), and never a website that is the word itself (time.com).
 CLOCK_NAMES = ("ntp.org",)
-CLOCK_WORDS = re.compile(r"(time|ntp|sntp)([-0-9].*)?")
+CLOCK_WORDS = re.compile(r"(time|ntp|sntp)(\d{1,3}|-[a-z0-9]{1,5}(-[a-z0-9]{1,5})?)?")
 
 TELLTALE_PORTS = tuple(sorted({port for _, ports, _ in TELLTALE for port in ports}))
 PORT_SECONDS = 0.7           # how long one port is given to answer
@@ -802,7 +806,8 @@ def kind_from_ports(open_ports):
 def keeps_time(host):
     """Is this a name devices look up only to set their clocks (pool.ntp.org, time.apple.com)?
     See CLOCK_NAMES for what counts."""
-    return (CLOCK_WORDS.fullmatch(host.split(".")[0]) is not None
+    parts = host.split(".")
+    return ((len(parts) >= 3 and CLOCK_WORDS.fullmatch(parts[0]) is not None)
             or any(host == name or host.endswith("." + name) for name in CLOCK_NAMES))
 
 
@@ -1018,6 +1023,7 @@ class Namer:
         self.lock = threading.Lock()
         self.heard_dhcp = collections.OrderedDict()      # hardware address -> what it said when joining
         self.heard_mdns = collections.OrderedDict()      # ip -> {"when", "mac", "said"}: its Bonjour announcement
+        self.dhcp_at = collections.OrderedDict()         # hardware address -> the address its last DHCP request named
         self.descriptions = collections.OrderedDict()    # UPnP description address -> (when, what it said, whose)
         self.cache = collections.OrderedDict()           # ip -> {"mac", "seen", "apart", "by": {source key: (when, entry)}}
         self.probed = collections.OrderedDict()          # ip -> {"when", "mac", "open"}: the ports it answered on
@@ -1089,6 +1095,15 @@ class Namer:
                             news += self._hold(mac, key, entry)
                 slot["by"] = {k: v for k, v in slot["by"].items() if now - v[0] < KEEP_SECONDS}
                 remember(self.cache, ip, slot)
+                if mac and not slot["apart"]:
+                    # Anything kept for it that could not be saved (stamp 0: see _pass_on) is
+                    # handed over again, whether or not its source spoke in this round.
+                    mine = self.kept.get(mac) or {}
+                    for key, (stamp, entry) in list(mine.items()):
+                        if stamp == 0:
+                            wall = time.time()
+                            mine[key] = (wall, entry)
+                            news.append((mac, key, dict(entry), wall))
             for ip in [ip for ip, slot in self.cache.items() if ip not in devices
                        and (not slot["by"] or now - slot.get("seen", now) >= KEEP_SECONDS)]:
                 del self.cache[ip]
@@ -1120,7 +1135,8 @@ class Namer:
     def _pass_on(self, news):
         """Hand each thing newly heard to on_heard. A fault there is the saving's, never the
         round's; but what could not be handed over is marked as not passed on yet, so the next
-        round tries again, where it would otherwise wait HEARD_AGAIN and be lost at a restart."""
+        round the device is in tries again (_keep), where it would otherwise wait HEARD_AGAIN and
+        be lost at a restart."""
         for mac, key, entry, wall in news if self.on_heard is not None else ():
             try:
                 self.on_heard(mac, key, entry, wall)
@@ -1147,11 +1163,15 @@ class Namer:
 
     def recall(self, rows):
         """Start again from what was saved: `rows` are (hardware address, source key, when heard,
-        what it said), as on_heard was given them. Everything kept before is replaced."""
+        what it said), as on_heard was given them, the longest unheard first. Everything kept
+        before is replaced. A hardware address takes its place from its newest row, and a time
+        that is not a number counts as none (the row is then saved again with a proper one)."""
         kept = collections.OrderedDict()
         for mac, key, when, entry in rows:
             if mac and isinstance(entry, dict) and entry:
-                kept.setdefault(mac, {})[str(key)] = (when or 0, dict(entry))
+                when = when if isinstance(when, (int, float)) and not isinstance(when, bool) else 0
+                kept.setdefault(mac, {})[str(key)] = (when, dict(entry))
+                kept.move_to_end(mac)
         while len(kept) > MAX_LEARNT:
             kept.popitem(last=False)
         with self.lock:
@@ -1209,9 +1229,17 @@ class Namer:
 
     def ask_dhcp(self, devices, deadline):
         """What each device said when it last joined the network, matched by hardware address.
-        Nothing is sent: this only reads what the DHCP listener heard."""
+        Nothing is sent: this only reads what the DHCP listener heard. A hardware address that
+        stands for several devices (it is at more than one address here, or the caller says it
+        is shared) gives its name only to the address its request named: a range extender's own
+        name must not be put on every device behind it."""
+        at = collections.Counter(mac for mac in devices.values() if mac)
+        out = {}
         with self.lock:
-            return {ip: dict(self.heard_dhcp[mac]) for ip, mac in devices.items() if mac in self.heard_dhcp}
+            for ip, mac in devices.items():
+                if mac in self.heard_dhcp and (self.dhcp_at.get(mac) == ip or not (at[mac] > 1 or self._shared(mac))):
+                    out[ip] = dict(self.heard_dhcp[mac])
+        return out
 
     def _collect(self, sock, deadline, window, handle):
         """Read packets from `sock` for `window` seconds (never past `deadline`), at most
@@ -1584,10 +1612,11 @@ class Namer:
         """Keep what one DHCP request says, by the hardware address of the device that sent it,
         and pass on which address the device said it is taking (on_address), if it said."""
         said = parse_dhcp(data)
-        if said:
-            with self.lock:
+        taking = dhcp_address(data)
+        with self.lock:
+            if said:
                 remember(self.heard_dhcp, said["mac"], {"name": said["name"], "vendor": said["vendor"]})
-        if self.on_address is not None:
-            taking = dhcp_address(data)
             if taking:
-                self.on_address(*taking)
+                remember(self.dhcp_at, taking[0], taking[1])
+        if self.on_address is not None and taking:
+            self.on_address(*taking)
