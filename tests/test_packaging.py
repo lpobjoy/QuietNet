@@ -1545,9 +1545,38 @@ class DashboardFindADevice(unittest.TestCase):
         self.assertIn("return [deviceName(d), d.name, d.hint, d.hint_detail, d.maker, d.ip, group]", self.part("searchText"))
 
     def test_every_address_the_pi_lists_for_a_device_is_searched(self):
-        text = self.part("searchText")
-        self.assertIn("const addresses = (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address);", text)
-        self.assertIn(".concat(addresses, macsOf(d),", text)
+        # Between them the two texts hold every address listed: one takes those that are not IPv6
+        # addresses the card only counts, the other takes exactly those.
+        self.assertIn("const addresses = listedAddresses(d).filter(a => !countedIPv6(d, a));", self.part("searchText"))
+        self.assertIn(".concat(addresses, macsOf(d),", self.part("searchText"))
+        self.assertIn("return listedAddresses(d).filter(a => countedIPv6(d, a)).join('\\n').toLowerCase();",
+                      self.part("countedText"))
+
+    def test_a_device_an_older_pi_lists_no_addresses_for_is_still_searched(self):
+        self.assertIn("return (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address).filter(Boolean).map(String);",
+                      self.part("listedAddresses"))
+
+    def test_an_ipv6_address_a_card_only_counts_is_not_searched_by_a_short_everyday_word(self):
+        # "bed" is in 2a00:23c7:1234:5601:1bed:22aa:3344:5566, which the card does not show. Such
+        # an address is kept out of what any word is looked for in, and a word is looked for in it
+        # only if it reads as part of an address.
+        self.assertIn("const addresses = listedAddresses(d).filter(a => !countedIPv6(d, a));", self.part("searchText"))
+        match = self.part("matchesSearch")
+        self.assertIn("(addressWord(w) && counted.includes(w))", match)
+        self.assertEqual(match.count("counted.includes("), 1)
+
+    def test_an_ipv6_address_a_card_only_counts_is_found_by_a_word_that_reads_as_part_of_an_address(self):
+        match = self.part("matchesSearch")
+        self.assertIn("counted = countedText(d)", match)
+        self.assertIn("return words.every(w => text.includes(w) || (addressWord(w) && counted.includes(w))", match)
+
+    def test_a_word_reads_as_part_of_an_address_with_a_colon_in_it_or_from_four_characters(self):
+        self.assertIn("function addressWord(word){ return word.includes(':') || word.length >= 4; }", self.page)
+
+    def test_the_address_a_card_shows_is_searched_by_any_word_when_it_is_an_ipv6_address_too(self):
+        # A device listed under an IPv6 address shows it on its card, so "bed" may find it there.
+        self.assertIn("function countedIPv6(d, address){ return address.includes(':') && address !== String(d.ip || ''); }",
+                      self.page)
 
     def test_a_hardware_address_is_searched_with_colons_and_with_dashes(self):
         text = self.part("searchText")
@@ -1646,6 +1675,24 @@ class DashboardFindADevice(unittest.TestCase):
     def test_when_only_filters_leave_nothing_the_page_says_that(self):
         self.assertIn("`No device fits ${filters}.`", self.part("nothingMatches"))
 
+    def test_one_filter_that_is_on_is_not_called_filters(self):
+        nothing = self.part("nothingMatches")
+        self.assertIn("on = S.homeOnly.size;", nothing)
+        self.assertIn("const filters = on === 1 ? 'the filter that is on' : 'the filters that are on';", nothing)
+
+    def test_when_nothing_matches_the_page_says_where_the_search_looks(self):
+        self.assertIn("<p>What you type is looked for in each device\\'s name, addresses, hardware addresses, maker and group.</p>",
+                      self.part("nothingMatches"))
+
+    def test_where_the_search_looks_is_said_only_when_something_was_typed(self):
+        # With only filters on, nothing was typed, and a line about typing would be beside the point.
+        self.assertRegex(self.part("nothingMatches"), r"\$\{typed \? '<p>What you type is looked for in [^<]+</p>' : ''\}")
+
+    def test_a_long_run_with_no_space_that_was_typed_breaks_to_fit_the_card(self):
+        # A whole IPv6 address pasted in, matching nothing, once made the page wider than a phone.
+        self.assertIn('<p class="looked-for"><b>${what}</b></p>', self.part("nothingMatches"))
+        self.assertIn(".looked-for{overflow-wrap:anywhere}", self.styles)
+
     def test_what_was_typed_is_escaped_when_it_is_shown_back(self):
         nothing = self.part("nothingMatches")
         self.assertIn("const typed = S.homeSearch.trim()", nothing)
@@ -1697,8 +1744,8 @@ class DashboardFindADevice(unittest.TestCase):
         self.assertEqual(draw.count("box.value ="), 1)
 
     def test_typing_and_filtering_ask_the_pi_nothing(self):
-        for name in ("drawTiles", "shownDevices", "matchesSearch", "searchText", "passesFilters", "homeTiles", "tile",
-                     "nothingMatches", "countWords"):
+        for name in ("drawTiles", "shownDevices", "matchesSearch", "searchText", "countedText", "listedAddresses",
+                     "passesFilters", "homeTiles", "tile", "nothingMatches", "countWords"):
             self.assertNotIn("api(", self.part(name), name)
             self.assertNotIn("refresh(", self.part(name), name)
         for name in ("homeonly", "findclear"):
@@ -1720,6 +1767,15 @@ class DashboardFindADevice(unittest.TestCase):
         soft = self.part("softRender")
         self.assertIn("else if(S.tab !== 'setup' && !document.querySelector('details[open]')) render();", soft)
         self.assertNotIn("findBox", soft)
+
+    def test_a_timed_refresh_is_not_skipped_while_the_search_box_has_the_keyboard(self):
+        # The Blocked list page's way (skip the refresh while its box has the keyboard) would leave
+        # the cards and every notice above them standing still under a search. The refresh gives
+        # up early for two reasons only, and neither is a box someone is searching in.
+        code = [line.split("//")[0].strip() for line in self.part("softRender").splitlines()]
+        self.assertEqual([line for line in code if "return" in line],
+                         ["if(S.edit) return;",
+                          "if(a && (a.id === 'addBox' || a.tagName === 'SELECT')) return;"])
 
     def test_a_part_is_replaced_only_when_its_text_has_changed(self):
         self.assertIn("if(el && drawnIn.get(el) !== h){ el.innerHTML = h; drawnIn.set(el, h); }", self.part("drawPart"))
@@ -1756,6 +1812,22 @@ class DashboardFindADevice(unittest.TestCase):
         back = self.listener("back(){ S.device = null;")
         self.assertNotIn("homeSearch", back)
         self.assertNotIn("homeOnly", back)
+
+    def test_going_to_another_tab_leaves_the_search_and_the_filters_alone(self):
+        tab = re.search(r"^  tab\(d\)\{.*$", self.page, re.M).group()
+        self.assertIn("S.tab = d.tab;", tab)
+        self.assertNotIn("homeSearch", tab)
+        self.assertNotIn("homeOnly", tab)
+
+    def test_what_was_typed_is_changed_only_by_typing_show_all_devices_and_escape(self):
+        # Every place the page sets it: the box's own listener, and the two that empty it.
+        self.assertEqual(sorted(re.findall(r"S\.homeSearch\s*=(?!=)\s*([^;]+);", self.page)),
+                         ["''", "''", "e.target.value"])
+
+    def test_the_filters_are_changed_only_by_their_own_buttons_and_show_all_devices(self):
+        self.assertEqual(sorted(re.findall(r"S\.homeOnly\.(?!has\b|size\b)(\w+)", self.page)), ["add", "clear", "delete"])
+        self.assertNotRegex(self.page, r"S\.homeOnly\s*=(?!=)")
+        self.assertEqual(self.page.count("homeOnly:"), 1)               # made once, with the page's state
 
     def test_escape_in_the_box_clears_it(self):
         keys = self.page[self.page.index("if(e.key !== 'Escape' || e.target.id !== 'findBox' || !S.homeSearch) return;"):]

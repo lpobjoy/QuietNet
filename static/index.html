@@ -232,6 +232,9 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 .finder input[type=search]{flex:1 1 220px}
 .chip-n{font-variant-numeric:tabular-nums;font-weight:600;margin-left:2px}
 .finder-count{min-height:44px;margin:0 0 4px}
+/* What was typed, shown back when nothing matches. It may be one long run with no space in it (a
+   whole IPv6 address); without this it would push the page wider than a phone's screen. */
+.looked-for{overflow-wrap:anywhere}
 .daychips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
 
 .chips{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
@@ -1099,20 +1102,37 @@ function passesFilters(d){ return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) 
 // A hardware address as its digits alone, in small letters: "A4-83-E7-00-11-22" and
 // "a4:83:e7:00:11:22" both give "a483e7001122".
 function hardwareDigits(mac){ return String(mac || '').toLowerCase().replace(/[^0-9a-f]/g, ''); }
-// Everything a card is searched by, in small letters, one thing to a line: the name it is shown
-// under, the name its owner gave it, the name found for it and what it probably is, who made it,
-// the address it is listed under and every other address the Pi lists for it (IPv4 and IPv6, the
-// ones the card only counts as well), each hardware address written with colons and again with
-// dashes, and the name of its group. One thing to a line, so that what was typed is never found
-// across the end of one and the start of the next.
+// Every address the Pi lists for a device (d.addresses), as text. An older Pi may list none.
+function listedAddresses(d){
+  return (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address).filter(Boolean).map(String);
+}
+// Is this one of a device's IPv6 addresses that its card does not show? A card shows the address the
+// device is listed under (d.ip) and only counts the rest ("and 2 IPv6 addresses").
+function countedIPv6(d, address){ return address.includes(':') && address !== String(d.ip || ''); }
+// Everything a card is searched by whatever is typed, in small letters, one thing to a line: the
+// name it is shown under, the name its owner gave it, the name found for it and what it probably
+// is, who made it, the address it is listed under and every other address the Pi lists for it
+// (but not the IPv6 addresses the card only counts: see countedText), each hardware address
+// written with colons and again with dashes, and the name of its group. One thing to a line, so
+// that what was typed is never found across the end of one and the start of the next.
 function searchText(d){
   const group = d.group ? (S.groups.find(g => g.id === d.group) || {}).name : '';
-  const addresses = (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address);
+  const addresses = listedAddresses(d).filter(a => !countedIPv6(d, a));
   const pairs = macsOf(d).map(m => hardwareDigits(m).match(/[0-9a-f]{2}/g) || []);
   return [deviceName(d), d.name, d.hint, d.hint_detail, d.maker, d.ip, group]
     .concat(addresses, macsOf(d), pairs.map(p => p.join(':')), pairs.map(p => p.join('-')))
     .filter(Boolean).map(String).join('\n').toLowerCase();
 }
+// The IPv6 addresses a card only counts, in small letters, one to a line. They are searched too,
+// so that an address copied from a device's page finds its card, but only by a word that reads as
+// part of an address (addressWord): a house with IPv6 lists a hundred or so of them, long runs of
+// digits and the letters a to f that nobody sees on the cards, and "bed" or "dad" would otherwise
+// bring up a card with nothing on it to say why.
+function countedText(d){ return listedAddresses(d).filter(a => countedIPv6(d, a)).join('\n').toLowerCase(); }
+// Does a typed word read as part of an address, not as an everyday word? It does when it has a
+// colon in it or is four characters or longer: the same length at which a word is first tried as
+// a hardware address (typedHardware).
+function addressWord(word){ return word.includes(':') || word.length >= 4; }
 // What was typed, as words in small letters. Each word is looked for by itself, so "sam ipad"
 // finds "Sam's iPad" and "amazon echo" finds an Echo whose maker is Amazon.
 function searchWords(typed){ return String(typed || '').toLowerCase().split(/\s+/).filter(Boolean); }
@@ -1126,13 +1146,15 @@ function typedHardware(word){
   return digits.length >= 4 ? digits : '';
 }
 // Is every word that was typed found somewhere in what the card is searched by? Capitals do not
-// count (both sides are in small letters). A word is tried as it stands, and again as a hardware
-// address with nothing between its pairs, so one typed with colons, with dashes or with neither
-// finds its device. With nothing typed, every card matches.
+// count (both sides are in small letters). A word is tried as it stands; then, if it reads as part
+// of an address, in the IPv6 addresses the card only counts; then as a hardware address with
+// nothing between its pairs, so one typed with colons, with dashes or with neither finds its
+// device. With nothing typed, every card matches.
 function matchesSearch(d, words){
   if(!words.length) return true;
-  const text = searchText(d), bare = macsOf(d).map(hardwareDigits);
-  return words.every(w => text.includes(w) || (!!typedHardware(w) && bare.some(m => m.includes(typedHardware(w)))));
+  const text = searchText(d), counted = countedText(d), bare = macsOf(d).map(hardwareDigits);
+  return words.every(w => text.includes(w) || (addressWord(w) && counted.includes(w))
+    || (!!typedHardware(w) && bare.some(m => m.includes(typedHardware(w)))));
 }
 // Is the list narrowed at all: has something been typed, or is a filter on?
 function narrowed(){ return searchWords(S.homeSearch).length > 0 || S.homeOnly.size > 0; }
@@ -1149,12 +1171,14 @@ function countWords(shown, all){
   return narrowed() ? num(shown) + ' of ' + whole : whole;
 }
 // What the list says when the search and the filters leave no card: what was looked for (escaped:
-// a person typed it), where the search looks, and a button that goes back to the whole list.
+// a person typed it), where the search looks, and a button that goes back to the whole list. The
+// line that shows the typed text back is of class looked-for, which lets a long run with no space
+// in it (a whole IPv6 address, a pasted web address) break to fit the card.
 function nothingMatches(){
   const typed = S.homeSearch.trim(), on = S.homeOnly.size;
   const filters = on === 1 ? 'the filter that is on' : 'the filters that are on';
   const what = typed ? `No device matches "${esc(typed)}"${on ? ' with ' + filters : ''}.` : `No device fits ${filters}.`;
-  return `<div class="card empty"><p><b>${what}</b></p>
+  return `<div class="card empty"><p class="looked-for"><b>${what}</b></p>
     ${typed ? '<p>What you type is looked for in each device\'s name, addresses, hardware addresses, maker and group.</p>' : ''}
     <button class="btn primary" data-act="findclear">Show all devices</button></div>`;
 }
