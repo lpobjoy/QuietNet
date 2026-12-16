@@ -1402,6 +1402,46 @@ class TheDashboardPage(unittest.TestCase):
         self.assertNotRegex(shown, r"\bMACs?\b")
         self.assertIn("hardware address", shown)
 
+    # ----- the home page's list keeps its order
+
+    def test_the_home_page_puts_devices_in_a_steady_order_as_they_arrive(self):
+        self.assertIn("S.devices = inSteadyOrder(x.filter(d => d.ip || Number.isInteger(d.id)));", self.page)
+        self.assertEqual(self.page.count("api('/api/devices?all=1')"), 1)       # the one place the list comes in
+
+    def test_the_home_page_draws_its_cards_in_that_order(self):
+        self.assertIn("const tiles = S.devices.map(d => `", self.part("viewHome"))
+
+    def test_named_devices_come_first_by_name(self):
+        order = self.part("inSteadyOrder")
+        self.assertIn("(hasAName(b) - hasAName(a))", order)
+        self.assertIn("hasAName(a) ? words(deviceName(a), deviceName(b)) : 0", order)
+        self.assertLess(order.index("hasAName(b) - hasAName(a)"), order.index("words(deviceName(a)"))
+
+    def test_capitals_do_not_matter_and_numbers_in_a_name_count_as_numbers(self):
+        self.assertIn("localeCompare(String(b), undefined, {sensitivity: 'base', numeric: true})", self.part("inSteadyOrder"))
+
+    def test_a_device_with_no_name_of_any_kind_is_not_counted_as_named(self):
+        self.assertIn("return !!(d.name || d.hint || d.this_computer || d.kind === 'hub');", self.part("hasAName"))
+
+    def test_unnamed_devices_are_listed_by_address_in_number_order(self):
+        number = self.part("addressNumber")
+        self.assertIn("parts.reduce((sum, p) => sum * 256 + Number(p), 0)", number)
+        self.assertIn("return Number.MAX_SAFE_INTEGER;", number)                # no address now: after those with one
+        self.assertIn("(addressNumber(a) - addressNumber(b))", self.part("inSteadyOrder"))
+
+    def test_two_devices_never_compare_as_equal(self):
+        order = self.part("inSteadyOrder")
+        for tie_break in ("words(a.ip || '', b.ip || '')", "(Number.isInteger(a.id) ? a.id : 0) - (Number.isInteger(b.id) ? b.id : 0)",
+                          "words(macsOf(a)[0] || '', macsOf(b)[0] || '')"):
+            self.assertIn(tie_break, order)
+
+    def test_the_order_does_not_look_at_when_a_device_was_last_active(self):
+        for part in ("inSteadyOrder", "hasAName", "addressNumber"):
+            self.assertNotRegex(self.part(part), r"\.last\b|\.n\b|\.nb\b|on_network")
+
+    def test_the_list_as_it_arrived_is_not_changed_in_place(self):
+        self.assertIn("return [...list].sort(", self.part("inSteadyOrder"))
+
     # ----- pickers by device name
 
     def test_pickers_list_devices_by_name_in_name_order(self):

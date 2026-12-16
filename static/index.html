@@ -800,6 +800,28 @@ function pickerLabel(d){
 function byName(list){
   return [...list].sort((a, b) => deviceName(a).localeCompare(deviceName(b)) || String(a.ip || '').localeCompare(String(b.ip || '')));
 }
+// The home page lists devices in a steady order, so that a card stays where it is from one refresh
+// to the next (the Pi sends them most recently active first, which in a busy house changes every
+// few seconds). Devices with a name of any kind come first, by that name, with capitals and small
+// letters counted as the same and "Echo 2" before "Echo 10". Devices with no name follow, by
+// address in number order (192.168.1.54 before 192.168.1.100), and those with no address now come
+// last, by the number QuietNet knows them by. Two devices never compare as equal, or their order
+// could differ from one refresh to the next.
+function hasAName(d){ return !!(d.name || d.hint || d.this_computer || d.kind === 'hub'); }
+function addressNumber(d){
+  const parts = String(d.ip || '').split('.');
+  if(parts.length !== 4 || parts.some(p => !/^\d{1,3}$/.test(p))) return Number.MAX_SAFE_INTEGER;
+  return parts.reduce((sum, p) => sum * 256 + Number(p), 0);
+}
+function inSteadyOrder(list){
+  const words = (a, b) => String(a).localeCompare(String(b), undefined, {sensitivity: 'base', numeric: true});
+  return [...list].sort((a, b) => (hasAName(b) - hasAName(a))
+    || (hasAName(a) ? words(deviceName(a), deviceName(b)) : 0)
+    || (addressNumber(a) - addressNumber(b))
+    || words(a.ip || '', b.ip || '')
+    || ((Number.isInteger(a.id) ? a.id : 0) - (Number.isInteger(b.id) ? b.id : 0))
+    || words(macsOf(a)[0] || '', macsOf(b)[0] || ''));
+}
 // A device's hardware addresses: d.macs from a Pi that lists by device, else the one in d.mac.
 function macsOf(d){ return Array.isArray(d.macs) && d.macs.length ? d.macs : (d.mac ? [d.mac] : []); }
 // What a card says under the name, already escaped: the address the device is listed under (or
@@ -1999,7 +2021,8 @@ async function refresh(hard, tick){
       // another device): its name, rules and history are kept under its number (d.id), and its
       // card says it is not on the network now. An entry with neither an address nor a number
       // could not be opened or changed, so it is left out. (An older Pi ignores ?all=1.)
-      devices = api('/api/devices?all=1').then(x => { S.devices = x.filter(d => d.ip || Number.isInteger(d.id)); rekey(); });
+      // Put in a steady order as they arrive (inSteadyOrder), so the cards don't change places.
+      devices = api('/api/devices?all=1').then(x => { S.devices = inSteadyOrder(x.filter(d => d.ip || Number.isInteger(d.id))); rekey(); });
       jobs.push(devices, api('/api/groups').then(x => S.groups = x));
     }
     // A device's rules are kept under its number, which the device list gives. So wait for the

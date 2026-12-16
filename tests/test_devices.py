@@ -1409,8 +1409,8 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn("const deviceId = key => /^d\\d+$/.test(String(key)) ? String(key).slice(1) : '';", self.page)
 
     def test_the_page_lists_devices_with_no_address_of_their_own_too(self):
-        self.assertIn("api('/api/devices?all=1').then(x => { S.devices = x.filter(d => d.ip || Number.isInteger(d.id)); "
-                      "rekey(); })", self.page)
+        self.assertIn("api('/api/devices?all=1').then(x => { S.devices = inSteadyOrder(x.filter(d => d.ip || "
+                      "Number.isInteger(d.id))); rekey(); })", self.page)
 
     def test_the_note_about_the_move_is_shown_on_the_home_page(self):
         home = self.page[self.page.index("function viewHome(){"):self.page.index("// The household setting \"Stop every device")]

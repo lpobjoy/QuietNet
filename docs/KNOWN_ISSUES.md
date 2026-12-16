@@ -457,6 +457,12 @@ This check used the published release notes. It is not a scan of the built image
 
 ## Fixed
 
+### Found in a real household: the list of devices would not keep still (16 December)
+
+| Fault | What was done |
+| --- | --- |
+| **The home page's cards changed places at every refresh.** The list was drawn in the order it arrives, most recently active first. In a house of 67 devices making over a hundred lookups a minute, between 7 and 18 cards moved every four seconds, so a card could move from under the pointer and the page felt slow, though the Pi answered each call in about 0.15 seconds. | The page lists devices in a steady order (`inSteadyOrder()`): named devices by name, then the rest by address in number order, then those with no address now. Watched against the same household: no card moved over ten refreshes. A card still moves when its own name or listed address changes, which is rare and is a change the card shows. |
+
 ### Found in a real household: devices losing their names (16 December)
 
 Watching a real household through the full log: 68 devices, 35 with no name, three Sonos speakers all called "SonosZP", and the Pi itself listed twice more as a device. See issue 110 for what is still untried.
