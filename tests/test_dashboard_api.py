@@ -1353,6 +1353,83 @@ class ListDownloads(Api):
         self.assertEqual((st["amazon"]["installed"], st["amazon"]["count"], st["amazon"]["state"]), (True, 1, "idle"))
 
 
+class StartNotice(Api):
+    """What the dashboard is told when the saved data could not be read at start-up (see
+    read_saved_data, and the tests of it in tests/test_start_stop.py), and the call that puts
+    the notice of a damaged database away."""
+
+    ASIDE = "quietnet.db.damaged-20261216-021400"
+
+    def set_aside_earlier(self):
+        """As if a damaged database had been set aside at the last start: the note is saved with
+        the settings of the fresh database, and read when the database is opened."""
+        server.set_setting("set_aside", json.dumps({"at": 1797430000.0, "file": self.ASIDE,
+                                                    "detail": "DatabaseError: file is not a database"}))
+        server.init_db()
+
+    def without_saved_settings(self):
+        """As if the saved data could not be read at this start, for the length of the test."""
+        fault = mock.patch.object(server.S, "start_fault", {"kind": "unread", "at": 1797430000.0, "file": "",
+                                                            "detail": "OperationalError: database is locked"})
+        fault.start()
+        self.addCleanup(fault.stop)
+
+    def test_the_status_says_nothing_went_wrong_after_an_ordinary_start(self):
+        self.assertIsNone(self.get("/api/status")[1]["start_fault"])
+
+    def test_the_status_carries_a_damaged_database_that_was_set_aside(self):
+        self.set_aside_earlier()
+        self.assertEqual(self.get("/api/status")[1]["start_fault"],
+                         {"kind": "damaged", "at": 1797430000.0, "file": self.ASIDE, "folder": server.DATA,
+                          "detail": "DatabaseError: file is not a database"})
+
+    def test_the_status_carries_a_start_without_the_saved_settings(self):
+        self.without_saved_settings()
+        fault = self.get("/api/status")[1]["start_fault"]
+        self.assertEqual((fault["kind"], fault["detail"]), ("unread", "OperationalError: database is locked"))
+
+    def test_the_owner_can_put_the_notice_of_a_damaged_database_away(self):
+        self.set_aside_earlier()
+        self.assertEqual(self.ok("/api/start-notice", {"read": True}), {"ok": True, "start_fault": None})
+        self.assertIsNone(self.get("/api/status")[1]["start_fault"])
+
+    def test_a_notice_put_away_is_not_back_at_the_next_start(self):
+        self.set_aside_earlier()
+        self.ok("/api/start-notice", {"read": True})
+        server.init_db()
+        self.assertIsNone(server.S.start_fault)
+
+    def test_the_notice_is_put_away_only_when_that_is_plainly_asked_for(self):
+        self.set_aside_earlier()
+        for body in ({}, {"read": "yes"}, {"read": 1}, {"read": False}, {"seen": True}):
+            self.assertEqual(self.post("/api/start-notice", body)[0], 400, body)
+        self.assertEqual(self.get("/api/status")[1]["start_fault"]["kind"], "damaged")
+
+    def test_the_notice_of_running_without_saved_settings_cannot_be_put_away(self):
+        self.without_saved_settings()
+        self.assertEqual(self.ok("/api/start-notice", {"read": True})["start_fault"]["kind"], "unread")
+
+    def test_a_saved_note_that_cannot_be_read_shows_nothing_and_stops_nothing(self):
+        for junk in ("not json", "[1, 2]", '{"at": "yesterday"}'):
+            server.set_setting("set_aside", junk)
+            server.init_db()
+            self.assertIsNone(server.S.start_fault, junk)
+
+    def test_history_is_not_said_to_be_forgotten_while_the_saved_history_is_out_of_reach(self):
+        with mock.patch.object(server.S, "memory_only", True):
+            status, out = self.post("/api/clear-history", {})
+        self.assertEqual(status, 409)
+        self.assertIn("Restart QuietNet, then try again.", out["error"])
+
+    def test_nothing_is_forgotten_by_a_request_that_was_refused_for_that(self):
+        server.sql("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,0)", (time.time(), KID, "www.bbc.co.uk"),
+                   commit=True)
+        with mock.patch.object(server.S, "memory_only", True):
+            self.post("/api/clear-history", {})
+            self.post("/api/clear-history", {"ip": KID})
+        self.assertEqual(server.sql("SELECT COUNT(*) FROM queries")[0][0], 1)
+
+
 class Plan6(Base):
     """plan6() names the hub as the real router heard most recently, gives no redirect while IPv6
     DNS is down, and names no device while the setting is off. Which devices lose IPv6 is checked

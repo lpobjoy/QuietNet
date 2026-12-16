@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 # Before server is imported, as in test_quietnet.py: server settles on its data folder when it is
 # first imported. Without this, naming a class from this file ahead of one built on
@@ -169,6 +170,21 @@ class Containers(unittest.TestCase):
     def test_compose_allows_time_for_the_enforcer_to_restore_the_network(self):
         grace = int(re.search(r"stop_grace_period: (\d+)s", read("docker-compose.yml")).group(1))
         self.assertGreater(grace, 15)          # longer than Enforcer.stop() is prepared to wait
+
+    def test_compose_caps_the_size_of_the_log_docker_keeps(self):
+        """Left alone Docker keeps everything a container prints, for ever, on the Pi's SD card."""
+        compose = read("docker-compose.yml")
+        section = re.search(r"\n    logging:\n      driver: json-file\n      options:\n((?:        .+\n)+)", compose)
+        self.assertIsNotNone(section, "docker-compose.yml needs a logging section with a json-file driver")
+        options = dict(re.findall(r'        ([a-z-]+): "([0-9a-z]+)"\n', section.group(1)))
+        self.assertEqual(set(options), {"max-size", "max-file"})
+        megabytes = int(re.fullmatch(r"(\d+)m", options["max-size"]).group(1))
+        self.assertTrue(1 <= megabytes <= 50 and 2 <= int(options["max-file"]) <= 5, options)
+
+    def test_composes_log_limit_belongs_to_the_quietnet_service(self):
+        compose = read("docker-compose.yml")
+        service = compose[compose.index("  quietnet:\n"):compose.index("\nvolumes:\n")]
+        self.assertEqual((service.count("\n    logging:\n"), compose.count("logging:")), (1, 1))
 
     def test_the_pi_container_installs_the_time_zone_tables(self):
         # Without them the container can only run on UTC, and schedules fire at the wrong hour.
@@ -683,6 +699,107 @@ class DashboardConnections(unittest.TestCase):
 
     def test_it_says_a_router_can_name_both_fixed_addresses(self):
         self.assertIn("With both fixed, your router can name one as its first DNS server and the other as its second.", self.notice)
+
+
+class DashboardStartNotice(unittest.TestCase):
+    """The notice at the top of every page when QuietNet could not read its saved data as it
+    started: a damaged data file that was put to one side, or running without the saved
+    settings. Reads the page's script only; nothing is run in a browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        page = read("static", "index.html")
+        cls.page = page
+        cls.notice = page[page.index("function startNotice(f){"):page.index("function renderChrome(){")]
+        cls.damaged = cls.notice[cls.notice.index("if(f.kind === 'damaged')"):cls.notice.index("if(f.kind === 'unread')")]
+        cls.unread = cls.notice[cls.notice.index("if(f.kind === 'unread')"):]
+        cls.chrome = page[page.index("function renderChrome(){"):page.index("/* ---------- internet switch")]
+
+    def test_it_is_the_first_notice_at_the_top_of_every_page(self):
+        self.assertIn("let banners = startNotice(st.start_fault);", self.chrome)
+
+    def test_it_is_shown_as_well_as_any_other_notice_there(self):
+        self.assertNotIn("banners = `", self.chrome)        # the others are added to it, never put in its place
+        self.assertEqual(self.chrome.count("banners += `"), 3)
+
+    def test_an_older_pi_that_sends_nothing_shows_nothing(self):
+        self.assertIn("if(!f) return '';", self.notice)
+
+    def test_a_kind_this_page_does_not_know_shows_nothing(self):
+        self.assertTrue(self.unread.rstrip().endswith("return '';\n}"))
+
+    def test_a_damaged_file_says_what_happened_and_why_quietnet_began_again(self):
+        self.assertIn("<b>QuietNet's saved data was damaged, so it has started afresh.</b>", self.damaged)
+        self.assertIn("So that your home kept its internet, it put the damaged file to one side", self.damaged)
+
+    def test_a_damaged_file_says_what_was_lost(self):
+        self.assertIn("your device names, groups, rules, schedules and history\n      are gone", self.damaged)
+        self.assertIn("nothing you had blocked or switched off is in force until you set it up again", self.damaged)
+
+    def test_a_damaged_file_says_it_was_not_deleted_and_where_it_is(self):
+        self.assertIn("The damaged file was not deleted. It is <span class=\"mono\">${esc(f.file)}</span> in QuietNet's "
+                      "data folder\n      (<span class=\"mono\">${esc(f.folder)}</span>", self.damaged)
+        self.assertIn("the Docker volume\n      <span class=\"mono\">quietnet_quietnet-data</span>", self.damaged)
+
+    def test_a_damaged_file_says_it_may_hold_history_and_is_the_owners_to_remove(self):
+        self.assertIn("It may still hold some of your history, and QuietNet will\n      never delete it: remove it "
+                      "yourself when you no longer want it kept.", self.damaged)
+
+    def test_a_damaged_file_says_what_to_do(self):
+        self.assertIn("What to do: set up your groups, rules and schedules again, then press the button.", self.damaged)
+
+    def test_the_notice_of_a_damaged_file_stays_until_its_button_is_pressed(self):
+        self.assertIn('<button class="btn" data-act="startread">I have read this</button>', self.damaged)
+        self.assertIn("async startread(){ await api('/api/start-notice', {read:true}).catch(oops); refresh(true); },",
+                      self.page)
+
+    def test_running_without_settings_says_the_rules_are_not_in_force(self):
+        self.assertIn("<b>QuietNet could not read its saved settings when it started,\n      so your rules are not in "
+                      "force.</b>", self.unread)
+
+    def test_running_without_settings_says_what_is_and_is_not_working(self):
+        self.assertIn("Lookups are being answered and the built-in advert list is in use", self.unread)
+        self.assertIn("no address or service you blocked, no schedule, no \"internet off\" switch, no kill switch and no\n"
+                      "      \"Cut live connections\", because they could not be read.\n", self.unread)
+
+    def test_running_without_settings_says_the_saved_data_was_left_alone(self):
+        self.assertIn(": 'Your saved data has been left as it is.'}", self.unread)
+
+    def test_running_without_settings_says_changes_made_now_do_not_last(self):
+        self.assertIn("Anything you change here now lasts only until QuietNet restarts.", self.unread)
+
+    def test_running_without_settings_says_what_to_do_and_where_the_reason_is(self):
+        self.assertIn("What to do: restart QuietNet (on a Pi, <span class=\"mono\">sudo docker restart quietnet</span>).",
+                      self.unread)
+        self.assertIn("<span class=\"mono\">sudo docker logs quietnet</span> shows what QuietNet said as it started.",
+                      self.unread)
+
+    def test_running_without_settings_names_a_damaged_file_that_was_put_aside_on_the_way(self):
+        self.assertIn("${f.file ? `A damaged data file was put to one side as <span class=\"mono\">${esc(f.file)}</span> "
+                      "and was not deleted; nothing else in your saved data was changed.` : ", self.unread)
+
+    def test_running_without_settings_has_no_button_to_put_it_away(self):
+        self.assertNotIn("<button", self.unread)
+
+    def test_the_technical_detail_is_escaped_and_shown_by_both(self):
+        self.assertIn("const tech = f.detail ? ` <span class=\"small\">Technical detail: ${esc(f.detail)}</span>` : '';",
+                      self.notice)
+        self.assertEqual((self.damaged.count("${tech}"), self.unread.count("${tech}")), (1, 1))
+
+    def test_every_value_put_into_the_notice_is_escaped(self):
+        values = re.findall(r"\$\{([^`}]*)\}", self.notice)
+        self.assertEqual([v for v in values if not v.startswith("esc(") and v not in ("tech", "f.file ? ")], [])
+
+    def test_the_label_at_the_top_no_longer_says_the_home_is_protected(self):
+        self.assertIn("} else if(st.start_fault && st.start_fault.kind === 'unread'){\n"
+                      "    pill.textContent = 'Rules not in force'; pill.className = 'pill bad';", self.chrome)
+
+    def test_the_server_sends_what_the_notice_shows(self):
+        with mock.patch.object(server.S, "start_fault", {"kind": "unread", "at": 1.0, "file": "", "detail": "x"}):
+            fault = server.start_fault_view()
+        self.assertEqual(set(fault), {"kind", "at", "file", "folder", "detail"})
+        for field in ("kind", "at", "file", "folder", "detail"):
+            self.assertIn("f." + field, self.notice)
 
 
 class DashboardFixedAddress(unittest.TestCase):

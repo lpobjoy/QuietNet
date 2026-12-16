@@ -222,6 +222,22 @@ TIME_MOST = 4                   # at most this many addresses are handed over
 UPSTREAMS = [("1.1.1.1", 53), ("8.8.8.8", 53)]
 KEEP_DAYS = 30
 MAX_HISTORY_ROWS = 2_000_000   # history is also capped by size, so a chatty device can't fill the SD card
+# Lookups waiting to be saved in the history (log_q). The history writer empties the queue every
+# second, so it only fills while saving is held up: the one-off move to the device tables holds the
+# database for minutes on a big history, and a household makes a few dozen lookups a second at
+# most (a real one of 67 devices made about two), so this is a quarter of an hour at the least.
+# Beyond it a lookup is still answered but not recorded (note_lookup), so the queue can never
+# use up the computer's memory.
+MAX_HISTORY_WAITING = 50_000
+# The most history kept while the database is a stand-in held in memory, because the saved data
+# could not be read at start-up (read_saved_data): enough to show the house at work, little memory.
+MEMORY_HISTORY_ROWS = 50_000
+# A loop that must carry on whatever goes wrong (the history writer, the lookup listeners) says
+# what went wrong at once the first time, and then at most once in this many seconds however
+# often it happens again (Faults). A fault that repeats for every lookup must not fill the log:
+# everything printed is kept by Docker on the Pi's SD card.
+FAULT_QUIET = 3600
+RECEIVE_PAUSE = 0.05           # seconds a lookup listener rests after a fault in the receiving itself (udp_server)
 MAX_DNS_WAITING = 256          # lookups being answered at once; beyond this new ones are dropped (devices retry)
 MAX_DNS_PER_DEVICE = 16        # of those, how many one device may have in hand, so one device can't take them all
 MAX_TCP_CLIENTS = 64           # DNS-over-TCP connections open at once
@@ -450,6 +466,10 @@ class State:
     paused_until = 0.0
     dns_error = None
     dns_port = 53
+    start_fault = None      # what went wrong reading the saved data at start-up, for the dashboard's notice: None,
+                            # or {"kind", "at", "file", "detail"} (see read_saved_data and start_fault_view)
+    memory_only = False     # is the database a stand-in held in memory, because the saved one could not be read?
+    history_dropped = 0     # lookups answered but not recorded, because too many were waiting to be saved (note_lookup)
     dns_ipv6 = False        # also listening for lookups over IPv6?
     local_ip = "127.0.0.1"
     list_state = "idle"     # idle | downloading | error
@@ -593,7 +613,9 @@ read_lock = threading.Lock()
 # S.resolved has a small lock of its own, not db_lock: every allowed lookup records its addresses
 # there before the answer goes back, and it must never wait behind a slow database query.
 resolved_lock = threading.Lock()
-log_q = queue.Queue()
+# Lookups waiting for the history writer. It has an upper limit (see MAX_HISTORY_WAITING) and a
+# lookup never waits for room in it: one that finds it full is answered and not recorded.
+log_q = queue.Queue(MAX_HISTORY_WAITING)
 # Answers from the internet kept for their (shortened) lifetime, so a name asked for again soon is
 # answered here without a round trip. (name, record type, class) -> (expires, stored, reply bytes),
 # both times from time.monotonic(). Oldest first, so the oldest is the one dropped when full.
@@ -776,6 +798,64 @@ def detail(part):
     return lambda text: LOG.note(part, text)
 
 
+def describe_error(error):
+    """An error in a few words for a line of the log: its kind and what it said, such as
+    "KeyError: 'device'" or "OperationalError: database or disk is full"."""
+    said = " ".join(str(error).split())
+    return "%s: %s" % (type(error).__name__, said) if said else type(error).__name__
+
+
+class Faults:
+    """Says what keeps going wrong in a loop that must carry on, without filling the log.
+
+    The first fault is said at once. After that nothing is said for `quiet` seconds, however
+    often it happens again: the faults in between are only counted, and the next line, when one
+    is due, says how many there were. So a fault that repeats for every lookup costs one line an
+    hour, not one a lookup. That matters on a Pi, where everything printed is kept by Docker on
+    the SD card.
+
+    `what` is the plain-English start of the line ("Could not save the history"). `lost` says
+    what it cost, with %d where the number goes ("Lookups missing from the history because of
+    it: %d"); each fault says how many with note()'s `count`, and the line gives the total since
+    the last line, or leaves the sentence out when that is none. Safe to call from several
+    threads. The clock is the steady one (time.monotonic), which a change of the time of day
+    can't move; the tests give their own."""
+
+    def __init__(self, what, lost="", quiet=FAULT_QUIET, clock=time.monotonic):
+        """Nothing has gone wrong yet, so the first fault will be said at once."""
+        self.what, self.lost, self.quiet, self._clock = what, lost, quiet, clock
+        self.said_at = None             # when a line was last said; None before the first
+        self.unsaid = 0                 # faults counted since then
+        self.count = 0                  # what those faults cost (lookups, usually), for the next line
+        self._lock = threading.Lock()
+
+    def note(self, error=None, count=1):
+        """Count one fault that cost `count` of whatever `lost` names, and say so if a line is
+        due. `error` is the error caught, or None when there is none to show. Returns True if a
+        line was said. Raises nothing: a fault in the saying must not end the loop this is there
+        to keep going."""
+        try:
+            with self._lock:
+                now = self._clock()
+                self.unsaid += 1
+                self.count += count
+                if self.said_at is not None and now - self.said_at < self.quiet:
+                    return False
+                line = self.what
+                if error is not None:
+                    line += " (%s)" % describe_error(error)
+                if self.unsaid > 1:
+                    line += ", and this has gone wrong %d times since it was last said" % self.unsaid
+                line += "."
+                if self.lost and self.count:
+                    line += " " + self.lost % self.count + "."
+                self.said_at, self.unsaid, self.count = now, 0, 0
+            say(line, "QuietNet carries on.", flush=True)
+            return True
+        except Exception:
+            return False
+
+
 def why(text):
     """Add a few words to the full log's line for the lookup this thread is answering. Does
     nothing when no such line is being written, which is whenever the full log is off."""
@@ -898,33 +978,51 @@ def sql(statement, args=(), commit=False):
 
 def read_sql(statement, args=()):
     """Run one question about the history on the read-only connection and return all its rows.
-    Holds read_lock, never db_lock. It sees everything the main connection has saved (committed)."""
+    Holds read_lock, never db_lock. It sees everything the main connection has saved (committed).
+
+    While the database is a stand-in held in memory (S.memory_only) there is no second
+    connection, because a database in memory belongs to the one connection that made it: the
+    question then goes to the main connection, holding db_lock like any other."""
+    if S.memory_only:
+        return sql(statement, args)
     with read_lock:
         return read_db.execute(statement, args).fetchall()
 
 
 def open_read_db():
     """Open (or reopen) the read-only connection used by read_sql. 'query_only' makes the
-    database itself refuse any change sent through it."""
+    database itself refuse any change sent through it. While the database is a stand-in held in
+    memory there is none (see read_sql), and one left open on the saved file is closed."""
     global read_db
     with read_lock:
         if read_db is not None:
             read_db.close()
+            read_db = None
+        if S.memory_only:
+            return
         read_db = sqlite3.connect(os.path.join(DATA, "quietnet.db"), check_same_thread=False)
         read_db.execute("PRAGMA query_only=1")
 
 
-def init_db():
+def init_db(in_memory=False):
     """Open (or create) the database, make sure every table exists, and load the saved rules
-    into S. Called once at start-up; the tests call it again to mimic a restart."""
+    into S. Called once at start-up (by read_saved_data, which also deals with a database that
+    can't be read); the tests call it again to mimic a restart.
+
+    With `in_memory` the database is a new, empty one held in memory and the data folder is not
+    touched at all: the stand-in that read_saved_data falls back on when the saved database
+    can't be read, so that every later database call still works. Whatever was loaded into S
+    before is replaced by what that empty database holds, which is nothing."""
     global db
-    os.makedirs(DATA, exist_ok=True)
-    try:
-        os.chmod(DATA, 0o700)       # the folder holds the household's browsing history: owner only
-    except OSError:
-        pass                        # e.g. a mounted volume that does not allow it; carry on
-    db = sqlite3.connect(os.path.join(DATA, "quietnet.db"), check_same_thread=False)
-    db.execute("PRAGMA journal_mode=WAL")
+    if not in_memory:
+        os.makedirs(DATA, exist_ok=True)
+        try:
+            os.chmod(DATA, 0o700)   # the folder holds the household's browsing history: owner only
+        except OSError:
+            pass                    # e.g. a mounted volume that does not allow it; carry on
+    S.memory_only = bool(in_memory)
+    db = sqlite3.connect(":memory:" if in_memory else os.path.join(DATA, "quietnet.db"), check_same_thread=False)
+    db.execute("PRAGMA journal_mode=WAL")   # a database in memory answers that it can't, and stays as it is
     # With the write-ahead log, NORMAL is safe against corruption and avoids forcing the disk after
     # every batch of history - which matters on a Raspberry Pi's SD card. The worst a power cut can
     # lose is the last second or so of history.
@@ -1023,7 +1121,192 @@ def init_db():
     S.moved_steady, S.copy_unwanted = None, False
     load_devices()                  # also loads the names, groups, rules and schedules (load_rules)
     open_read_db()                  # after the tables exist, so it never sees a half-made database
+    S.start_fault = saved_start_notice()    # a damaged database set aside at an earlier start, until the owner has read it
     rules_changed()
+
+
+# ---- a start that cannot read its data must still answer lookups
+#
+# This computer answers DNS for the whole house, so a start-up that stops at an unreadable
+# database leaves the house without internet (and Docker starting QuietNet again for ever).
+# read_saved_data() is start-up's first step and never fails. Two outcomes are kept apart:
+#   - the database file itself is damaged (a power cut while an SD card was being written): the
+#     file is set aside under a name that says when, never deleted, and QuietNet starts afresh;
+#   - anything else (the file is locked, the disk is full, the folder can't be read, a mistake in
+#     the program): the saved data is left exactly as it is, and QuietNet runs on an empty
+#     stand-in database held in memory until it is restarted.
+# Either way lookups are answered and the dashboard says what happened (S.start_fault).
+
+DAMAGED = "quietnet.db.damaged-"   # what the name of a damaged database that was set aside starts with
+# The two things SQLite says about a file that is damaged, as against one it merely can't use now.
+DAMAGE_WORDS = ("not a database", "malformed")
+# The files that belong to one database: itself, and what SQLite keeps beside it while it is open.
+DATABASE_FILES = ("-journal", "-shm", "-wal", "")
+
+
+def database_is_damaged(error):
+    """Does this error, raised while opening the database, mean the file itself is damaged?
+
+    Only when it is exactly sqlite3.DatabaseError saying "file is not a database" or "database
+    disk image is malformed". The kind alone is not enough and neither are the words: a locked
+    database, a full disk, a file that can't be opened and a column a newer version expected are
+    all sqlite3.OperationalError, which is a kind of DatabaseError, and setting a healthy
+    database aside for one of those would throw a household's rules away for nothing."""
+    return type(error) is sqlite3.DatabaseError and any(words in str(error).lower() for words in DAMAGE_WORDS)
+
+
+def close_database():
+    """Close both connections to the database, if they are open, so that its files can be
+    renamed. Whatever goes wrong is ignored: a connection to a damaged file may not close cleanly."""
+    global db, read_db
+    with db_lock:
+        with read_lock:
+            for connection in (db, read_db):
+                try:
+                    if isinstance(connection, sqlite3.Connection):
+                        connection.close()
+                except Exception:
+                    pass
+            db = read_db = None
+
+
+def set_database_aside(now=None):
+    """Rename the database, and the files SQLite keeps beside it, so that a fresh one can be made
+    in its place. Returns the new name of the database file, or '' if it could not be done.
+
+    The name says when: quietnet.db.damaged-20261216-021400, with -wal and -shm after it for the
+    two companions. Nothing is deleted and nothing is written over: a name already taken (a
+    second start within the same second, or a clock that has gone back) is passed over for the
+    next free one. The companions are moved first and the database last, so that a power cut
+    part-way never leaves another database's write-ahead log beside a fresh one, which SQLite
+    would read into it. If any rename fails, those already done are undone and '' is returned:
+    the caller then leaves the data alone. Call with the database closed (close_database)."""
+    path = os.path.join(DATA, "quietnet.db")
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    for extra in [""] + ["-%d" % n for n in range(2, 1000)]:
+        name = DAMAGED + stamp + extra
+        aside = os.path.join(DATA, name)
+        if not any(os.path.lexists(aside + tail) for tail in DATABASE_FILES):
+            break
+    else:
+        return ""
+    moved = []
+    try:
+        for tail in DATABASE_FILES:
+            if os.path.lexists(path + tail):
+                os.rename(path + tail, aside + tail)
+                moved.append(tail)
+    except OSError as e:
+        say("Could not set the damaged data file aside:", e, flush=True)
+        for tail in reversed(moved):
+            try:
+                os.rename(aside + tail, path + tail)
+            except OSError as again:
+                say("... and could not put %s back where it was:" % (name + tail), again, flush=True)
+        return ""
+    try:
+        folder = os.open(DATA, os.O_RDONLY)
+        try:
+            os.fsync(folder)            # so the new names are on the disk before a fresh database is made
+        finally:
+            os.close(folder)
+    except OSError:
+        pass                            # some systems can't do this for a folder; the files are renamed all the same
+    return name
+
+
+def saved_start_notice():
+    """The note of a damaged database that was set aside at an earlier start, as it is shown on
+    the dashboard, or None. It is kept with the settings of the fresh database (set_aside) so
+    that it survives a restart, until the owner says they have read it (dismiss_start_notice).
+    A database held in memory has none: read_saved_data says what happened there."""
+    try:
+        note = json.loads(get_setting("set_aside", "") or "null")
+        if not isinstance(note, dict):
+            return None
+        return {"kind": "damaged", "at": float(note.get("at") or 0), "file": str(note.get("file") or ""),
+                "detail": str(note.get("detail") or "")}
+    except (ValueError, TypeError):
+        return None
+
+
+def dismiss_start_notice():
+    """The owner has read the notice about a damaged database that was set aside: stop showing
+    it. The file itself stays where it is. A notice that QuietNet is running without its saved
+    data is not one that can be put away: it goes when a restart reads the data again."""
+    with db_lock:
+        if S.start_fault and S.start_fault.get("kind") == "damaged":
+            db.execute("DELETE FROM settings WHERE key='set_aside'")
+            db.commit()
+            S.start_fault = None
+
+
+def start_fault_view():
+    """What GET /api/status says about a start-up that could not read the saved data: None when
+    all was well, else the note with the name of the data folder added, for the notice."""
+    return dict(S.start_fault, folder=DATA) if S.start_fault else None
+
+
+def read_saved_data():
+    """Start-up's first step: open the database and load the lists, and whatever goes wrong,
+    come back with QuietNet able to answer lookups. Never raises. See the notes above.
+
+    A damaged database file is set aside (set_database_aside) and a fresh database started in its
+    place, so the house is filtered with the advert lists and the settings a new household has;
+    the note of it is saved in the fresh database and shown until the owner has read it. After
+    any other failure, or if the setting aside or the fresh start fails too, the saved data is
+    left alone and QuietNet runs without it (run_without_saved_data)."""
+    try:
+        init_db()
+    except Exception as e:
+        fault, aside = e, ""
+        say("QuietNet could not read its saved data (%s)." % describe_error(e), flush=True)
+        close_database()
+        if database_is_damaged(e):
+            aside = set_database_aside()
+        if aside:
+            try:
+                init_db()
+                note = {"at": time.time(), "file": aside, "detail": describe_error(e)}
+                set_setting("set_aside", json.dumps(note))
+                S.start_fault = saved_start_notice()
+                say("The data file was damaged, so it has been set aside as %s in the data folder and QuietNet "
+                    "has started afresh. Names, groups, rules, schedules and history are gone until they are "
+                    "set up again; the dashboard says more." % aside, flush=True)
+                fault = None
+            except Exception as again:
+                say("A fresh start could not be made either (%s)." % describe_error(again), flush=True)
+                close_database()
+                fault = again
+        if fault is not None:
+            run_without_saved_data(fault, aside)
+    try:
+        load_lists(downloaded=not S.memory_only)
+    except Exception as e:
+        say("Could not load the lists (%s). Lookups are answered all the same." % describe_error(e), flush=True)
+
+
+def run_without_saved_data(error, aside=""):
+    """Carry on with no saved data at all: an empty stand-in database held in memory, so that
+    every later database call still works, and nothing in the data folder touched.
+
+    The house then gets the built-in advert list and nothing else: no blocked address or
+    service, no schedule, no internet switch and no kill switch, because they could not be read.
+    S.start_fault says so on the dashboard for as long as it lasts, which is until a restart
+    reads the data again; anything the owner changes meanwhile is kept only until then. `aside`
+    is the name a damaged database was set aside under, if one was. Never raises: if even the
+    stand-in can't be made, lookups are still answered, and only the dashboard goes without."""
+    try:
+        init_db(in_memory=True)
+    except Exception as e:
+        say("Could not make a stand-in for the saved data either (%s). Lookups are answered; the dashboard "
+            "may not work until QuietNet is restarted." % describe_error(e), flush=True)
+    S.start_fault = {"kind": "unread", "at": time.time(), "file": aside, "detail": describe_error(error)}
+    untouched = ("The damaged data file is kept as %s and nothing else was changed." % aside if aside
+                 else "The saved data has been left as it is.")
+    say("QuietNet is running without its saved settings: lookups are answered and the built-in advert list is "
+        "used, but no rule, schedule, internet switch or kill switch is in force. %s Restart QuietNet to try "
+        "again." % untouched, flush=True)
 
 
 def load_rules():
@@ -1085,21 +1368,43 @@ def log_writer():
     The DNS path only puts a tuple on log_q, so answering a lookup never waits for the disk.
     This thread gathers a second's worth and saves them in one go (save_history), each against the
     device that made it where that is known. Every ten minutes it also trims the history (see
-    prune_history)."""
+    prune_history).
+
+    Nothing that goes wrong in the saving may end this thread: it is the only thing that empties
+    the queue, so with it gone no history would be saved again until a restart and nothing would
+    say so. Whatever the error (a database fault, or a mistake anywhere in save_history and what
+    it calls), the batch in hand is dropped, not tried again for ever, the fault is said (once,
+    then at most once an hour: see Faults) and the next batch is tried as usual. A trim that
+    fails is said the same way and tried again ten minutes later. Only an
+    ordinary error is caught, so nothing that ends the program is held up here. Lookups that
+    found the queue full and so were never recorded (note_lookup) are reported from here too,
+    because the lookup itself must not stop to print a line."""
     last_prune = 0
+    missing = "Lookups answered but missing from the history because of it: %d"
+    unsaved = Faults("Could not save the history", missing)
+    untrimmed = Faults("Could not trim the history")
+    too_many = Faults("Lookups are being made faster than their history can be saved", missing)
+    dropped = S.history_dropped
     while True:
         batch = [log_q.get()]
         time.sleep(1)
-        while not log_q.empty():
-            batch.append(log_q.get_nowait())
         try:
+            while not log_q.empty():
+                batch.append(log_q.get_nowait())
             with db_lock:
                 save_history(batch)
+        except Exception as e:
+            unsaved.note(e, len(batch))
+        try:
             if time.time() - last_prune > 600:
+                last_prune = time.time()    # noted first: a trim that fails is tried again in ten minutes, not every second
                 prune_history()
-                last_prune = time.time()
-        except sqlite3.Error as e:
-            say("Could not save history:", e)
+        except Exception as e:
+            untrimmed.note(e, 0)
+        now_dropped = S.history_dropped
+        if now_dropped != dropped:
+            too_many.note(None, max(now_dropped - dropped, 0))
+            dropped = now_dropped
 
 
 def history_row(item):
@@ -1232,9 +1537,10 @@ def clear_history(ip=None, device=None):
 def oldest_to_drop():
     """The row number at and below which history is over MAX_HISTORY_ROWS and should go.
     Each new row gets a higher row number than any row already there, so the newest
-    MAX_HISTORY_ROWS rows are the ones above it."""
+    MAX_HISTORY_ROWS rows are the ones above it. While the database is a stand-in held in memory
+    the limit is the much smaller MEMORY_HISTORY_ROWS, so it can't use up the computer's memory."""
     top = sql("SELECT MAX(id) FROM queries")[0][0] or 0
-    return top - MAX_HISTORY_ROWS
+    return top - (MEMORY_HISTORY_ROWS if S.memory_only else MAX_HISTORY_ROWS)
 
 
 # ------------------------------------------------------------------ devices
@@ -2277,9 +2583,15 @@ def device_of_lookup(source, client):
 def note_lookup(client, name, blocked, source=None):
     """Hand one lookup to the history writer (log_q), with the device it belongs to if the map
     knows (device_of_lookup) and the address it really came from, so the writer can ask the map
-    again. Only dictionary lookups and a queue: answering never waits for the database."""
+    again. Only dictionary lookups and a queue: answering never waits for the database, and never
+    for room in the queue either."""
     device = device_of_lookup(source, client) if S.devices_ready else None
-    log_q.put((time.time(), client, name, blocked, device, source))
+    try:
+        log_q.put_nowait((time.time(), client, name, blocked, device, source))
+    except queue.Full:
+        # Saving is held up and MAX_HISTORY_WAITING lookups are waiting already. This one is
+        # answered all the same and only counted: the history writer says so when it next can.
+        S.history_dropped += 1
 
 
 def save_address_use():
@@ -2348,7 +2660,8 @@ def tidy_history(now=None):
     Most lookups get their device as they are made. The rest came from an address not confirmed at
     that moment: a device whose neighbour entry had gone stale, an address new to the network, or
     one whose hardware address was unsettled. Works TIDY_BATCH rows at a time and lets go of
-    db_lock between steps, because the history writer needs that lock and its queue has no limit.
+    db_lock between steps, because the history writer needs that lock and the lookups waiting
+    for it are not recorded once its queue is full (MAX_HISTORY_WAITING).
     Call it without holding db_lock."""
     if not S.devices_ready:
         return 0
@@ -3246,26 +3559,60 @@ def device_keeper():
 
 # ------------------------------------------------------------------ rules
 
-def load_lists():
-    """Load the built-in advert list, the downloaded community and Amazon devices lists (if
-    present) and the service catalogue from their files into S."""
-    path = os.path.join(HERE, "junk_domains.txt")
-    with open(path) as f:
-        S.junk_builtin = {l.strip().lower() for l in f if l.strip() and not l.startswith("#")}
-    if os.path.exists(COMMUNITY_FILE):
-        with open(COMMUNITY_FILE) as f:
-            S.junk_community = {l.strip() for l in f if l.strip()}
-    if os.path.exists(AMAZON_FILE):
-        with open(AMAZON_FILE) as f:
-            S.junk_amazon = {l.strip() for l in f if l.strip()}
-    if os.path.exists(MAKERS_FILE):
-        with open(MAKERS_FILE, encoding="utf-8") as f:
-            S.makers = dict(l.rstrip("\n").split("\t", 1) for l in f if "\t" in l)
+def load_lists(downloaded=True):
+    """Load the built-in advert list, the downloaded community and Amazon devices lists and the
+    makers' register (if present) and the service catalogue from their files into S.
+
+    Each is read by itself, and one that can't be read is said and left out: the downloaded
+    files are written in place, so a power cut can leave one cut short or with bytes that are
+    not text, and a list must never be what stops QuietNet starting. The downloaded ones are
+    read as UTF-8 with anything that isn't text replaced; a line spoilt that way matches no real
+    name. With `downloaded` false the two downloaded advert lists are not read and S holds
+    neither: that is how QuietNet runs when its saved settings could not be read
+    (read_saved_data), with the built-in list only, since the addresses the household chose to
+    allow could not be read either."""
+    try:
+        with open(os.path.join(HERE, "junk_domains.txt"), encoding="utf-8", errors="replace") as f:
+            S.junk_builtin = {l.strip().lower() for l in f if l.strip() and not l.startswith("#")}
+    except Exception as e:
+        say("Could not read the built-in advert list, so it is not in use (%s)." % describe_error(e), flush=True)
+    S.junk_community = read_download(COMMUNITY_FILE, "community list", read_name_list, set()) if downloaded else set()
+    S.junk_amazon = read_download(AMAZON_FILE, "Amazon devices list", read_name_list, set()) if downloaded else set()
+    S.makers = read_download(MAKERS_FILE, "register of device makers", read_makers, {})
     count_junk()
-    with open(os.path.join(HERE, "services.json")) as f:
-        S.services = json.load(f)
-    S.svc_names = {v["id"]: v["name"] for v in S.services}
-    S.dom2svc = {d: v["id"] for v in S.services for d in v["domains"]}
+    try:
+        with open(os.path.join(HERE, "services.json"), encoding="utf-8") as f:
+            services = json.load(f)
+        names, owners = {v["id"]: v["name"] for v in services}, {d: v["id"] for v in services for d in v["domains"]}
+        S.services, S.svc_names, S.dom2svc = services, names, owners
+    except Exception as e:
+        say("Could not read the list of services that can be blocked, so none can be until QuietNet is "
+            "restarted (%s)." % describe_error(e), flush=True)
+
+
+def read_download(path, what, read, nothing):
+    """One downloaded file read with `read`, or `nothing` when it is not there or can't be read.
+    A file that can't be read is said, and is not what stops QuietNet: see load_lists."""
+    try:
+        return read(path) if os.path.exists(path) else nothing
+    except Exception as e:
+        say("Could not read the downloaded %s, so it is not in use until it is downloaded again (%s)."
+            % (what, describe_error(e)), flush=True)
+        return nothing
+
+
+def read_name_list(path):
+    """The names in a downloaded advert list, one to a line. Bytes that are not text are
+    replaced, not refused (see load_lists)."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return {l.strip() for l in f if l.strip()}
+
+
+def read_makers(path):
+    """The downloaded register of who made which hardware addresses: on each line the first
+    half of a hardware address, a tab, and the maker. Bytes that are not text are replaced."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return dict(l.rstrip("\n").split("\t", 1) for l in f if "\t" in l)
 
 
 def count_junk():
@@ -5018,12 +5365,22 @@ def udp_server(sock, shares=None):
     On the IPv6 socket, lookups from outside the home network are dropped unanswered.
     On Linux, each answer leaves from the address its lookup was sent to (see ask_for_reply_address).
     The workers are daemon threads, so lookups still in hand never hold up the program's end
-    (see Workers)."""
+    (see Workers).
+
+    Nothing that goes wrong with one lookup may end this loop: with it gone nothing answers
+    over UDP, which is the house's internet, until a restart. Whatever the error, that lookup
+    is dropped (the device asks again), what it held is given back, the fault is said (once,
+    then at most once an hour, however many lookups it spoils: see Faults) and the next lookup
+    is taken as usual. Only an ordinary error is caught, so nothing that ends the program is
+    held up here."""
     pool = Workers(64)
     with_address = ask_for_reply_address(sock)
     slots = threading.BoundedSemaphore(MAX_DNS_WAITING)
     on_ipv6 = sock.family == socket.AF_INET6
     shares = shares or Shares()
+    unanswered = "Lookups left unanswered because of it, which the devices ask again: %d"
+    not_taken = Faults("A lookup could not be taken in", unanswered)
+    not_answered = Faults("A lookup could not be answered", unanswered)
 
     def give_back(who):
         """Give back what one lookup held: one of the device's share (`who` is the share it was
@@ -5039,7 +5396,7 @@ def udp_server(sock, shares=None):
             if resp:
                 send_answer(sock, resp, addr, source)
         except Exception as e:
-            say("Lookup problem:", e)
+            not_answered.note(e)
         finally:
             give_back(who)
 
@@ -5048,22 +5405,37 @@ def udp_server(sock, shares=None):
             data, addr, source = receive_lookup(sock, with_address)
         except (OSError, ValueError):
             continue
-        if on_ipv6 and not v6_source_allowed(addr[0]):
-            continue                        # from outside the home: no answer at all (see v6_source_allowed)
-        who = share_key(addr[0])
-        if not shares.take(who, MAX_DNS_PER_DEVICE):
+        except Exception as e:
+            # Not expected from the receiving. A short rest, in case it fails again at once
+            # without waiting for a lookup, which would otherwise keep a processor busy for nothing.
+            not_taken.note(e)
+            time.sleep(RECEIVE_PAUSE)
             continue
-        if not slots.acquire(blocking=False):
-            shares.give_back(who)
-            continue
+        holding = None                      # the share this lookup has taken, with one of the house's slots
         try:
-            pool.submit(functools.partial(work, who), data, addr, source)
-        except RuntimeError:
-            # Python would not start a thread for it: the program is ending, or the computer has
-            # no room for one more. Either way this lookup is dropped, quietly, and the device
-            # asks again. Left alone, the error would end this listener with a traceback, which
-            # used to be printed after "QuietNet stopped." when a lookup arrived at that moment.
-            give_back(who)
+            if on_ipv6 and not v6_source_allowed(addr[0]):
+                continue                    # from outside the home: no answer at all (see v6_source_allowed)
+            who = share_key(addr[0])
+            if not shares.take(who, MAX_DNS_PER_DEVICE):
+                continue
+            if not slots.acquire(blocking=False):
+                shares.give_back(who)
+                continue
+            holding = who
+            try:
+                pool.submit(functools.partial(work, who), data, addr, source)
+            except RuntimeError:
+                # Python would not start a thread for it: the program is ending, or the computer has
+                # no room for one more. Either way this lookup is dropped, quietly, and the device
+                # asks again. Left alone, the error would end this listener with a traceback, which
+                # used to be printed after "QuietNet stopped." when a lookup arrived at that moment.
+                holding = None
+                give_back(who)
+        except Exception as e:
+            # Anything else, anywhere between receiving a lookup and handing it to a worker.
+            if holding is not None:
+                give_back(holding)
+            not_taken.note(e)
 
 
 class TCPHandler(socketserver.BaseRequestHandler):
@@ -7249,8 +7621,16 @@ def make_announcer():
     """The trial that announces this computer as an IPv6 DNS server (announcer.py), switched on
     only if the owner has saved it so ("dns_announce" in the settings table; off otherwise). It
     is given the two things it asks the filter: whether lookups are taken over IPv6 on port 53,
-    and whether there is a reason to hold back (announce_hold_reason)."""
-    return announcer.Announcer(ipv6_dns_listening, on=get_setting("dns_announce", "0") == "1",
+    and whether there is a reason to hold back (announce_hold_reason).
+
+    A choice that can't be read counts as off. That can only be when the saved data could not be
+    read at start-up and not even a stand-in for it could be made (read_saved_data); start-up
+    must still get as far as the dashboard then, and the trial is off unless switched on."""
+    try:
+        on = get_setting("dns_announce", "0") == "1"
+    except Exception:
+        on = False
+    return announcer.Announcer(ipv6_dns_listening, on=on,
                                hold_reason=announce_hold_reason, log=voice("announcement trial"))
 
 
@@ -7798,6 +8178,9 @@ def api_status():
     total, blocked = read_sql("SELECT COUNT(*), COALESCE(SUM(blocked),0) FROM queries WHERE ts>?", (now - 86400,))[0]
     return {
         "ip": S.local_ip, "dns_ok": S.dns_error is None, "dns_error": S.dns_error, "dns_port": S.dns_port,
+        # None, or what went wrong reading the saved data at start-up: a damaged database that
+        # was set aside, or QuietNet running without its saved settings (read_saved_data).
+        "start_fault": start_fault_view(),
         "paused_for": max(0, int(S.paused_until - now)), "junk_on": S.junk_on,
         "other_dns_all": S.other_dns_all, "no_ipv6_all": S.no_ipv6_all, "ipv6_steer": S.ipv6_steer,
         "kill": "all" in S.off, "clock": time.strftime("%H:%M"),
@@ -9006,7 +9389,17 @@ class Web(BaseHTTPRequestHandler):
             if not remove():
                 return self.send_json({"error": "The list is being downloaded. Try again in a moment."}, 409)
             return self.send_json({"ok": True})
+        if path == "/api/start-notice":       # "I have read this", on the notice about a damaged database set aside
+            if body.get("read") is not True:
+                return self.send_error(400)
+            dismiss_start_notice()
+            return self.send_json({"ok": True, "start_fault": start_fault_view()})
         if path == "/api/clear-history":
+            if S.memory_only:
+                # The saved history can't be reached, so it can't be forgotten: saying "done"
+                # would be untrue, and the history would be back at the next good start.
+                return self.send_json({"error": "QuietNet could not read its saved data when it started, so it "
+                                       "can't forget the saved history just now. Restart QuietNet, then try again."}, 409)
             ip = body.get("ip")
             device = device_number(body.get("device"))
             if "device" in body and device is None and not ip:
@@ -9034,6 +9427,11 @@ def start_up(args, stop):
     """Start everything, in order: database, lists, DNS filter, enforcer, device keeper, cloud
     link. Then open the dashboard's port, start the trial announcer, and return the dashboard's
     web server, ready to serve.
+
+    The database and the lists are read by read_saved_data(), which never fails: this computer
+    answers DNS for the whole house, so saved data that can't be read (a database damaged by a
+    power cut, a full disk, a list cut short) must not keep the filter from starting. It sets
+    a damaged database aside or runs without the saved settings, and says which on the dashboard.
 
     `stop` is the StopRequest, which is already listening. It is looked at before the enforcer
     and before the cloud link, the two things that need cleaning up or can take a while to start
@@ -9065,8 +9463,7 @@ def start_up(args, stop):
     inside the test program, and anything without a stand-in would be started there for real.
     A test in that file fails until every name used here is accounted for."""
     global ENF, CA, BROWSER, AN
-    init_db()
-    load_lists()
+    read_saved_data()                   # never fails: a house whose data can't be read still gets its lookups answered
     S.local_ip = find_local_ip()
     threading.Thread(target=log_writer, daemon=True).start()
     if not args.no_device_names:

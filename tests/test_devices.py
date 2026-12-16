@@ -9,6 +9,8 @@ device list and activity by device, and the one-off move of an older household's
 Nothing here reads the real neighbour table or runs a system tool: every look is handed a
 stand-in table. The older-household tests build their database in a throwaway folder.
 """
+import contextlib
+import io
 import os
 import queue
 import shutil
@@ -674,6 +676,134 @@ class HistoryAgainstTheDevice(Devices):
             answered = done.wait(10)
         t.join(10)
         self.assertTrue(answered)
+
+
+class TheWriterCarriesOn(Devices):
+    """The history writer is the only thing that empties the queue of lookups waiting to be
+    saved. Nothing that goes wrong in the saving may end it: no history would be saved again
+    until a restart, and nothing would say so."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server.S, "history_dropped", 0)
+        server.S.history_dropped = 0
+
+    def failing(self, error, times=1):
+        """A stand-in for save_history whose first `times` batches fail with `error`, each while
+        one more lookup arrives; batches after that are saved for real. Returns the stand-in and
+        the list it keeps of the names in each batch it was handed."""
+        real, batches = server.save_history, []
+
+        def save(batch):
+            """Note the batch; fail or save it."""
+            batches.append([item[2] for item in batch])
+            if len(batches) <= times:
+                server.note_lookup(OLD_SPOT, "later%d.example.com" % len(batches), 0)
+                raise error
+            real(batch)
+        return save, batches
+
+    def write(self, save=None, prune=None):
+        """Run the history writer on what is waiting, without its one-second pause, until it
+        goes back to wait with nothing there. Returns what it printed."""
+        waiting, said = server.log_q.get, io.StringIO()
+
+        def get_or_stop():
+            """Hand over the next waiting lookup, or end the run when there is none."""
+            if server.log_q.empty():
+                raise WriterStop()
+            return waiting()
+        with mock.patch.object(server.time, "sleep", lambda seconds: None), \
+                mock.patch.object(server.log_q, "get", get_or_stop), \
+                mock.patch.object(server, "save_history", save or server.save_history), \
+                mock.patch.object(server, "prune_history", prune or mock.Mock()), \
+                contextlib.redirect_stdout(said):
+            try:
+                server.log_writer()
+            except WriterStop:
+                pass
+        return said.getvalue()
+
+    def test_an_unexpected_error_in_saving_does_not_end_the_writer(self):
+        save, batches = self.failing(KeyError("device"))
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        self.write(save)
+        self.assertEqual(batches, [["first.example.com"], ["later1.example.com"]])
+
+    def test_the_batch_after_one_that_could_not_be_saved_is_saved(self):
+        save, _ = self.failing(KeyError("device"))
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        self.write(save)
+        self.assertEqual(self.filed(), {"later1.example.com": None})
+
+    def test_a_batch_that_could_not_be_saved_is_dropped_and_not_tried_again(self):
+        save, batches = self.failing(KeyError("device"), times=3)
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        self.write(save)
+        self.assertEqual(sum(batch.count("first.example.com") for batch in batches), 1)
+
+    def test_a_database_fault_in_saving_does_not_end_the_writer_either(self):
+        save, _ = self.failing(sqlite3.OperationalError("disk I/O error"))
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        self.write(save)
+        self.assertEqual(self.filed(), {"later1.example.com": None})
+
+    def test_a_mistake_in_working_out_a_rows_device_does_not_end_the_writer(self):
+        """The real save, failing where the code changed most recently: finding the device."""
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        with mock.patch.object(server, "device_of_lookup", side_effect=TypeError("unhashable type: 'list'")):
+            said = self.write()
+        self.assertIn("Could not save the history (TypeError: unhashable type: 'list')", said)
+
+    def test_a_fault_in_saving_is_said_in_plain_words_with_what_it_cost(self):
+        save, _ = self.failing(KeyError("device"))
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(save)
+        self.assertIn("Could not save the history (KeyError: 'device'). Lookups answered but missing from the "
+                      "history because of it: 1. QuietNet carries on.", said)
+
+    def test_a_fault_in_saving_that_repeats_is_said_once_not_every_time(self):
+        save, batches = self.failing(KeyError("device"), times=5)
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(save)
+        self.assertEqual((len(batches), said.count("Could not save the history")), (6, 1))
+
+    def test_a_trim_that_fails_does_not_end_the_writer(self):
+        def trim():
+            """The ten-minute trim fails, while one more lookup arrives."""
+            server.note_lookup(OLD_SPOT, "later.example.com", 0)
+            raise sqlite3.OperationalError("database or disk is full")
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        self.write(prune=trim)
+        self.assertEqual(self.filed(), {"first.example.com": None, "later.example.com": None})
+
+    def test_a_trim_that_fails_is_said_and_left_for_ten_minutes(self):
+        trim = mock.Mock(side_effect=lambda: (server.note_lookup(OLD_SPOT, "later.example.com", 0), 1 / 0))
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(prune=trim)
+        self.assertEqual(trim.call_count, 1)                  # two batches were saved, a second apart
+        self.assertIn("Could not trim the history (ZeroDivisionError: division by zero). QuietNet carries on.", said)
+
+    def test_lookups_that_found_the_queue_full_are_reported_by_the_writer(self):
+        real = server.save_history
+
+        def save(batch):
+            """Save as usual, while three lookups find the queue full."""
+            server.S.history_dropped += 3
+            real(batch)
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        said = self.write(save)
+        self.assertIn("Lookups are being made faster than their history can be saved. Lookups answered but "
+                      "missing from the history because of it: 3.", said)
+
+    def test_nothing_is_said_while_all_is_well(self):
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        self.assertEqual(self.write(), "")
+
+    def test_only_an_ordinary_error_is_caught_so_the_end_of_the_program_is_never_held_up(self):
+        server.note_lookup(OLD_SPOT, "first.example.com", 0)
+        with self.assertRaises(SystemExit):
+            self.write(mock.Mock(side_effect=SystemExit()))
 
 
 class TheCleanUpPass(Devices):
@@ -2512,7 +2642,7 @@ class StartUp(unittest.TestCase):
         threads.Thread = Thread
         swaps = [
             mock.patch.object(server, "init_db", lambda: order.append("init_db")),
-            mock.patch.object(server, "load_lists", lambda: None),
+            mock.patch.object(server, "load_lists", lambda **how: None),
             mock.patch.object(server, "find_local_ip", lambda: PI),
             mock.patch.object(server, "start_dns", lambda port: order.append("start_dns")),
             mock.patch.object(server, "threading", threads),

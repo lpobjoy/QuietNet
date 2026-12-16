@@ -918,6 +918,36 @@ function askPreview({title, intro, blocks, notes, buttons}){
 }
 
 /* ---------- top of page ---------- */
+// What went wrong reading the saved data when QuietNet started (start_fault in the status), as a
+// notice at the top of every page. 'damaged': the data file was damaged, so it was put to one side
+// and QuietNet began afresh; shown until the owner presses the button. 'unread': QuietNet is running
+// without its saved settings, for as long as that lasts. An older Pi sends neither, and nothing is shown.
+function startNotice(f){
+  if(!f) return '';
+  const tech = f.detail ? ` <span class="small">Technical detail: ${esc(f.detail)}</span>` : '';
+  if(f.kind === 'damaged') return `<div class="notice danger flex"><span><b>QuietNet's saved data was damaged, so it has started afresh.</b>
+      When QuietNet started (${esc(ago(f.at))}) it could not read its data file, which can happen when the power is cut
+      while the file is being written. So that your home kept its internet, it put the damaged file to one side and
+      began again. Adverts and trackers are being blocked, but your device names, groups, rules, schedules and history
+      are gone: nothing you had blocked or switched off is in force until you set it up again.
+      The damaged file was not deleted. It is <span class="mono">${esc(f.file)}</span> in QuietNet's data folder
+      (<span class="mono">${esc(f.folder)}</span>; on a Pi that is inside the Docker volume
+      <span class="mono">quietnet_quietnet-data</span>). It may still hold some of your history, and QuietNet will
+      never delete it: remove it yourself when you no longer want it kept.
+      What to do: set up your groups, rules and schedules again, then press the button.${tech}</span>
+      <button class="btn" data-act="startread">I have read this</button></div>`;
+  if(f.kind === 'unread') return `<div class="notice danger"><b>QuietNet could not read its saved settings when it started,
+      so your rules are not in force.</b> Lookups are being answered and the built-in advert list is in use, but
+      nothing else is: no address or service you blocked, no schedule, no "internet off" switch, no kill switch and no
+      "Cut live connections", because they could not be read.
+      ${f.file ? `A damaged data file was put to one side as <span class="mono">${esc(f.file)}</span> and was not deleted; nothing else in your saved data was changed.` : 'Your saved data has been left as it is.'}
+      Anything you change here now lasts only until QuietNet restarts.
+      What to do: restart QuietNet (on a Pi, <span class="mono">sudo docker restart quietnet</span>). If this notice is
+      still here afterwards, the technical detail says why, and on a Pi
+      <span class="mono">sudo docker logs quietnet</span> shows what QuietNet said as it started.${tech}</div>`;
+  return '';
+}
+
 function renderChrome(){
   const st = S.status;
   document.querySelectorAll('.tabs .tab').forEach(b => {
@@ -927,7 +957,7 @@ function renderChrome(){
   });
   if(!st) return;
   const pill = $('pill');
-  let banners = '';
+  let banners = startNotice(st.start_fault);
   if(!st.dns_ok){
     pill.textContent = 'Not working'; pill.className = 'pill bad';
     banners += `<div class="notice danger"><b>QuietNet couldn't start its filter.</b> Another program on this computer is
@@ -943,6 +973,8 @@ function renderChrome(){
     banners += `<div class="notice warn flex"><span><b>Advert blocking is paused</b> for another
       ${num(Math.ceil(st.paused_for/60))} min. Blocked services and switched-off devices stay blocked.</span>
       <button class="btn" data-act="resume">Turn advert blocking back on now</button></div>`;
+  } else if(st.start_fault && st.start_fault.kind === 'unread'){
+    pill.textContent = 'Rules not in force'; pill.className = 'pill bad';
   } else {
     pill.textContent = 'Protecting your home'; pill.className = 'pill';
   }
@@ -2120,6 +2152,8 @@ const actions = {
     await api('/api/kill', {on:true}).catch(oops); refresh(true);
   },
   async unkill(){ await api('/api/kill', {on:false}).catch(oops); refresh(true); },
+  // "I have read this", on the notice about a damaged data file that was put to one side.
+  async startread(){ await api('/api/start-notice', {read:true}).catch(oops); refresh(true); },
   schednew(d){
     const bedtime = d.preset === 'bedtime';
     S.edit = {name: bedtime ? 'Bedtime' : '', scope: d.scope || (bedtime && S.groups[0] ? 'group:' + S.groups[0].id : 'all'),
