@@ -2725,7 +2725,12 @@ def move_rules_to_devices(now):
       - CERTAIN evidence only moves rules onto a device: the old record of which hardware address
         the rules under an address belong to (device_mac; failing that, the hardware address noted
         when "cut live connections" was switched on). Paused or not: a pause meant "these are that
-        device's, and it is not here".
+        device's, and it is not here". That holds at a number this computer now has on its
+        other connection too (S.own_addresses), so long as the card's own hardware address is
+        known (S.own_cards) and the record names another: the device had the number first, and
+        its internet switch must not be left on this computer, where it would apply to nothing.
+        With no record, or with the card not known, what is under such a number is kept with
+        this computer, as it always was for its main address.
       - With no such record, a group or rules stay with the NUMBER: they go to a device known only
         by that address, and keep applying to lookups from it, as rules kept under an address
         always did. When a device QuietNet can tell apart is seen there, it is given them for now
@@ -2756,6 +2761,10 @@ def move_rules_to_devices(now):
     home page."""
     router = home_router() or S.router
     this_computer = {"127.0.0.1", "::1", S.local_ip} | set(S.own_addresses)
+    # This computer's other addresses, each with the hardware address of the card that has it
+    # ('' where that could not be read), and every hardware address this computer is known to have.
+    others = {addr: S.own_cards.get(addr, "") for addr in set(S.own_addresses) - {S.local_ip}}
+    own_cards = {mac for mac in S.own_cards.values() if mac}
     shared = {mac for (mac,) in db.execute("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
     groups = dict(db.execute("SELECT id, name FROM groups"))
     schedules = dict(db.execute("SELECT id, name FROM schedules"))
@@ -2844,7 +2853,7 @@ def move_rules_to_devices(now):
     counts = {"moved": 0, "held": 0, "conflicts": 0, "names_lost": 0}
     for addr in sorted(carried):
         things, mac = carried[addr], owner.get(addr, "")
-        if addr in this_computer:
+        if addr in this_computer and not (mac and addr in others and others[addr] and mac not in own_cards):
             number, certain = pi, True
         elif router and addr == router:
             number, certain = hub, True

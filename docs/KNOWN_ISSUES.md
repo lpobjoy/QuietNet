@@ -488,7 +488,7 @@ Four independent reviewers read the change above, each followed by a checker who
 | **An address nothing had been seen at kept the old device's name without limit.** | Forgotten after six hours unseen (`slot["seen"]`). |
 | **A description was reused by web address alone**, so a speaker taking another's address got the other's room. | Reused only for the hardware address it was downloaded from. |
 | **On macOS this computer's old row was neither hidden nor deleted.** | Known by the hardware address the scan found at its present address (`own_scan_mac()`). |
-| **On a database not yet moved, history under this computer's second address listed it as a device.** | Counted on this computer's own entry; the move files it under this computer. |
+| **On a database not yet moved, history under this computer's second address listed it as a device.** | Counted on this computer's own entry; the move files it under this computer. Rules under that number stay with this computer too, except where the old record names another device's hardware address and the card's own is known: those go with the device (`move_rules_to_devices()`), so an internet switch is never left where it applies to nothing. |
 | **Tests that would pass whatever the code did**, manual steps that named a control that does not exist, and docs that no longer matched. | Tests serve a good description in bad pieces and one over the size limit; steps 104 and 105 reworded; the docs corrected. |
 
 ### Found in a real household: a Pi on cable and Wi-Fi at once (14 December)

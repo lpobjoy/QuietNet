@@ -1888,6 +1888,98 @@ class TheMoveWithThisComputerOnTwoConnections(OlderHousehold):
         self.assertEqual(self.device_of(self.SECOND)[:2], ("addr", "addr:" + self.SECOND))
 
 
+class TheMoveOfRulesUnderThisComputersOtherAddress(OlderHousehold):
+    """An older database holds a name and "internet off" under the number that is now this
+    computer's Wi-Fi address."""
+    SECOND, WIFI_CARD, TABLET = "192.168.1.61", "00:11:22:33:44:61", "5e:00:11:22:33:44"
+    record = None                               # the hardware address the old record gives the rules to
+
+    def household(self, old):
+        super().household(old)
+        old.execute("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,?)",
+                    (self.now - 50, self.SECOND, "wifi.example.com", 0))
+        old.execute("INSERT INTO internet_off VALUES(?)", ("device:" + self.SECOND,))
+        old.execute("INSERT INTO devices VALUES(?,?)", (self.SECOND, "Kid's tablet"))
+        if self.record:
+            old.execute("INSERT INTO device_mac(ip, mac, paused) VALUES(?,?,1)", (self.SECOND, self.record))
+            old.execute("INSERT INTO known_macs VALUES(?,?,?,?)",
+                        (self.TABLET, "192.168.1.72", self.now - 86400, self.now - 60))
+
+    def move(self, card):
+        """Run the move with the Wi-Fi address known to be this computer's, on the card given."""
+        server.S.own_addresses, server.S.own_cards = {PI, self.SECOND}, {self.SECOND: card}
+        self.addCleanup(setattr, server.S, "own_addresses", set())
+        self.addCleanup(setattr, server.S, "own_cards", {})
+        self.assertEqual(server.move_to_devices(), "ready")
+
+    def switched_off(self):
+        return [scope for (scope,) in server.sql("SELECT scope FROM internet_off")]
+
+    def said_kept_with_this_computer(self):
+        return any(self.SECOND in line and "kept with this computer" in line for line in server.S.move_report)
+
+
+class RulesWithNoRecordOfWhose(TheMoveOfRulesUnderThisComputersOtherAddress):
+    def test_they_are_kept_with_this_computer_and_the_report_says_so(self):
+        self.move(self.WIFI_CARD)
+        self.assertEqual(self.switched_off(), ["dev:%d" % server.S.pi_device])
+        self.assertTrue(self.said_kept_with_this_computer())
+
+    def test_no_device_is_made_at_the_address(self):
+        self.move(self.WIFI_CARD)
+        self.assertEqual(server.sql("SELECT id FROM device WHERE key=?", ("addr:" + self.SECOND,)), [])
+
+
+class RulesRecordedAsAnotherDevices(TheMoveOfRulesUnderThisComputersOtherAddress):
+    record = TheMoveOfRulesUnderThisComputersOtherAddress.TABLET
+
+    def tablet(self):
+        return server.sql("SELECT device FROM device_hw WHERE mac=?", (self.TABLET,))[0][0]
+
+    def test_they_go_with_the_device_the_record_names(self):
+        self.move(self.WIFI_CARD)
+        self.assertEqual(self.switched_off(), ["dev:%d" % self.tablet()])
+        self.assertFalse(self.said_kept_with_this_computer())
+
+    def test_the_name_goes_with_that_device_and_not_onto_this_computer(self):
+        self.move(self.WIFI_CARD)
+        self.assertEqual(server.sql("SELECT name FROM device WHERE id=?", (self.tablet(),)), [("Kid's tablet",)])
+        self.assertEqual(server.sql("SELECT name FROM device WHERE id=?", (server.S.pi_device,)), [("",)])
+
+    def test_they_stay_with_this_computer_when_its_cards_hardware_address_is_not_known(self):
+        self.move("")
+        self.assertEqual(self.switched_off(), ["dev:%d" % server.S.pi_device])
+        self.assertTrue(self.said_kept_with_this_computer())
+
+
+class RulesRecordedAsThisComputersOwnCard(TheMoveOfRulesUnderThisComputersOtherAddress):
+    record = TheMoveOfRulesUnderThisComputersOtherAddress.WIFI_CARD
+
+    def test_they_are_kept_with_this_computer(self):
+        self.move(self.WIFI_CARD)
+        self.assertEqual(self.switched_off(), ["dev:%d" % server.S.pi_device])
+        self.assertTrue(self.said_kept_with_this_computer())
+
+
+class TheKeeperBeforeTheMove(OlderHousehold):
+    class Stop(BaseException):
+        """Raised by the stand-in for sleeping, to end the keeper's endless loop."""
+
+    def test_the_keeper_reads_this_computers_addresses_before_the_move(self):
+        def stop(seconds):
+            raise self.Stop()
+        second, known = "192.168.1.61", []
+        self.addCleanup(setattr, server.S, "own_addresses", set())
+        self.addCleanup(setattr, server.S, "own_cards", {})
+        with mock.patch.object(server.time, "sleep", stop), \
+                mock.patch.object(server, "home_connections", lambda: [{"address": PI}, {"address": second}]), \
+                mock.patch.object(server, "move_to_devices", lambda: known.append(set(server.S.own_addresses))), \
+                mock.patch.object(server.enforcer, "interface_and_gateway", lambda: ("wlan0", ROUTER)):
+            with self.assertRaises(self.Stop):
+                server.device_keeper()
+        self.assertEqual(known, [{PI, second}])
+
+
 class TheMoveWithTrickyHouseholds(OlderHousehold):
     def household(self, old):
         now = self.now
