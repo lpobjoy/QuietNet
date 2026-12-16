@@ -2453,6 +2453,17 @@ class DashboardNameYourDevices(unittest.TestCase):
         self.assertIn("const ip = String(row.key).slice(1), d = S.devices.find(x => x.ip === ip);", follow)
         self.assertIn("if(!needsNaming(d) && !(row.kept && nameToSend(d.name) === row.kept.name)) return;", follow)
 
+    def test_the_guide_for_agents_keeps_the_one_named_device_a_row_may_follow_its_address_to(self):
+        # The guide once said a row never follows its address "to a device that is already named".
+        # followRows() does, and must, when the name is the one that row has just saved: naming an
+        # address with no device yet is what gives it a number. Code tidied to match the old
+        # wording would mark every such row as no longer listed straight after its save.
+        guide = " ".join(read("AGENTS.md").split())
+        said = guide[guide.index("(`followRows()`)"):][:400]      # what the guide says straight after naming the function
+        self.assertNotIn("never to a device that is already named", said)
+        self.assertIn("never to a device that has a row already, or that is named with anything but the name this row has just saved",
+                      said)
+
     def test_a_row_never_follows_an_address_to_a_device_that_has_a_row_already(self):
         self.assertIn("if(!d || rows.has(keyOf(d))) return;", self.part("followRows"))
 
