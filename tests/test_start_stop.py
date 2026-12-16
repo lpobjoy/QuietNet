@@ -1599,6 +1599,125 @@ class DamagedDatabase(SavedData):
         fault = server.api_status()["start_fault"]
         self.assertEqual((fault["kind"], fault["file"], fault["folder"]), ("damaged", self.set_aside()[0], self.folder))
 
+    def no_room(self):
+        """From now until the test ends, no database can be made in the data folder (the disk is
+        full): one that is there is opened as usual, and the stand-in in memory can be made.
+        Returns the stand-in for init_db, so a test can stop it when room is made."""
+        real = server.init_db
+
+        def disk_full(in_memory=False):
+            """Refuse to make a database where there is none, or only a file with nothing in it."""
+            if not in_memory and not (os.path.isfile(self.path) and os.path.getsize(self.path)):
+                raise sqlite3.OperationalError("database or disk is full")
+            real(in_memory)
+        full = mock.patch.object(server, "init_db", disk_full)
+        full.start()
+        self.addCleanup(full.stop)
+        return full
+
+    def restarted_with_still_no_room(self, left_behind=None):
+        """A damaged household whose file is set aside at a start with no room for a fresh
+        database, and which is then restarted, as its notice asks, with still no room.
+        `left_behind` is what the first start left of the database it could not make: nothing,
+        or a file holding these bytes. `self.said` holds what the restart alone printed."""
+        self.damaged_household()
+        full = self.no_room()
+        self.restart()
+        if left_behind is not None:
+            self.write("quietnet.db", left_behind)
+        self.said = io.StringIO()
+        self.restart()
+        return full
+
+    def test_a_restart_while_no_fresh_database_can_be_made_still_names_the_file(self):
+        """The first notice says a restart will not bring the rules back. The restart, with the
+        card still full, must not then say the saved data was left as it is."""
+        self.restarted_with_still_no_room()
+        fault = server.S.start_fault
+        self.assertEqual((fault["kind"], fault["file"], server.S.memory_only), ("unread", self.set_aside()[0], True))
+
+    def test_a_restart_that_finds_only_an_empty_file_where_the_database_should_be_still_names_the_file(self):
+        """SQLite may leave a file with nothing in it where it could not make a database."""
+        self.restarted_with_still_no_room(left_behind=b"")
+        self.assertEqual(server.S.start_fault["file"], self.set_aside()[0])
+
+    def test_the_log_at_such_a_restart_still_says_a_restart_will_not_bring_the_rules_back(self):
+        self.restarted_with_still_no_room()
+        self.assertIn("The damaged data file is kept as %s in the data folder, and no fresh one could be made in its "
+                      "place. Restarting QuietNet will not bring the names, groups, rules, schedules and history back"
+                      % self.set_aside()[0], self.said.getvalue())
+
+    def test_the_log_at_such_a_restart_does_not_say_the_saved_data_was_left_as_it_is(self):
+        self.restarted_with_still_no_room()
+        self.assertNotIn("left as it is", self.said.getvalue())
+
+    def test_such_a_restart_gives_the_reason_no_fresh_database_could_be_made(self):
+        """The notice says its technical detail tells why, if it is still there after a restart."""
+        self.restarted_with_still_no_room()
+        self.assertEqual(server.api_status()["start_fault"]["detail"], "OperationalError: database or disk is full")
+
+    def test_such_a_restart_sets_nothing_more_aside(self):
+        self.restarted_with_still_no_room(left_behind=b"")
+        self.assertEqual(len(self.set_aside()), 1)
+
+    def test_once_there_is_room_the_next_restart_starts_afresh_and_names_the_file(self):
+        full = self.restarted_with_still_no_room()
+        full.stop()
+        self.restart()
+        fault = server.S.start_fault
+        self.assertEqual((fault["kind"], fault["file"], server.S.memory_only), ("damaged", self.set_aside()[0], False))
+
+    def test_with_two_files_set_aside_and_no_database_the_newest_is_named(self):
+        self.write("quietnet.db", b"the first damaged file")
+        server.set_database_aside(now=1797430000)
+        self.write("quietnet.db", b"the second damaged file")
+        newest = server.set_database_aside(now=1797440000)
+        self.no_room()
+        self.restart()
+        self.assertEqual(server.S.start_fault["file"], newest)
+
+    def test_a_start_with_no_database_and_nothing_set_aside_names_no_file(self):
+        """A first start on a full card: there was never a household to lose."""
+        self.no_room()
+        self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("unread", ""))
+
+    def test_a_folder_where_the_database_should_be_names_no_file_set_aside_earlier(self):
+        """Something is there that cannot be opened. It may be the household's data, so the
+        notice must not say the rules were in a file set aside at some earlier start."""
+        self.write(server.DAMAGED + "20261216-021400", b"set aside at an earlier start")
+        os.mkdir(self.path)
+        self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("unread", ""))
+
+    def test_a_database_that_cannot_be_opened_names_no_file_set_aside_earlier(self):
+        self.a_household()
+        self.write(server.DAMAGED + "20261216-021400", b"set aside at an earlier start")
+        real = server.init_db
+
+        def cannot_open(in_memory=False):
+            """The household's database is there, whole, and can't be opened; the stand-in can."""
+            if not in_memory:
+                raise sqlite3.OperationalError("unable to open database file")
+            real(True)
+        with mock.patch.object(server, "init_db", cannot_open):
+            self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("unread", ""))
+
+    def test_a_locked_database_beside_a_file_set_aside_earlier_is_still_said_to_be_left_as_it_is(self):
+        self.a_household()
+        self.write(server.DAMAGED + "20261216-021400", b"set aside at an earlier start")
+        self.locked()
+        self.restart()
+        self.assertIn("The saved data has been left as it is. Restart QuietNet to try again.", self.said.getvalue())
+
+    def test_a_data_folder_that_cannot_be_looked_in_names_no_file_and_does_not_stop_the_start(self):
+        self.cut_off_after_the_renaming()
+        self.no_room()
+        with mock.patch.object(server.os, "listdir", side_effect=PermissionError("no")):
+            self.restart()
+        self.assertEqual((server.S.start_fault["kind"], server.S.start_fault["file"]), ("unread", ""))
+
     def cut_off_after_the_renaming(self, now=None):
         """A damaged household whose file was set aside, with the power gone before anything
         else was done: no fresh database, and no note of it anywhere. Returns the file's name."""
@@ -1769,6 +1888,18 @@ class WhatCountsAsDamage(unittest.TestCase):
 
     def test_a_database_error_with_other_words_does_not_count_as_damaged(self):
         self.assertFalse(server.database_is_damaged(sqlite3.DatabaseError("authorization denied")))
+
+    def test_table_definitions_that_cannot_be_read_do_not_count_as_damaged(self):
+        """SQLite says this of a whole file, when the tables in it were made by a newer SQLite
+        or a newer QuietNet than the one reading. Setting it aside would lose a household's rules."""
+        said = sqlite3.DatabaseError("malformed database schema (rules_by_device) - near \"STRICT\": syntax error")
+        self.assertFalse(server.database_is_damaged(said))
+
+    def test_the_older_wording_for_a_file_that_is_not_a_database_counts_as_damaged(self):
+        self.assertTrue(server.database_is_damaged(sqlite3.DatabaseError("file is encrypted or is not a database")))
+
+    def test_the_word_malformed_alone_does_not_count_as_damaged(self):
+        self.assertFalse(server.database_is_damaged(sqlite3.DatabaseError("malformed MATCH expression")))
 
 
 class UnreadableData(SavedData):

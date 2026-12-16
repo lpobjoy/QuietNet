@@ -1172,8 +1172,12 @@ DAMAGED = "quietnet.db.damaged-"   # what the name of a damaged database that wa
 # The whole of such a name, as set_database_aside() makes it: the date and time, then "-2", "-3"
 # when that name was taken. The files SQLite kept beside the database (-wal, -shm) do not match.
 SET_ASIDE_NAME = re.compile(r"^quietnet\.db\.damaged-(\d{8}-\d{6})(?:-\d+)?$")
-# The two things SQLite says about a file that is damaged, as against one it merely can't use now.
-DAMAGE_WORDS = ("not a database", "malformed")
+# The two things SQLite says about a file that is damaged, as against one it merely can't use now:
+# "file is not a database" (an older SQLite: "file is encrypted or is not a database") and
+# "database disk image is malformed". Not the bare word "malformed": "malformed database schema
+# (...)" is what SQLite says of a whole file whose table definitions it cannot read, which is what
+# an older QuietNet would meet after a newer one had changed the tables.
+DAMAGE_WORDS = ("not a database", "disk image is malformed")
 # The files that belong to one database: itself, and what SQLite keeps beside it while it is open.
 DATABASE_FILES = ("-journal", "-shm", "-wal", "")
 
@@ -1181,11 +1185,15 @@ DATABASE_FILES = ("-journal", "-shm", "-wal", "")
 def database_is_damaged(error):
     """Does this error, raised while opening the database, mean the file itself is damaged?
 
-    Only when it is exactly sqlite3.DatabaseError saying "file is not a database" or "database
-    disk image is malformed". The kind alone is not enough and neither are the words: a locked
-    database, a full disk, a file that can't be opened and a column a newer version expected are
-    all sqlite3.OperationalError, which is a kind of DatabaseError, and setting a healthy
-    database aside for one of those would throw a household's rules away for nothing."""
+    Only when it is exactly sqlite3.DatabaseError saying "file is not a database" (matched as
+    "not a database", since an older SQLite says "file is encrypted or is not a database") or
+    "database disk image is malformed" (matched as "disk image is malformed"). The kind alone is
+    not enough and neither are the words: a locked database, a full disk, a file that can't be
+    opened and a column a newer version expected are all sqlite3.OperationalError, which is a
+    kind of DatabaseError, and setting a healthy database aside for one of those would throw a
+    household's rules away for nothing. Nor is the word "malformed" by itself: "malformed
+    database schema (...)" is said of a file that is whole, when the SQLite in use can't read
+    the table definitions in it, and such a file is left alone."""
     return type(error) is sqlite3.DatabaseError and any(words in str(error).lower() for words in DAMAGE_WORDS)
 
 
@@ -1267,6 +1275,28 @@ def databases_set_aside():
             except (ValueError, OverflowError):
                 pass                    # digits that are not a date: not a name QuietNet gave
     return [(name, at) for at, name in sorted(found)]
+
+
+def set_aside_and_not_replaced():
+    """The name of the damaged database set aside most lately, if there is no database in the
+    data folder now; else ''. For a start that failed without setting anything aside itself.
+
+    That is how the folder is left when a damaged file was set aside at an earlier start and no
+    fresh database could be made in its place (the disk was full, and still is): quietnet.db is
+    missing, or SQLite left a file with nothing in it, and the household's rules are in the file
+    that was set aside. The start must then go on saying so (run_without_saved_data's `aside`),
+    not that the saved data was left as it is and that a restart will try again. Where anything
+    else is at quietnet.db (a database that is locked or can't be opened, a folder), '' is
+    returned: that may be the household's data, whole. A folder that can't be looked in gives
+    '' too. Raises nothing."""
+    try:
+        path = os.path.join(DATA, "quietnet.db")
+        if os.path.lexists(path) and not (os.path.isfile(path) and os.path.getsize(path) == 0):
+            return ""
+        found = databases_set_aside()
+        return found[-1][0] if found else ""
+    except Exception:
+        return ""
 
 
 def notices_read():
@@ -1353,7 +1383,11 @@ def read_saved_data():
     SQLite said about the file is saved in the fresh database, but nothing depends on that
     being written, because the file that was set aside says so too (saved_start_notice).
     After any other failure, or if the setting aside or the fresh start fails too, the saved
-    data is left alone and QuietNet runs without it (run_without_saved_data)."""
+    data is left alone and QuietNet runs without it (run_without_saved_data). That is told
+    with the name of the file that was set aside when no fresh database could be made in its
+    place, whether it was set aside at this start or at an earlier one after which there is
+    still no database (set_aside_and_not_replaced): the restart the notice asks for, with the
+    disk still full, must not say the saved data was left as it is."""
     try:
         init_db()
         earlier = S.start_fault
@@ -1389,7 +1423,7 @@ def read_saved_data():
                 close_database()
                 fault = again
         if fault is not None:
-            run_without_saved_data(fault, aside)
+            run_without_saved_data(fault, aside or set_aside_and_not_replaced())
     try:
         load_lists(downloaded=not S.memory_only)
     except Exception as e:
@@ -1404,11 +1438,12 @@ def run_without_saved_data(error, aside=""):
     service, no schedule, no internet switch and no kill switch, because they could not be read.
     S.start_fault says so on the dashboard for as long as it lasts, which is until a restart
     reads the data again; anything the owner changes meanwhile is kept only until then. `aside`
-    is the name a damaged database was set aside under, if one was and no fresh database could
-    be made in its place: then a restart does not bring the rules back (they are in the file
-    that was set aside), it starts afresh and says so (saved_start_notice), and the words here
-    must not promise otherwise. Never raises: if even the stand-in can't be made, lookups are
-    still answered, and only the dashboard goes without."""
+    is the name a damaged database was set aside under, at this start or an earlier one, if one
+    was and no fresh database has been made in its place: then a restart does not bring the
+    rules back (they are in the file that was set aside), it starts afresh once it can and
+    says so (saved_start_notice), and the words here must not promise otherwise. Never raises:
+    if even the stand-in can't be made, lookups are still answered, and only the dashboard goes
+    without."""
     try:
         init_db(in_memory=True)
     except Exception as e:
@@ -5560,11 +5595,31 @@ def udp_server(sock, shares=None):
             not_taken.note(e)
 
 
+# What goes wrong answering lookups over TCP, said as the UDP listener says its own (see Faults):
+# the first at once, then counted and said at most once an hour. One for both TCP listeners and
+# every connection, because each connection gets a handler of its own and a count kept there
+# would begin again every time.
+TCP_NOT_ANSWERED = Faults("A lookup over TCP could not be answered",
+                          "Lookups left unanswered because of it, which the devices ask again: %d")
+
+
 class TCPHandler(socketserver.BaseRequestHandler):
     """Handles one DNS lookup that arrived over TCP (one lookup per connection)."""
     def handle(self):
         """Read the two-byte length and the question, answer it, send the reply the same way.
-        The whole question must arrive within TCP_DEADLINE seconds."""
+        The whole question must arrive within TCP_DEADLINE seconds.
+
+        Raises nothing, whatever goes wrong. A connection that breaks or sends something that
+        is not a question (OSError, ValueError) is dropped without a word, as before. Any other
+        error is not expected: the lookup is dropped (the device asks again) and the fault is
+        said through TCP_NOT_ANSWERED, once and then at most once an hour. Left to Python's
+        socketserver it would print a traceback for every connection, without limit, which a
+        fault in every lookup would turn into the whole of the log. What was counted during a
+        quiet hour is said at the first connection after it (Faults.flush). The connection's
+        slot and its device's share are given back by TCPServer.process_request_thread, which
+        runs this, whether or not anything went wrong. Only an ordinary error is caught, so
+        nothing that ends the program is held up here."""
+        TCP_NOT_ANSWERED.flush()            # one look at a number while there is nothing to say
         try:
             deadline = time.monotonic() + TCP_DEADLINE
             n = int.from_bytes(recv_exact(self.request, 2, deadline), "big")
@@ -5575,6 +5630,8 @@ class TCPHandler(socketserver.BaseRequestHandler):
                 self.request.sendall(len(resp).to_bytes(2, "big") + resp)
         except (OSError, ValueError):
             pass
+        except Exception as e:
+            TCP_NOT_ANSWERED.note(e)
 
 
 class TCPServer(socketserver.ThreadingTCPServer):
