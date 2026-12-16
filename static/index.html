@@ -1102,12 +1102,18 @@ function passesFilters(d){ return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) 
 // A hardware address as its digits alone, in small letters: "A4-83-E7-00-11-22" and
 // "a4:83:e7:00:11:22" both give "a483e7001122".
 function hardwareDigits(mac){ return String(mac || '').toLowerCase().replace(/[^0-9a-f]/g, ''); }
-// Every address the Pi lists for a device (d.addresses), as text. An older Pi may list none.
+// Every address the Pi lists for a device (d.addresses), as text: those it has now and those it
+// had in the last day (a.now false), which its card neither shows nor counts but its page lists
+// as "Last seen here". Those are searched too, so a device that has moved to another address is
+// still found by the one it had this morning. The Pi lists an address with one device only (the
+// one there now, else the last seen there), so once another device has it, it finds that device
+// and no longer this one. An older Pi may list none.
 function listedAddresses(d){
   return (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address).filter(Boolean).map(String);
 }
 // Is this one of a device's IPv6 addresses that its card does not show? A card shows the address the
-// device is listed under (d.ip) and only counts the rest ("and 2 IPv6 addresses").
+// device is listed under (d.ip) and only counts the rest that it has now ("and 2 IPv6 addresses");
+// one it had earlier in the day is not even counted, and is treated here like the others.
 function countedIPv6(d, address){ return address.includes(':') && address !== String(d.ip || ''); }
 // Everything a card is searched by whatever is typed, in small letters, one thing to a line: the
 // name it is shown under, the name its owner gave it, the name found for it and what it probably

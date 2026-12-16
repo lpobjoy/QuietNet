@@ -1170,6 +1170,18 @@ class DeviceList(Api):
         self.assertEqual([(a["address"], a["now"]) for a in addresses], [(NEW_SPOT, True), (OLD_SPOT, False)])
         self.assertAlmostEqual(addresses[1]["last"], self.now - 600, delta=2)
 
+    def test_an_address_that_went_to_another_device_is_listed_with_that_device_alone(self):
+        # The TV had .65 ten minutes ago and has .67 now; a phone has .65 now. The home page's
+        # search reads every address listed with a device, those it had earlier in the day too,
+        # so .65 must be listed with the phone only, or typing it would bring up the TV as well.
+        self.look({OLD_SPOT: fresh(TV)}, ago=600)
+        self.lookup(OLD_SPOT, "tv.example.com")
+        self.look({OLD_SPOT: fresh(PHONE), NEW_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT, "phone.example.com")
+        self.lookup(NEW_SPOT, "tv.example.com")
+        listed = {d["id"]: [a["address"] for a in d["addresses"]] for d in self.devices(everything=True)}
+        self.assertEqual(listed, {server.S.hw_device[TV]: [NEW_SPOT], server.S.hw_device[PHONE]: [OLD_SPOT]})
+
     def test_an_address_last_used_more_than_a_day_ago_is_not_listed_with_the_device(self):
         self.look({OLD_SPOT: fresh(TV)}, ago=3 * 86400)
         self.look({OLD_SPOT: stale(TV), NEW_SPOT: fresh(TV)})
