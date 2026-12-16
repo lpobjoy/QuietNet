@@ -242,6 +242,10 @@ ASK_AGAIN_AFTER = 1.0
 # for each server, however often a server in trouble comes and goes.
 PASS_OVER_AFTER = 2
 PASS_OVER_FOR = 30
+# A server's count of failures starts again when this many seconds have gone by since the last
+# one counted. A spare that is seldom the one to answer would otherwise carry a stray failure
+# for days and be "asked last" for its second, a week later.
+FAILURES_LAPSE_AFTER = 600
 SERVER_SAY_QUIET = 3600
 KEEP_DAYS = 30
 MAX_HISTORY_ROWS = 2_000_000   # history is also capped by size, so a chatty device can't fill the SD card
@@ -4940,6 +4944,13 @@ class ServerNotes:
     that is really down is still put back by its second failure, SPARE_AFTER seconds or more
     after the first.
 
+    A count grows stale. When FAILURES_LAPSE_AFTER seconds have gone by since a server's last
+    counted failure, its next failure is counted as its first. The spare is seldom the server
+    whose answer is taken, so little ever wipes its record, and without this one stray failure
+    a day would have it "asked last" for half a minute at a time for ever after. A server that
+    is down is tried again every PASS_OVER_FOR seconds, far more often than that, so its count
+    never lapses while the trouble lasts.
+
     This is for the house's ordinary servers (UPSTREAMS) only. The home router, which is asked
     about home-network names from a list of its own, is never noted here and never moved.
 
@@ -5039,6 +5050,8 @@ class ServerNotes:
                 if last is not None and now - last < SPARE_AFTER:
                     continue                # in hand together with the last one counted: the same failure
                 fresh.append(server)
+                if last is not None and now - last >= FAILURES_LAPSE_AFTER:
+                    self.failures.pop(server, None)     # too long ago to be the same trouble
                 self.counted[server] = now
                 self.failures[server] = self.failures.get(server, 0) + 1
                 if self.failures[server] >= PASS_OVER_AFTER:
@@ -5149,8 +5162,10 @@ def ask_servers(data, servers, gap, wait, again=None, clock=None, readable=None)
     that had been silent for `gap` seconds or more when another's good answer was taken). A
     server is never said to have failed because another's refusal or "server failure" was
     taken: that says the name is in trouble, and nothing about the server still waiting. When
-    this computer cannot make a socket or cannot wait on them (it is out of file numbers, say),
-    the lookup ends at once with no reply, and no server is said to have failed because of it.
+    this computer cannot make a socket for a server (it is out of file numbers, say), that
+    server is not asked and is not said to have failed; any server asked already is still
+    waited for. When it cannot wait on the sockets at all, the lookup ends at once with no
+    reply, and no server is said to have failed because of it.
 
     `clock` and `readable` are time.monotonic and sockets_with_answers(); the tests give their
     own to try the waiting without waiting."""
@@ -5202,9 +5217,11 @@ def ask_servers(data, servers, gap, wait, again=None, clock=None, readable=None)
                 except OSError:
                     # This computer could not make a socket (it is out of file numbers, say).
                     # That is no server's fault, so none is blamed for it: were it counted, a
-                    # working server could be asked last for it. The lookup fails as if none
-                    # had answered, as it does just below when the waiting itself cannot be done.
-                    return None, None, failed
+                    # working server could be asked last for it. This server is simply not
+                    # asked. A server asked already is still waited for, since its answer may
+                    # be on its way; with none asked, the lookup ends just below as if none
+                    # had answered.
+                    continue
                 try:
                     # connect() makes the system discard packets from any other sender, so only the
                     # server we asked can answer. Without it, anyone who guessed the port and the
@@ -5271,7 +5288,9 @@ def forward_udp(data, servers=None):
     was; one from the spare waits for the first server's answer or the end of its time.
     A server still silent is sent the question again every ASK_AGAIN_AFTER seconds of its time,
     so that a packet lost on the way does not cost the lookup its answer (see ask_servers()).
-    How it went is noted for the next lookup.
+    How it went is noted for the next lookup, except that when the answer passed on is a
+    refusal or a "server failure" no server's silence is held against it: that answer says the
+    name cannot be fetched, which is no evidence that the silent server is down.
 
     `servers` replaces the usual list: it is how home-network names are sent to the router. A
     list given this way is asked strictly in turn, in its own order, each server once and for
@@ -5283,6 +5302,12 @@ def forward_udp(data, servers=None):
     usual = UPSTREAMS
     resp, answered, failed = ask_servers(data, HOUSE_SERVERS.in_order(usual), SPARE_AFTER, UPSTREAM_WAIT,
                                          ASK_AGAIN_AFTER)
+    if resp is not None and says_it_cannot_help(resp):
+        # The name is in trouble, not a server: one that was silent while another said it
+        # could not help is not counted. Were it counted, a spare that says "server failure"
+        # to everything could get a healthy first server asked last, and the house would be
+        # given that failure for every name.
+        failed = []
     HOUSE_SERVERS.note(usual, answered, failed)
     return resp
 
