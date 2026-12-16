@@ -235,6 +235,17 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 /* What was typed, shown back when nothing matches. It may be one long run with no space in it (a
    whole IPv6 address); without this it would push the page wider than a phone's screen. */
 .looked-for{overflow-wrap:anywhere}
+/* Name your devices: one row for each device nobody has named, holding a box for its name, a group
+   choice and a Save button. A row is put on the page once and kept (see drawNaming in the script),
+   so nothing here may depend on being drawn again. What a row says may hold a long found name, a
+   maker or an IPv6 address with no space in it, so it may break anywhere to fit a phone's screen;
+   the box takes what room there is and gives it up before the page would grow wider. */
+.list.naming{margin:0 0 var(--gap)}
+.naming .item .info{flex-basis:240px;overflow-wrap:anywhere}
+.naming .item-actions{flex:1.5 1 360px;min-width:0}
+.naming-box{flex:1 1 200px}
+.naming-said{margin:6px 0 0;overflow-wrap:anywhere}
+.naming-said:empty{display:none}
 .daychips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
 
 .chips{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
@@ -684,6 +695,9 @@ details li{margin:4px 0}
    - The home page is the exception: viewHome() is a frame that never changes, holding the search
      box and the three filters, and drawHome() fills the parts around them. So the box is put on
      the page once and is never drawn again while someone types in it (see "Find a device").
+   - "Name your devices" (S.naming) goes further the same way: viewNaming() is a frame, and each
+     row in it is put on the page once and kept, so that a name typed into any row lasts through
+     every refresh. drawNaming() brings what the rows say up to date in place.
    - refresh() fetches only what the open tab needs, then renders.
    - Buttons carry data-act="name"; one click listener at the bottom looks the name up in `actions`.
      To add a button: give it data-act (plus any data-... values it needs) and add a function to `actions`.
@@ -713,7 +727,7 @@ details li{margin:4px 0}
 const S = {tab:'home', device:null, hours:24, filter:'all', search:'', sort:'n', open:new Set(),
            status:null, devices:[], activity:[], activityKey:'', activityMark:'', rules:null,
            services:[], groups:[], ctl:{}, group:null, svcOpen:false, schedules:[], edit:null, cloud:null,
-           fixed:null, fixedWant:'', fixedError:'', homeSearch:'', homeOnly:new Set()};
+           fixed:null, fixedWant:'', fixedError:'', naming:false, homeSearch:'', homeOnly:new Set()};
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num = n => Number(n || 0).toLocaleString();
@@ -1239,7 +1253,8 @@ function homeTiles(shown){
   return `<div class="thead" aria-hidden="true"><span>Device</span><span>Today</span><span></span></div><div class="tiles">${shown.map(tile).join('')}</div>`;
 }
 // Everything on the home page above the search box: the notices, the household's switches and the
-// day's figures, and the heading of the device list with its "Find devices" button.
+// day's figures, and the heading of the device list with its "Name devices" and "Find devices"
+// buttons.
 function homeTop(){
   const st = S.status || {today:{}};
   const today = st.today || {};
@@ -1271,6 +1286,7 @@ function homeTop(){
   <div class="row section-head"><div class="grow"><h2>Your devices</h2>
     <p class="meta">One card for each device, whatever addresses it has had. Pick a device to see what it has been
       talking to, or to block things for it.</p></div>
+    ${namingButton()}
     <button class="btn" data-act="scan" ${scanning ? 'disabled' : ''}>${scanning ? 'Looking… (about 10 seconds)' : 'Find devices on my network'}</button></div>
   ${st.scan && st.scan.capped ? `<p class="meta">Your network is large, so only the ${num(st.scan.addresses)} addresses nearest this computer ${scanning ? 'are being' : 'were'} checked.
     Devices further away appear here once they use QuietNet.</p>` : ''}`;
@@ -1283,12 +1299,7 @@ function homeFoot(){
 // The optional register of who made which hardware addresses (st.makers: installed, count,
 // updated, state, error). With it, each card says who made the device beside its hardware address.
 function makersCard(st){
-  const m = st.makers || {};
-  let info = m.installed
-    ? `In use: ${num(m.count)} makers' address ranges, last updated ${esc(ago(m.updated))}.`
-    : 'Not downloaded. Cards show hardware addresses without saying whose they are.';
-  if(m.state === 'downloading') info = 'Downloading… this takes a few seconds.';
-  if(m.state === 'error') info = 'The download didn\'t work — check the internet connection and try again. (' + esc(m.error) + ')';
+  const m = st.makers || {}, info = makersWords(m);
   return `<div class="card"><h2>Who made each device</h2>
     <p class="meta">The first half of a device's hardware address says who made it, or who made its network part.
       QuietNet can download the public register of those (kept by the IEEE, the body that hands them out) and show the
@@ -1298,6 +1309,16 @@ function makersCard(st){
     <div class="row"><button class="btn ${m.installed ? '' : 'primary'}" data-act="getmakers" ${m.state === 'downloading' ? 'disabled' : ''}>
       ${m.installed ? 'Update the register' : 'Download the register'}</button>
       ${m.installed ? `<button class="btn" data-act="dropmakers" ${m.state === 'downloading' ? 'disabled' : ''}>Remove it</button>` : ''}</div></div>`;
+}
+// Where the makers' register stands, in a sentence, already escaped: in use, not downloaded, being
+// downloaded, or a download that failed. Said on the makers' card and at the top of "Name your
+// devices", so the two always use the same words.
+function makersWords(m){
+  if(m.state === 'downloading') return 'Downloading… this takes a few seconds.';
+  if(m.state === 'error') return 'The download didn\'t work — check the internet connection and try again. (' + esc(m.error) + ')';
+  return m.installed
+    ? `In use: ${num(m.count)} makers' address ranges, last updated ${esc(ago(m.updated))}.`
+    : 'Not downloaded. Cards show hardware addresses without saying whose they are.';
 }
 
 // A device the Pi knows only by a network address (d.kind 'addr' with a number of its own): it is
@@ -1803,6 +1824,189 @@ function viewDevice(){
     <button class="btn link" data-act="clear">Forget this device's history</button></p>`;
 }
 
+/* ---------- Name your devices: a list of the devices nobody has named, with a box on every row ----------
+   Reached from the "Name devices" button beside the home page's "Your devices" heading. Naming a
+   device from its card takes a press, a pop-up and a walk back to the list; here a name is typed,
+   Enter saves it and the keyboard is in the next row's box.
+
+   The four-second refresh must never cost anyone what they typed, in any row. So, like the home
+   page, the view is a frame (viewNaming) that reads nothing from S: render() puts it on the page
+   once and leaves it alone. Each row is put on the page once as well (namingRowFrame) and is never
+   drawn again: its box, its group choice and its Save button are the same elements for as long as
+   the view is open, so what was typed, the caret, the selection and the keyboard all stay. What a
+   row says about its device is the one part that is replaced, and only when its text has changed
+   (drawNaming, under "drawing & refreshing"). A row is known by its device's key (keyOf), never by
+   where it is in the list, and it stays where it was put: nothing is sorted again, a device that is
+   named stays in its place, and a device that appears later is added at the end.
+
+   An older Pi, reached through a newer relay's page, may leave out any field read here (`first`,
+   `hint`, `hint_detail`, `maker`, `addresses`, `group`), so each is read as one that may be missing. */
+
+// Is this a device for "Name your devices"? One its owner has not named: a device with no name at
+// all, or one shown under a name QuietNet found that nobody has confirmed. This computer and the
+// router are left out: each is already shown under words that say which it is ("This computer",
+// "Your router"), so neither needs telling apart from the rest, and each can still be renamed on
+// its own page.
+function needsNaming(d){ return !d.name && !d.this_computer && d.kind !== 'hub'; }
+// The devices to name, in the order the home page lists them: S.devices is held in steady order
+// (inSteadyOrder), so those with a found name come first, by that name, then those with none, by
+// address. Nothing is sorted here.
+function namingList(){ return S.devices.filter(needsNaming); }
+// The words on the home page's button, or '' when there is nothing to name (the button is then
+// left out). The number is of the devices with no name of any kind, by the same test as the
+// "No name" filter (hasAName), so the button and the filter always agree; when every device left
+// has at least a found name, it says how many have only that.
+function namingButtonWords(list){
+  const none = list.filter(d => !hasAName(d)).length, all = list.length;
+  if(!all) return '';
+  return none ? 'Name devices (' + num(none) + (none === 1 ? ' has' : ' have') + ' no name)'
+    : 'Name devices (' + num(all) + (all === 1 ? ' has' : ' have') + ' only a suggested name)';
+}
+// The button itself, for the home page's top part (homeTop), or nothing when no device is waiting
+// for a name.
+function namingButton(){
+  const words = namingButtonWords(namingList());
+  return words ? `<button class="btn" id="namingOpen" data-act="naming">${esc(words)}</button>` : '';
+}
+// The longest name the Pi keeps (POST /api/device-name cuts a name to this many characters).
+const NAME_LENGTH = 40;
+// A name as the Pi will keep it: the spaces around it taken off, then cut to NAME_LENGTH characters
+// (whole characters, as the Pi counts them). An empty name takes a device's name away.
+function nameToSend(typed){ return Array.from(String(typed == null ? '' : typed).trim()).slice(0, NAME_LENGTH).join(''); }
+// The name QuietNet may put in a row's box for the owner to keep or change: the name it found for
+// the device (d.hint), and nothing else. What a device probably is (d.hint_detail: "Probably a Ring
+// camera or doorbell") is a guess: the row shows it as a detail, and it is never offered as a name.
+// So that nothing worded as a guess is ever offered, whatever field it arrived in, a found name
+// that begins "Probably" is not offered either.
+function offeredName(d){
+  const found = suggested(d) ? nameToSend(d.hint) : '';
+  return /^probably\b/i.test(found) ? '' : found;
+}
+// What a row's box holds while nobody has typed in it: the name its owner gave the device (here or
+// from another browser), else the name QuietNet may offer for it, else nothing.
+function boxShould(d){ return nameToSend(d.name) || offeredName(d); }
+// Which device a row is for, in words, for the names that screen readers give its box, its group
+// choice and its Save button: the name it is shown under and the address it is listed under (dozens
+// of rows may all be "Unnamed device"), or failing that its hardware address. Plain text, set as
+// an attribute's value and never as HTML.
+function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'not on your network now') + ')'; }
+// Whether and when the device last used QuietNet, in the words its card uses, already escaped.
+function usedWords(d){
+  return usesQuietNet(d) ? num(d.n) + ' request' + (Number(d.n) === 1 ? '' : 's') + ' today · active ' + esc(ago(d.last)) : 'Not using QuietNet yet';
+}
+// When QuietNet first saw the device (d.first, seconds since 1970), already escaped; '' where the
+// Pi does not say (an older Pi, or an address no device is known for yet).
+function firstSeenWords(d){
+  const at = Number(d.first);
+  return at > 0 ? 'first seen ' + esc(ago(at)) : '';
+}
+// Everything a row says about its device, to tell it apart from the others: the name it is shown
+// under (marked "Named" once its owner has named it); the address it is listed under, its hardware
+// address and its maker, as its card words them (addressWords); where a found name came from and
+// what the device said it is or probably is, as its card words them (suggestionLines, sameAsLine);
+// whether and when it last used QuietNet; and when it was first seen. Every value is escaped.
+function namingFacts(d){
+  const first = firstSeenWords(d);
+  return `<span class="title">${esc(deviceName(d))}</span>${d.name ? '<span class="badge accent">Named</span>' : ''}
+    <div class="meta addr">${addressWords(d, !!(d.hint && d.name))}</div>
+    ${suggestionLines(d, true)}${sameAsLine(d)}
+    <div class="meta">${usedWords(d)}${first ? ' · ' + first : ''}</div>`;
+}
+// The choices in a row's group list: "No group", then the house's groups. Ids and names are escaped.
+function groupChoices(){
+  return '<option value="">No group</option>' + S.groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+}
+// How a row's save names its device: by the device's number alone where the row has one. byDevice()
+// sends the card's address as well, and the Pi goes by the address when it no longer knows the
+// number; for a device merged or forgotten a moment ago, that would put the name on whichever
+// device has the address now. With the number alone the Pi refuses, and the row says so. A row for
+// an address no device is known for yet has only the address to send.
+function savedBy(key){ const id = deviceId(key); return id ? {device:id} : byDevice(key); }
+// What Save sends for a row: the two calls that already exist, each only when its value has
+// changed. `name` is what the box holds as the Pi would keep it, and `group` what the group choice
+// holds ('' for no group); row.name and row.group are what the device has now.
+function changesToSend(row, name, group){
+  const who = savedBy(row.key), calls = [];
+  if(name !== row.name) calls.push(['/api/device-name', Object.assign({}, who, {name:name})]);
+  if(group !== row.group) calls.push(['/api/device-group', Object.assign({}, who, {group:group ? +group : null})]);
+  return calls;
+}
+// Has the person changed something on this row that is not saved yet? A name QuietNet put in the
+// box by itself does not count: nobody typed it.
+function rowPending(row){
+  return (row.touched && nameToSend(row.box.value) !== row.name) || (row.groupTouched && row.sel.value !== row.group);
+}
+// What a row says once it has been saved: the name given (or that it was taken away) and the group
+// change, as plain text. `was` and `now` each hold a name and a group ('' for none).
+function savedWords(was, now){
+  const name = now.name === was.name ? '' : now.name ? 'Named ' + now.name : 'Its name was taken away';
+  const group = now.group === was.group ? '' : now.group ? 'put in the group ' + groupName(+now.group) : 'taken out of its group';
+  return name && group ? name + ', and ' + group + '.' : name ? name + '.' : group ? 'It was ' + group + '.' : '';
+}
+// Why a save failed. A refusal carries the Pi's own sentence (api() sets e.status). With no answer
+// at all there is only the browser's own wording ("Failed to fetch"), which tells a person nothing.
+function whyNotSaved(e){
+  return e && e.status ? String(e.message || 'QuietNet refused it.') : 'QuietNet did not answer. Check that it is running.';
+}
+// What a row says when a save failed, as plain text: what was and was not saved, why, and that
+// what was typed or chosen is still there to be sent again.
+function notSavedWords(e, was, now){
+  return (now.name !== was.name ? 'The name was saved, but the group was not changed. ' : 'Not saved. ')
+    + whyNotSaved(e) + ' What you entered is still here: press Save to try again.';
+}
+// What a row says when QuietNet no longer lists its device. Nothing is sent for such a row.
+const NAMING_GONE = 'QuietNet no longer lists this device, so nothing can be saved for it here. It may have been merged with '
+  + 'another device or forgotten, or its address may now be listed with another device. Look for it on the Devices page.';
+// The count above the rows: how many of the devices listed now have a name of their owner's.
+function namingCountWords(named, all){
+  return num(named) + ' of ' + num(all) + ' named' + (all && named === all ? '. Nothing is left to name.' : '');
+}
+// The top of "Name your devices": a notice while the makers' register has not been downloaded, in
+// the makers' card's own words (makersWords) and with its own button (the getmakers action). With
+// the register each row says who made the device, which is often what tells two apart. On the home
+// page that card is below every device's card, where it is easy never to reach. Nothing is shown
+// once the register is in use, or for an older Pi that sends nothing about it.
+function namingTop(){
+  const m = (S.status || {}).makers;
+  if(!m || m.installed) return '';
+  return `<div class="notice info flex"><span><b>Who made each device:</b> ${makersWords(m)}
+    With the makers' register, each row says who made the device, which helps to tell them apart.</span>
+    <button class="btn" data-act="getmakers" ${m.state === 'downloading' ? 'disabled' : ''}>Download the register</button></div>`;
+}
+// The frame of the view. It reads nothing from S and nothing that changes, so its text is always
+// the same and render() never replaces it while the view is open; drawNaming() fills it. The
+// heading can take the keyboard (tabindex -1) so that opening the view starts at its top.
+function viewNaming(){
+  return `<button class="btn link back" data-act="namingback">${ICON.back}All devices</button>
+  <h1 class="page-title" id="namingTitle" tabindex="-1">Name your devices</h1>
+  <p class="meta">One row for each device you have not named, in the order of the Devices page. Type a name (up to
+    ${num(NAME_LENGTH)} characters) and press Enter: it is saved, and the next row's box is ready for typing. Where QuietNet
+    found a name for a device it is already in the box: press Enter or Save to keep it, or change it first. A row stays
+    where it is once it is named, until you leave this page.</p>
+  <div id="namingTop"></div>
+  <p class="row meta finder-count"><span id="namingCount" role="status"></span><span id="namingUnsaved"></span></p>
+  <ul class="card flush list naming" id="namingRows" aria-labelledby="namingTitle"></ul>
+  <p class="meta" id="namingNone" hidden>Every device has a name, so there is nothing to name here.</p>
+  <p class="meta">This computer and your router are not listed here: each already says which it is, and can be renamed
+    on its own page.</p>
+  <p><button class="btn" data-act="namingback">Back to all devices</button></p>`;
+}
+// One row, as it is put on the page: the parts that are kept for as long as the view is open. What
+// the row says (the first box below) and every label are filled in afterwards, in place (drawNamingRow).
+// The box takes NAME_LENGTH characters, as the Pi does; the phone keyboard's Enter key reads "next".
+function namingRowFrame(key){
+  return `<li class="item" data-key="${esc(key)}"><div class="top">
+    <div class="info"></div>
+    <div class="item-actions">
+      <input type="text" class="naming-box" maxlength="${num(NAME_LENGTH)}" placeholder="Name this device" autocomplete="off"
+        autocapitalize="words" autocorrect="off" spellcheck="false" enterkeyhint="next">
+      <select class="naming-group" hidden></select>
+      <button class="btn" data-act="namesave" data-device="${esc(key)}">Save</button>
+      <span class="badge warn naming-unsaved" hidden>Not saved yet</span>
+    </div></div>
+    <p class="meta naming-said" role="status"></p></li>`;
+}
+
 /* ---------- Groups ---------- */
 function viewGroups(){
   const tiles = S.groups.map(g => `
@@ -2225,18 +2429,228 @@ function drawHome(){
   drawTiles();
   drawPart('homeFoot', homeFoot());
 }
+/* "Name your devices" (see the notes above viewNaming). The view's frame is on the page; these
+   keep what is in it up to date without drawing any box, group choice or button a second time. */
+
+// The same as drawPart, for a part known by its element and not by an id: what a row says.
+function drawInto(el, h){ if(el && drawnIn.get(el) !== h){ el.innerHTML = h; drawnIn.set(el, h); } }
+// The rows now on the page, by device key: for each, its elements and what is known of it. Kept
+// against the list element itself, as drawnIn is: a frame put on the page afresh has a new, empty
+// list, and so starts with no rows and nothing remembered from the last visit.
+const namingRows = new WeakMap();
+function rowsIn(list){ if(!namingRows.has(list)) namingRows.set(list, new Map()); return namingRows.get(list); }
+// The row for a device key, or for an element inside a row (its box, its group choice); undefined
+// when the view is not open or there is no such row.
+function namingRowOf(key){ const list = $('namingRows'); return list ? rowsIn(list).get(key) : undefined; }
+function namingRowAt(el){ const li = el && el.closest ? el.closest('li[data-key]') : null; return li ? namingRowOf(li.dataset.key) : undefined; }
+// Put a new row at the end of the list, below every row already there, and remember its parts.
+// `touched` and `groupTouched` say that the person has typed in the box or changed the group
+// choice since the row was last saved; `note` is what the last save did or why it failed; `kept`
+// is what the row itself saved a moment ago (withOwnSave).
+function addNamingRow(list, rows, key){
+  list.insertAdjacentHTML('beforeend', namingRowFrame(key));
+  const el = list.lastElementChild;
+  const row = {key:key, el:el, info:el.querySelector('.info'), box:el.querySelector('.naming-box'), sel:el.querySelector('.naming-group'),
+               save:el.querySelector('[data-act="namesave"]'), unsaved:el.querySelector('.naming-unsaved'), said:el.querySelector('.naming-said'),
+               name:'', group:'', choices:'', touched:false, groupTouched:false, saving:false, gone:false, note:null, kept:null};
+  rows.set(key, row);
+  return row;
+}
+// A row for an address no device was known for (an 'a' key) follows that address to the device the
+// Pi now lists under it, as the open card does (rekey): naming such an address is what gives it a
+// number. It follows only to a device that is itself waiting for a name, or that carries the name
+// this row has just saved, and never to one that has a row already: otherwise a name typed for one
+// device could be saved against another that has since been given the address. A row known by a
+// device's number never follows anything: the number is the device.
+function followRows(rows){
+  Array.from(rows.values()).forEach(row => {
+    if(deviceId(row.key) || cardOf(row.key)) return;
+    const ip = String(row.key).slice(1), d = S.devices.find(x => x.ip === ip);
+    if(!d || rows.has(keyOf(d))) return;
+    if(!needsNaming(d) && !(row.kept && nameToSend(d.name) === row.kept.name)) return;
+    rows.delete(row.key);
+    row.key = keyOf(d);
+    rows.set(row.key, row);
+    row.el.dataset.key = row.key;
+    row.save.dataset.device = row.key;
+  });
+}
+// What a row shows of its device straight after the row itself has saved it. The list in hand may
+// have been read by the Pi a moment before the save (a timed refresh was already on its way), and
+// would show the device unnamed again until the next one arrived. So for OWN_SAVE_FOR after a save
+// the row goes by what it saved, until a list agrees with it; after that the Pi's list is believed.
+// If that time runs out and the Pi's list still says otherwise, the row says so (NAMING_NOT_KEPT)
+// and does not go on saying "Named ...": the name or group was changed from another browser, or
+// the Pi answered "saved" and kept nothing. (A Pi from the few versions that listed devices by
+// number but took a name by address only does that: a row sends the number alone, see savedBy.)
+// What the row saved is left in its box and its group choice, marked as not saved, to send again.
+const OWN_SAVE_FOR = 10000;
+const NAMING_NOT_KEPT = 'QuietNet does not list this device as it was saved here a moment ago. It may have been changed from '
+  + 'another browser, or this QuietNet may be an older one that could not take the change. What you saved is still here: '
+  + 'press Save to send it again. If that does not help, open the device from the Devices page and rename it there.';
+function withOwnSave(row, d){
+  const k = row.kept;
+  if(!k) return d;
+  const group = d && d.group ? String(d.group) : '';
+  const agrees = !!d && nameToSend(d.name) === k.name && group === k.group;
+  if(agrees){ row.kept = null; return d; }
+  if(Date.now() > k.until){
+    // Only a list that arrived after the time ran out is believed against the save: while the Pi
+    // is not answering, the list in hand is an old one and says nothing about what was saved.
+    if(k.late === undefined) k.late = S.devices;
+    else if(S.devices !== k.late){
+      row.kept = null;
+      if(d){
+        if(nameToSend(d.name) !== k.name && nameToSend(row.box.value) === k.name) row.touched = true;
+        if(group !== k.group && row.sel.value === k.group) row.groupTouched = true;
+        row.note = {text:NAMING_NOT_KEPT, bad:true};
+      }
+      return d;
+    }
+  }
+  return d ? Object.assign({}, d, {name:k.name, group:k.group ? +k.group : null}) : d;
+}
+// The line under a row and the mark beside its Save button. The line is set as text, never as
+// HTML, because it can hold a name that was just typed. It says, in this order: that the device is
+// no longer listed; that a save is under way; what the last save did, or why it failed.
+function sayOnRow(row){
+  const text = row.gone ? NAMING_GONE : row.saving ? 'Saving…' : row.note ? row.note.text : '';
+  if(row.said.textContent !== text) row.said.textContent = text;
+  row.said.classList.toggle('err-text', row.gone || (!row.saving && !!row.note && row.note.bad));
+  row.unsaved.hidden = row.gone || !rowPending(row);
+}
+// Bring one row up to date in place, from its device's entry in the list (`card`; undefined when
+// the Pi no longer lists it). What the row says is replaced when its text has changed. The box is
+// written to only while nobody has typed in it and it does not have the keyboard: setting a box's
+// text moves the caret and would wipe what was typed. The group choice is left alone while it has
+// the keyboard (it may be open), and keeps what the person chose until that is saved. The names
+// screen readers give the three controls are set as attributes, and only when they differ.
+function drawNamingRow(row, card, choices){
+  const d = withOwnSave(row, card), here = document.activeElement;
+  row.gone = !d && !row.kept;
+  if(d){
+    row.name = nameToSend(d.name);
+    row.group = d.group ? String(d.group) : '';
+    drawInto(row.info, namingFacts(d));
+    const label = rowLabel(d);
+    [[row.box, 'Name for '], [row.sel, 'Group for '], [row.save, 'Save ']].forEach(x => {
+      if(x[0].getAttribute('aria-label') !== x[1] + label) x[0].setAttribute('aria-label', x[1] + label);
+    });
+    const should = boxShould(d);
+    if(!row.touched && here !== row.box && row.box.value !== should) row.box.value = should;
+    if(here !== row.sel){
+      const chosen = row.groupTouched ? row.sel.value : row.group;
+      if(row.choices !== choices){ row.sel.innerHTML = choices; row.choices = choices; }
+      if(row.sel.value !== chosen) row.sel.value = chosen;
+      if(row.sel.selectedIndex < 0) row.sel.value = '';       // the group chosen has since been deleted
+      row.sel.hidden = !choices;
+    }
+  }
+  sayOnRow(row);
+}
+// The count above the rows ("12 of 34 named"), read out by screen readers when it changes, and
+// beside it how many rows hold something typed or chosen that is not saved yet (not read out: it
+// changes at the first key typed in a row). Both are set as text. A row whose device is no longer
+// listed counts towards neither.
+function drawNamingCount(rows){
+  const listed = Array.from(rows.values()).filter(row => !row.gone), pending = listed.filter(rowPending).length;
+  const words = namingCountWords(listed.filter(row => row.name).length, listed.length);
+  const unsaved = pending ? '· ' + num(pending) + ' not saved yet' : '';
+  if($('namingCount').textContent !== words) $('namingCount').textContent = words;
+  if($('namingUnsaved').textContent !== unsaved) $('namingUnsaved').textContent = unsaved;
+  $('namingNone').hidden = rows.size > 0;
+}
+// Fill the frame of "Name your devices" and bring it up to date: the notice at the top, a new row
+// at the end for each device waiting for a name that has none yet, every row in place, and the
+// count. Called on every refresh and after every save; it asks the Pi nothing. No row is ever
+// taken away or moved, so the rows above the one being typed in never shift.
+function drawNaming(){
+  const list = $('namingRows');
+  if(!list) return;
+  drawPart('namingTop', namingTop());
+  const rows = rowsIn(list), choices = S.groups.length ? groupChoices() : '';
+  followRows(rows);
+  namingList().forEach(d => { if(!rows.has(keyOf(d))) addNamingRow(list, rows, keyOf(d)); });
+  const cards = new Map(S.devices.map(d => [keyOf(d), d]));
+  rows.forEach(row => drawNamingRow(row, cards.get(row.key), choices));
+  drawNamingCount(rows);
+}
+// Someone typed in a row's box (`group` false) or changed its group choice (`group` true): note
+// it, so that no refresh writes over it, put away what the last save said, and bring the row's
+// mark and the count up to date. Nothing else is drawn, and nothing is asked of the Pi.
+function namingChanged(row, group){
+  if(!row) return;
+  if(group) row.groupTouched = true; else row.touched = true;
+  row.note = null;
+  sayOnRow(row);
+  drawNamingCount(rowsIn($('namingRows')));
+}
+// Put the keyboard in the box of the next row down whose device is still listed, with what is in
+// the box selected, as the Tab key leaves it: typing replaces a name QuietNet found, and Enter
+// keeps it. On the last row the keyboard stays where it is.
+function focusNextBox(row){
+  const rows = rowsIn($('namingRows'));
+  for(let el = row.el.nextElementSibling; el; el = el.nextElementSibling){
+    const next = rows.get(el.dataset.key);
+    if(next && !next.gone){ next.box.focus(); next.box.select(); return; }
+  }
+}
+// Save one row: its name and its group, each only if it has changed (changesToSend), the name
+// first. `moveOn` is true for Enter in the box: once the row is saved, or when there was nothing
+// to save, the keyboard goes to the next row's box. If a call fails, the row says so in plain
+// words, what was typed is left exactly as it is, and the keyboard stays where it was. A second
+// Enter while the first save is still on its way does nothing, so one row is never skipped. A row
+// whose device is no longer listed sends nothing. The row stays where it is whatever happens.
+async function saveNamingRow(row, moveOn){
+  if(!row || row.saving) return;
+  if(row.gone){ sayOnRow(row); return; }
+  const typed = row.box.value, name = nameToSend(typed), group = row.sel.hidden ? row.group : row.sel.value;
+  const was = {name:row.name, group:row.group}, now = {name:row.name, group:row.group};
+  const calls = changesToSend(row, name, group);
+  let failed = null;
+  if(calls.length){
+    row.saving = true; row.note = null;
+    sayOnRow(row);
+    try{
+      for(const call of calls){
+        await api(call[0], call[1]);
+        if(call[0] === '/api/device-name') now.name = name; else now.group = group;
+      }
+    }catch(e){ failed = e; }
+    row.saving = false;
+    if(now.name !== was.name || now.group !== was.group) row.kept = {name:now.name, group:now.group, until:Date.now() + OWN_SAVE_FOR};
+    row.name = now.name; row.group = now.group;
+    // Something typed or chosen while the save was on its way is newer than what was saved: it stays marked.
+    if(now.name !== was.name && row.box.value === typed) row.touched = false;
+    if(now.group !== was.group && row.sel.value === group) row.groupTouched = false;
+    row.note = failed ? {text:notSavedWords(failed, was, now), bad:true} : {text:savedWords(was, now), bad:false};
+  }else if(!moveOn){
+    // Save pressed with nothing to send. (Enter says nothing: moving to the next row is its answer.)
+    row.note = {text:row.name ? 'Nothing has changed since this was saved.' : 'Type a name in the box first.', bad:false};
+  }
+  if(!$('namingRows') || !document.contains(row.el)) return;         // the view was left while the save was on its way
+  if(!failed && moveOn) focusNextBox(row);
+  drawNaming();
+  if(calls.length) refresh();
+}
+
 function render(){
   renderChrome();
   const v = S.tab === 'rules' ? viewRules() : S.tab === 'setup' ? viewSetup()
-    : S.tab === 'groups' ? (S.group ? viewGroup() : viewGroups()) : S.tab === 'schedules' ? viewSchedules() : S.device ? viewDevice() : viewHome();
+    : S.tab === 'groups' ? (S.group ? viewGroup() : viewGroups()) : S.tab === 'schedules' ? viewSchedules()
+    : S.device ? viewDevice() : S.naming ? viewNaming() : viewHome();
   if(v !== lastView){ $('view').innerHTML = v; lastView = v; }
   if($('homeTiles')) drawHome();          // the home page's frame is on the page: fill its parts
+  if($('namingRows')) drawNaming();       // and so for "Name your devices": its rows are kept, and brought up to date in place
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
 }
 function softRender(){
   // Refresh without disturbing anything the person is typing into or reading. The home page needs
   // no test of its own here: its search box is in the frame, which render() never replaces while
   // the page stays open, so a refresh while someone types there redraws only the parts around it.
+  // "Name your devices" needs none either: its rows are kept, and drawNaming() never writes to a
+  // box someone has typed in. (An open group choice there is a SELECT, which is passed over below
+  // as on every page.)
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;
@@ -2367,10 +2781,10 @@ async function mergeFlow(device, other){
 const NEEDS_UPDATE = 'This QuietNet needs updating before devices can be ';
 
 const actions = {
-  tab(d){ S.tab = d.tab; S.device = null; S.group = null; S.svcOpen = false; S.edit = null; refresh(true); },
+  tab(d){ S.tab = d.tab; S.device = null; S.naming = false; S.group = null; S.svcOpen = false; S.edit = null; refresh(true); },
   // Open the Appearance chooser at the end of "Set up a device", with the current look focused.
   appearance(){
-    S.tab = 'setup'; S.device = null; S.group = null; S.svcOpen = false; S.edit = null;
+    S.tab = 'setup'; S.device = null; S.naming = false; S.group = null; S.svcOpen = false; S.edit = null;
     refresh(true).then(() => {
       const f = $('appearance');
       if(f){ f.scrollIntoView(); const r = f.querySelector('input:checked'); if(r) r.focus(); }
@@ -2513,6 +2927,29 @@ const actions = {
   async member(d){ await api('/api/device-group', Object.assign(byDevice(d.device), {group:d.in ? S.group : null})).catch(oops); refresh(true); },
   open(d){ S.device = d.device; S.activity = []; S.activityKey = ''; S.open.clear(); S.search = ''; S.filter = 'all'; S.svcOpen = false; refresh(true); },
   back(){ S.device = null; refresh(true); },
+  // Open "Name your devices" from the home page's button. Drawn at once from the list already
+  // held, and the keyboard is put on the heading, so the view starts at its top whatever the home
+  // page was scrolled to (on a phone this does not bring the keyboard up).
+  naming(){
+    S.naming = true; S.device = null;
+    render();
+    if($('namingTitle')) $('namingTitle').focus();
+  },
+  // Back to the list of devices. What was typed in the home page's search box and its filters are
+  // left as they were (they live in S, and drawTiles puts them back). The keyboard goes to the
+  // count line just above the list, which is in the home page's kept frame: Tab goes on into the
+  // cards from there. (Not to the button that opened the view: it is in the part above, which is
+  // drawn again whenever the day's figures change, and the keyboard would be lost with it.)
+  // Names typed and not saved are not kept: each such row said "Not saved yet" while it was shown.
+  namingback(){
+    S.naming = false;
+    render();
+    if($('findCount')) $('findCount').focus();
+    refresh();
+  },
+  // The Save button on a row of "Name your devices". The keyboard stays on the button: on a phone,
+  // moving it into the next box would bring the keyboard up over the list.
+  namesave(d){ saveNamingRow(namingRowOf(d.device), false); },
   filter(d){ S.filter = d.f; render(); },
   // Turn one of the home page's three filters on or off (data-f names it). Only the list, the count
   // and the buttons' marks are redrawn, so the button pressed stays put with the keyboard still on it.
@@ -2595,6 +3032,8 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('change', async e => {
   if(e.target.name === 'qnTheme'){ setTheme(e.target.value); return; }   // a look only: nothing is sent anywhere
+  // A group chosen on a row of "Name your devices" is only noted: it is sent when the row is saved.
+  if(e.target.classList.contains('naming-group')){ namingChanged(namingRowAt(e.target), true); return; }
   if(e.target.id === 'junkSwitch'){ await api('/api/junk-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'otherDnsSwitch'){ await api('/api/other-dns-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'timeSwitch'){ await api('/api/time-switch', {on:e.target.checked}).catch(oops); refresh(); }
@@ -2623,9 +3062,19 @@ document.addEventListener('input', e => {
   if(e.target.id === 'search'){ S.search = e.target.value; drawList(); }
   // The home page's search box: narrow the list at once, from the devices the page already holds.
   if(e.target.id === 'findBox'){ S.homeSearch = e.target.value; drawTiles(); }
+  // A box on a row of "Name your devices": note that it was typed in, so no refresh writes over it.
+  if(e.target.classList.contains('naming-box')) namingChanged(namingRowAt(e.target), false);
 });
 // A held-down Enter sends the typed name once, not once for every repeat of the key.
 document.addEventListener('keydown', e => { if(e.key === 'Enter' && !e.repeat && e.target.id === 'addBox') actions.add(); });
+// Enter in a box of "Name your devices" saves that row and moves the keyboard to the next row's
+// box. Not for a held-down Enter's repeats (one row would be skipped for each), and not for the
+// Enter that only chooses a word while typing in Japanese, Chinese or Korean (isComposing).
+document.addEventListener('keydown', e => {
+  if(e.key !== 'Enter' || e.repeat || e.isComposing || !e.target.classList || !e.target.classList.contains('naming-box')) return;
+  e.preventDefault();
+  saveNamingRow(namingRowAt(e.target), true);
+});
 // Escape in the home page's search box clears what was typed and leaves the keyboard in the box.
 // (Some browsers do this themselves for a search box and some do not; this makes them all agree.)
 document.addEventListener('keydown', e => {

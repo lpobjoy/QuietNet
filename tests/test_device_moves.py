@@ -1895,6 +1895,20 @@ class TheApiByDevice(Api, Setup):
         for body in ({"name": "x"}, {"ip": "not an address", "name": "x"}, {"device": 99999, "name": "x"}):
             self.assertEqual(self.post("/api/device-name", body)[0], 400, body)
 
+    def test_a_name_sent_by_a_number_quietnet_does_not_know_names_no_device(self):
+        # "Name your devices" on the dashboard sends the number alone, so that a name typed for a
+        # device merged or forgotten a moment ago is refused, not given to whichever device has
+        # its address now.
+        status, out = self.post("/api/device-name", {"device": 99999, "name": "Garage camera"})
+        self.assertEqual((status, out), (400, {"error": "QuietNet doesn't know that device."}))
+        self.assertEqual(server.S.given, {})
+
+    def test_a_group_sent_by_a_number_quietnet_does_not_know_is_given_to_no_device(self):
+        gid = self.ok("/api/group", {"name": "Kids"})["id"]
+        status, out = self.post("/api/device-group", {"device": 99999, "group": gid})
+        self.assertEqual((status, out), (400, {"error": "QuietNet doesn't know that device."}))
+        self.assertEqual(server.S.dev_group, {})
+
     def test_a_group_can_be_given_by_number(self):
         gid = self.ok("/api/group", {"name": "Kids"})["id"]
         self.ok("/api/device-group", {"device": self.phone, "group": gid})
