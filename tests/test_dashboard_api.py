@@ -6,8 +6,11 @@ Run with:  python3 -m unittest discover tests
 Standard library only; throwaway data folder; nothing leaves this machine.
 """
 import http.client
+import inspect
 import json
 import os
+import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -16,7 +19,7 @@ from http.server import ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_quietnet import ADULT, KID, Base, in_force_now, is_blocked, query, server
+from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, not_in_force_now, query, server
 
 
 class Api(Base):
@@ -858,6 +861,18 @@ class Devices(Api):
                         (KID, 0))
         self.assertIn("INDEX q_client_ts (client=? AND ts>?)", activity)
 
+    def test_what_was_blocked_just_now_is_a_range_on_the_time_index(self):
+        # The whole house's blocked lookups of the last few minutes (GET /api/blocked-recent): a
+        # range on q_ts walked backwards from the newest entry. It must never read the whole
+        # table, and never sort: with a month of history either would make the Pi crawl.
+        def plan(statement, args):
+            return " | ".join(row[-1] for row in server.sql("EXPLAIN QUERY PLAN " + statement, args))
+        for statement in (server.BLOCKED_RECENT_SQL, server.BLOCKED_RECENT_BY_ADDRESS_SQL):
+            found = plan(statement, (0, 10))
+            self.assertIn("SEARCH queries USING INDEX q_ts (ts>?)", found)
+            self.assertNotIn("SCAN", found)
+            self.assertNotIn("TEMP B-TREE", found)
+
     def test_each_devices_last_lookup_is_found_without_walking_the_whole_history(self):
         # The device list refreshes every 4 seconds; walking a month of history each time is too slow.
         plan = " | ".join(row[-1] for row in server.sql("EXPLAIN QUERY PLAN " + server.LAST_SEEN_SQL))
@@ -1066,6 +1081,438 @@ class Devices(Api):
         self.assertGreater(st["junk_count"], 100)
         self.assertRegex(st["clock"], r"^\d\d:\d\d$")
         self.assertEqual(st["enforcer"]["active"], False)
+
+
+class BlockedJustNow(Api):
+    """GET /api/blocked-recent: what QuietNet refused in the last few minutes, for the whole
+    house, one row for each device and name. Rows are put into the history at chosen times, as
+    the device list's tests do; no test waits for time to pass."""
+
+    JUNK = "stats.g.doubleclick.net"            # on the built-in advert list
+
+    def setUp(self):
+        super().setUp()
+        self.waiting()                          # nothing left on the history queue by another test
+
+    def refused(self, client, name, ago=60, device=None, blocked=1):
+        """Put one lookup into the history: refused unless `blocked` is 0, made `ago` seconds ago,
+        from the address `client`, and filed against the device `device` when one is given."""
+        server.sql("INSERT INTO queries(ts,client,domain,blocked,device) VALUES(?,?,?,?,?)",
+                   (time.time() - ago, client, name, blocked, device), commit=True)
+
+    def waiting(self):
+        """Everything waiting on the history queue, taken off it."""
+        out = []
+        while True:
+            try:
+                out.append(server.log_q.get_nowait())
+            except queue.Empty:
+                return out
+
+    def looked_up(self, client, name):
+        """Have the filter itself answer a lookup, and save what it recorded as the history
+        writer would."""
+        server.answer_query(query(name), client, fake_answer)
+        with server.db_lock:
+            server.save_history(self.waiting())
+
+    def recent(self, ask=""):
+        """The answer to GET /api/blocked-recent, asked with the query text `ask`."""
+        status, out = self.get("/api/blocked-recent" + ask)
+        self.assertEqual(status, 200, out)
+        return out
+
+    def rows(self, ask=""):
+        return self.recent(ask)["rows"]
+
+    def names(self, ask=""):
+        return [r["d"] for r in self.rows(ask)]
+
+    def why(self, client=KID, name=None):
+        """(would it be blocked now, why, detail) for the one row of this address and name."""
+        name = name or self.JUNK
+        found = [r for r in self.rows() if r["address"] == client and r["d"] == name]
+        self.assertEqual(len(found), 1, found)
+        return found[0]["b"], found[0]["why"], found[0]["svc"]
+
+    # ----- what is listed
+
+    def test_a_lookup_refused_in_the_last_ten_minutes_is_listed(self):
+        self.refused(KID, self.JUNK)
+        self.assertEqual(self.names(), [self.JUNK])
+
+    def test_a_lookup_that_was_let_through_is_not_listed(self):
+        self.refused(KID, "www.bbc.co.uk", blocked=0)
+        self.assertEqual(self.rows(), [])
+
+    def test_a_lookup_refused_before_the_period_is_not_listed(self):
+        self.refused(KID, self.JUNK, ago=11 * 60)
+        self.assertEqual(self.rows(), [])
+
+    def test_the_period_is_ten_minutes_when_none_is_asked_for(self):
+        self.assertEqual(self.recent()["minutes"], 10)
+
+    def test_the_last_hour_can_be_asked_for(self):
+        self.refused(KID, self.JUNK, ago=30 * 60)
+        out = self.recent("?minutes=60")
+        self.assertEqual((out["minutes"], [r["d"] for r in out["rows"]]), (60, [self.JUNK]))
+
+    def test_the_period_is_never_more_than_an_hour(self):
+        self.refused(KID, self.JUNK, ago=90 * 60)
+        out = self.recent("?minutes=100000")
+        self.assertEqual((out["minutes"], out["rows"]), (60, []))
+
+    def test_a_bad_number_of_minutes_falls_back_to_ten_and_does_not_fail(self):
+        for bad in ("banana", "", "nan", "inf", "-inf", "0", "-5", "0.5", "1e999", "10;drop"):
+            with self.subTest(minutes=bad):
+                self.assertEqual(self.recent("?minutes=" + bad)["minutes"], 10)
+
+    def test_a_number_of_minutes_with_a_fraction_is_taken_as_whole_minutes(self):
+        self.assertEqual(server.blocked_minutes("25.9"), 25)
+
+    def test_the_answer_carries_this_computers_clock(self):
+        # So the page can word "2 minutes ago" without trusting the browser's clock.
+        before = time.time()
+        self.assertTrue(before <= self.recent()["now"] <= time.time())
+
+    # ----- one row for each device and name
+
+    def test_repeats_from_one_device_are_one_row_that_says_how_many(self):
+        for ago in (300, 200, 100):
+            self.refused(KID, self.JUNK, ago=ago)
+        rows = self.rows()
+        self.assertEqual([(r["d"], r["n"]) for r in rows], [(self.JUNK, 3)])
+
+    def test_a_row_says_when_the_newest_of_its_lookups_was_made(self):
+        for ago in (300, 100, 200):
+            self.refused(KID, self.JUNK, ago=ago)
+        newest = server.sql("SELECT MAX(ts) FROM queries")[0][0]
+        self.assertEqual(self.rows()[0]["last"], newest)
+
+    def test_the_most_recently_refused_comes_first(self):
+        self.refused(KID, "ads.yahoo.com", ago=300)
+        self.refused(KID, self.JUNK, ago=30)
+        self.refused(KID, "logs.roku.com", ago=120)
+        self.refused(KID, "ads.yahoo.com", ago=60)          # refused again since: it moves up
+        self.assertEqual(self.names(), [self.JUNK, "ads.yahoo.com", "logs.roku.com"])
+
+    def test_the_same_name_from_two_devices_is_two_rows(self):
+        self.refused(KID, self.JUNK, ago=60)
+        self.refused(ADULT, self.JUNK, ago=30)
+        self.assertEqual([(r["address"], r["d"], r["n"]) for r in self.rows()], [(ADULT, self.JUNK, 1), (KID, self.JUNK, 1)])
+
+    # ----- which device a row belongs to
+
+    def test_a_row_names_its_device_by_number(self):
+        tv = self.device(KID)
+        self.refused(KID, self.JUNK, device=tv)
+        row = self.rows()[0]
+        self.assertEqual((row["device"], row["address"]), (tv, KID))
+
+    def test_a_row_does_not_carry_the_devices_name(self):
+        # The page takes names from the device list it already holds; nothing is said twice.
+        tv = self.device(KID)
+        server.set_device_name(tv, "Living room TV")
+        self.refused(KID, self.JUNK, device=tv)
+        status, text = self.get("/api/blocked-recent")
+        self.assertEqual(sorted(text["rows"][0]), ["address", "b", "d", "device", "last", "n", "needed", "svc", "why"])
+        self.assertNotIn("Living room TV", json.dumps(text))
+
+    def test_a_lookup_filed_against_a_device_stays_with_it_when_another_device_has_the_address(self):
+        tv = self.device(KID)
+        self.refused(ADULT, self.JUNK, device=tv)           # made when the TV was at the other address
+        other = self.device(ADULT)
+        self.assertNotEqual(other, tv)
+        self.assertEqual(self.rows()[0]["device"], tv)
+
+    def test_a_lookup_not_yet_filed_is_placed_with_the_device_listed_at_its_address(self):
+        tv = self.device(KID)
+        self.refused(KID, self.JUNK)                        # device NULL: waiting to be filed
+        self.assertEqual(self.rows()[0]["device"], tv)
+
+    def test_filed_and_waiting_lookups_of_one_device_are_one_row(self):
+        tv = self.device(KID)
+        self.refused(KID, self.JUNK, ago=90, device=tv)
+        self.refused(KID, self.JUNK, ago=30)
+        self.assertEqual([(r["device"], r["n"]) for r in self.rows()], [(tv, 2)])
+
+    def test_a_lookup_from_an_address_no_device_is_known_for_is_listed_by_that_address(self):
+        self.refused(KID, self.JUNK)
+        row = self.rows()[0]
+        self.assertEqual((row["device"], row["address"]), (None, KID))
+
+    def test_a_row_filed_against_a_device_no_longer_known_still_says_its_address(self):
+        self.refused(KID, self.JUNK, device=987654)
+        row = self.rows()[0]
+        self.assertEqual((row["device"], row["address"]), (987654, KID))
+
+    def test_on_an_older_database_every_row_is_by_address(self):
+        tv = self.device(KID)
+        self.refused(KID, self.JUNK, device=tv)
+        with mock.patch.object(server.S, "devices_ready", False):
+            row = self.rows()[0]
+        self.assertEqual((row["device"], row["address"], row["d"]), (None, KID, self.JUNK))
+
+    def test_an_older_history_with_no_device_column_can_still_be_read(self):
+        # A database from before the device tables has no `device` in its history until it is moved.
+        old = sqlite3.connect(":memory:")
+        self.addCleanup(old.close)
+        old.executescript("""CREATE TABLE queries(id INTEGER PRIMARY KEY, ts REAL, client TEXT, domain TEXT, blocked INTEGER);
+                             CREATE INDEX q_ts ON queries(ts, client, blocked);
+                             INSERT INTO queries(ts,client,domain,blocked) VALUES(5,'192.168.1.23','a.example.com',1);""")
+        self.assertEqual(old.execute(server.BLOCKED_RECENT_BY_ADDRESS_SQL, (0, 10)).fetchall(),
+                         [(5.0, "192.168.1.23", "a.example.com", None)])
+
+    # ----- left out: what every device is refused always, and other DNS services
+
+    def test_a_name_the_filter_refuses_for_every_device_always_is_left_out(self):
+        signals = server.NO_SUCH_NAME_SIGNALS + server.BLOCKED_SIGNALS
+        self.assertGreaterEqual(len(signals), 3)
+        for name in signals:
+            self.looked_up(KID, name)
+        self.assertEqual(server.sql("SELECT COUNT(*), SUM(blocked) FROM queries")[0], (len(signals), len(signals)))
+        self.assertEqual(self.rows(), [])
+
+    def test_the_names_left_out_are_the_ones_the_filter_itself_refuses_for_every_device(self):
+        # The filter's own test is one line of answer_lookup, which this piece must not change. If
+        # that line ever names another list, refused_for_every_device has to follow it.
+        self.assertIn("if name in NO_SUCH_NAME_SIGNALS or name in BLOCKED_SIGNALS:", inspect.getsource(server.answer_lookup))
+        self.assertIn("return name in NO_SUCH_NAME_SIGNALS or name in BLOCKED_SIGNALS",
+                      inspect.getsource(server.refused_for_every_device))
+
+    def test_an_ordinary_name_is_not_one_refused_for_every_device(self):
+        self.assertFalse(server.refused_for_every_device(self.JUNK))
+
+    def test_another_dns_service_refused_for_a_device_kept_away_from_them_is_left_out(self):
+        server.set_service_block("device:" + KID, "tiktok", True)       # a device the owner controls
+        self.looked_up(KID, "dns.google")
+        self.assertEqual(server.sql("SELECT domain, blocked FROM queries"), [("dns.google", 1)])
+        self.assertEqual(self.rows(), [])
+
+    def test_a_sub_name_of_another_dns_service_is_left_out_too(self):
+        server.set_service_block("device:" + KID, "tiktok", True)
+        self.looked_up(KID, "abc123.dns.nextdns.io")
+        self.assertEqual(self.rows(), [])
+
+    def test_another_dns_service_is_left_out_for_every_device_when_the_owner_chose_that(self):
+        self.ok("/api/other-dns-switch", {"on": True})
+        self.looked_up(ADULT, "dns.google")
+        self.assertEqual(self.rows(), [])
+
+    def test_a_dns_service_name_refused_for_another_reason_is_still_listed(self):
+        # This device is not kept away from other DNS services, so that is not why it was refused:
+        # the owner blocked the name. It can be allowed, so it must be seen.
+        server.block("dns.google")
+        self.looked_up(KID, "dns.google")
+        self.assertEqual(self.why(KID, "dns.google"), (True, "you", ""))
+
+    # ----- why it would be blocked now
+
+    def test_a_name_on_the_advert_list_says_so(self):
+        self.refused(KID, self.JUNK)
+        self.assertEqual(self.why(), (True, "list", ""))
+
+    def test_a_name_the_owner_blocked_says_so(self):
+        self.ok("/api/block", {"domain": "example.org"})
+        self.refused(KID, "www.example.org")
+        self.assertEqual(self.why(KID, "www.example.org"), (True, "you", ""))
+
+    def test_a_blocked_service_says_which(self):
+        self.ok("/api/service-block", {"scope": "device:" + KID, "service": "youtube", "on": True})
+        self.refused(KID, "www.youtube.com")
+        self.assertEqual(self.why(KID, "www.youtube.com"), (True, "service", "YouTube"))
+
+    def test_a_schedule_in_force_says_which(self):
+        self.schedule(**in_force_now(name="Homework", off=False, services=["youtube"]))
+        self.refused(KID, "www.youtube.com")
+        self.assertEqual(self.why(KID, "www.youtube.com"), (True, "schedule", "Homework"))
+
+    def test_a_device_with_its_internet_switched_off_says_so(self):
+        self.ok("/api/internet", {"scope": "device:" + KID, "off": True})
+        self.refused(KID, "www.bbc.co.uk")
+        self.assertEqual(self.why(KID, "www.bbc.co.uk"), (True, "off", ""))
+
+    def test_the_kill_switch_says_so(self):
+        self.ok("/api/kill", {"on": True})
+        self.refused(KID, "www.bbc.co.uk")
+        self.assertEqual(self.why(KID, "www.bbc.co.uk"), (True, "kill", ""))
+
+    def test_a_groups_rule_is_given_as_the_reason_for_its_member(self):
+        gid = self.ok("/api/group", {"name": "Kids"})["id"]
+        self.ok("/api/device-group", {"ip": KID, "group": gid})
+        self.ok("/api/service-block", {"scope": "group:%d" % gid, "service": "youtube", "on": True})
+        self.refused(KID, "www.youtube.com")
+        self.assertEqual(self.why(KID, "www.youtube.com"), (True, "service", "YouTube"))
+
+    def test_the_reason_is_worked_out_for_the_device_that_asked(self):
+        self.ok("/api/service-block", {"scope": "device:" + KID, "service": "youtube", "on": True})
+        self.refused(KID, "www.youtube.com", device=self.device(KID))
+        self.refused(ADULT, "www.youtube.com", device=self.device(ADULT))
+        self.assertEqual([(r["address"], r["b"]) for r in self.rows()], [(ADULT, False), (KID, True)])
+
+    def test_the_reason_is_worked_out_without_the_pause_as_on_a_device_page(self):
+        # While advert blocking is paused the device page goes on saying "Blocked automatically":
+        # it is what applies again when the pause ends. This list says the same, so that a name
+        # can be found and allowed while the pause is on.
+        self.refused(KID, self.JUNK)
+        self.ok("/api/pause", {"minutes": 10})
+        self.assertEqual(self.why(), (True, "list", ""))
+
+    # ----- was blocked then, would not be now
+
+    def test_a_name_refused_by_a_schedule_that_has_ended_is_said_not_to_be_blocked_now(self):
+        self.schedule(**not_in_force_now(name="Bedtime", off=False, services=["youtube"]))
+        self.refused(KID, "www.youtube.com")                # refused while the schedule was in force
+        self.assertEqual(self.why(KID, "www.youtube.com"), (False, None, ""))
+
+    def test_a_name_refused_while_the_devices_internet_was_off_is_said_not_to_be_blocked_now(self):
+        self.refused(KID, "www.bbc.co.uk")                  # the switch has been put back on since
+        self.assertEqual(self.why(KID, "www.bbc.co.uk"), (False, None, ""))
+
+    def test_a_name_allowed_since_it_was_refused_says_it_is_allowed(self):
+        self.refused(KID, self.JUNK)
+        self.ok("/api/unblock", {"domain": self.JUNK})
+        self.assertEqual(self.why(), (False, "allowed", ""))
+
+    # ----- who needs the name
+
+    def test_a_row_says_who_needs_the_name_for_their_own_system(self):
+        self.ok("/api/block", {"domain": "samsungcloudsolution.net", "sure": True})
+        self.refused(KID, "samsungcloudsolution.net")
+        self.assertEqual(self.rows()[0]["needed"], "Samsung TVs")
+
+    def test_an_ordinary_name_is_needed_by_nobody(self):
+        self.refused(KID, self.JUNK)
+        self.assertEqual(self.rows()[0]["needed"], "")
+
+    # ----- forgetting history empties it
+
+    def test_forgetting_everyones_history_empties_the_list(self):
+        self.refused(KID, self.JUNK, device=self.device(KID))
+        self.refused(ADULT, self.JUNK)
+        self.ok("/api/clear-history", {})
+        self.assertEqual(self.rows(), [])
+
+    def test_forgetting_one_devices_history_takes_its_rows_and_leaves_the_others(self):
+        tv, laptop = self.device(KID), self.device(ADULT)
+        self.refused(KID, self.JUNK, ago=90, device=tv)
+        self.refused(KID, "ads.yahoo.com", ago=60)          # the TV's, still waiting to be filed
+        self.refused(ADULT, self.JUNK, ago=30, device=laptop)
+        server.clear_history(device=tv)
+        self.assertEqual([(r["device"], r["d"]) for r in self.rows()], [(laptop, self.JUNK)])
+
+    def test_forgetting_the_history_of_an_address_takes_its_rows(self):
+        self.refused(KID, self.JUNK)
+        self.refused(ADULT, self.JUNK)
+        server.clear_history(KID)
+        self.assertEqual([r["address"] for r in self.rows()], [ADULT])
+
+    # ----- the work is bounded, and the answer says when the list was cut short
+
+    def test_no_more_than_the_row_limit_is_read_and_the_answer_says_it_was_cut_short(self):
+        for i in range(8):
+            self.refused(KID, self.JUNK, ago=10 + i * 10)
+        with mock.patch.object(server, "BLOCKED_ROWS", 5):
+            out = self.recent()
+        self.assertEqual((out["cut"], [r["n"] for r in out["rows"]]), (True, [5]))
+
+    def test_a_list_cut_short_says_how_far_back_it_reaches(self):
+        for i in range(8):
+            self.refused(KID, self.JUNK, ago=10 + i * 10)
+        fifth_newest = server.sql("SELECT ts FROM queries ORDER BY ts DESC LIMIT 1 OFFSET 4")[0][0]
+        with mock.patch.object(server, "BLOCKED_ROWS", 5):
+            self.assertEqual(self.recent()["from"], fifth_newest)
+
+    def test_exactly_as_many_lookups_as_the_row_limit_is_not_cut_short(self):
+        for i in range(5):
+            self.refused(KID, self.JUNK, ago=10 + i * 10)
+        with mock.patch.object(server, "BLOCKED_ROWS", 5):
+            out = self.recent()
+        self.assertEqual((out["cut"], out["rows"][0]["n"]), (False, 5))
+
+    def test_no_more_rows_than_the_limit_are_given_and_the_answer_says_how_many_were_left_out(self):
+        for i in range(5):
+            self.refused(KID, "ads%d.doubleclick.net" % i, ago=10 + i * 10)
+        with mock.patch.object(server, "BLOCKED_GROUPS", 3):
+            out = self.recent()
+        self.assertEqual((out["cut"], out["left_out"], [r["d"] for r in out["rows"]]),
+                         (True, 2, ["ads0.doubleclick.net", "ads1.doubleclick.net", "ads2.doubleclick.net"]))
+
+    def test_a_list_that_fits_is_not_said_to_be_cut_short(self):
+        self.refused(KID, self.JUNK)
+        out = self.recent()
+        self.assertEqual((out["cut"], out["left_out"]), (False, 0))
+
+    def test_a_list_that_fits_reaches_back_to_the_start_of_the_period(self):
+        self.refused(KID, self.JUNK, ago=120)               # not to the oldest lookup it holds
+        out = self.recent()
+        self.assertAlmostEqual(out["from"], out["now"] - 600, places=3)
+
+    def test_the_history_is_asked_one_question_with_the_row_limit_in_it(self):
+        self.refused(KID, self.JUNK, device=self.device(KID))
+        asked = []
+        real = server.read_sql
+
+        def noted(statement, args=()):
+            asked.append((statement, args))
+            return real(statement, args)
+        with mock.patch.object(server, "read_sql", noted):
+            server.api_blocked_recent(10)
+        about_history = [(statement, args) for statement, args in asked if "queries" in statement]
+        self.assertEqual([statement for statement, _ in about_history], [server.BLOCKED_RECENT_SQL])
+        self.assertEqual(about_history[0][1][1], server.BLOCKED_ROWS + 1)
+
+    def test_the_reason_is_worked_out_only_for_the_rows_given(self):
+        for i in range(6):
+            self.refused(KID, "ads%d.doubleclick.net" % i, ago=10 + i * 10)
+        real, judged = server.decision, []
+
+        def noted(domain, client=None, paused=False):
+            judged.append(domain)
+            return real(domain, client, paused)
+        with mock.patch.object(server, "BLOCKED_GROUPS", 2), mock.patch.object(server, "decision", noted):
+            server.api_blocked_recent(10)
+        self.assertEqual(judged, ["ads0.doubleclick.net", "ads1.doubleclick.net"])
+
+    # ----- read-only, behind the same checks as every call, and never on the lookup path
+
+    def test_reading_the_list_changes_nothing_in_the_database(self):
+        self.refused(KID, self.JUNK)
+        before = server.db.total_changes
+        self.recent()
+        self.assertEqual(server.db.total_changes, before)
+
+    def test_the_list_does_not_wait_for_the_database_lock(self):
+        self.refused(KID, self.JUNK, device=self.device(KID))
+        done = threading.Event()
+        server.db_lock.acquire()
+        try:
+            asker = threading.Thread(target=lambda: (server.api_blocked_recent(10), done.set()), daemon=True)
+            asker.start()
+            finished = done.wait(2)
+        finally:
+            server.db_lock.release()
+        asker.join(2)
+        self.assertTrue(finished)
+
+    def test_the_list_is_refused_to_any_host_name_but_this_computers(self):
+        self.refused(KID, self.JUNK)
+        for host in ("evil.example", "192.168.1.60", "quietnet.local"):
+            with self.subTest(host=host):
+                self.assertEqual(self.get("/api/blocked-recent", host=host)[0], 403)
+
+    def test_the_list_cannot_be_asked_for_as_a_change(self):
+        self.assertEqual(self.post("/api/blocked-recent", {})[0], 404)
+
+    def test_answering_a_lookup_never_reads_the_list(self):
+        for part in (server.answer_query, server.answer_lookup, server.decision, server.note_lookup, server.history_row):
+            source = inspect.getsource(part)
+            for name in ("blocked_recent", "refused_for_every_device", "BLOCKED_R", "BLOCKED_G"):
+                self.assertNotIn(name, source, part.__name__)
+
+    def test_nothing_is_started_for_it_at_start_up(self):
+        for part in (server.start_up, server.clean_up, server.init_db):
+            self.assertNotIn("blocked_recent", inspect.getsource(part), part.__name__)
 
 
 class Scanning(Api):

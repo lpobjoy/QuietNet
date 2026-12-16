@@ -9334,6 +9334,129 @@ def activity_groups(ip, since, device=None, who=None):
     return sorted(groups.values(), key=lambda g: -g["n"])
 
 
+# ----- "What was blocked just now?": one list for the whole house (GET /api/blocked-recent)
+#
+# When a TV app will not open or a doorbell stops, the owner needs to see what QuietNet refused in
+# the last few minutes without knowing which device's page to open. This reads the same history
+# the device pages read, keeps nothing of its own and is not on the lookup path.
+
+BLOCKED_MINUTES = 10            # the period looked at when none is asked for
+BLOCKED_MINUTES_MOST = 60       # the longest period that may be asked for
+# The work is bounded whatever the house does (a bedtime in force can refuse thousands of lookups a
+# minute from one games console): at most this many blocked lookups are read from the history for
+# one answer, the newest first, and at most this many rows (one for each device and name) are
+# given. The answer says when either limit cut the list short.
+BLOCKED_ROWS = 5000
+BLOCKED_GROUPS = 200
+# The blocked lookups since a time, newest first. A range on the time index (q_ts), walked
+# backwards from the newest entry, so nothing is sorted. The index carries `blocked`, so a lookup
+# that was let through is passed over in the index and its row is never read; only the blocked
+# rows are read, for the name and the device, and LIMIT stops that. The index entries stepped over
+# are those of the period alone (an hour at most), where the summary at the top of every page
+# (api_status) already steps over a day's worth of the same index at every refresh.
+BLOCKED_RECENT_SQL = ("SELECT ts, client, domain, device FROM queries INDEXED BY q_ts "
+                      "WHERE ts>? AND blocked=1 ORDER BY ts DESC LIMIT ?")
+# The same on an older database not moved to the device tables yet, whose history has no `device`.
+BLOCKED_RECENT_BY_ADDRESS_SQL = ("SELECT ts, client, domain, NULL FROM queries INDEXED BY q_ts "
+                                 "WHERE ts>? AND blocked=1 ORDER BY ts DESC LIMIT ?")
+
+
+def blocked_minutes(text):
+    """The period GET /api/blocked-recent was asked for, in whole minutes: what `text` says when
+    that is a number from 1 to BLOCKED_MINUTES_MOST, BLOCKED_MINUTES_MOST for anything longer, and
+    BLOCKED_MINUTES for anything else (nothing sent, words, nought, a negative number, 'nan').
+    A bad number falls back; it never fails the request."""
+    try:
+        minutes = int(float(text))
+    except (TypeError, ValueError, OverflowError):
+        return BLOCKED_MINUTES
+    if minutes < 1:
+        return BLOCKED_MINUTES
+    return min(minutes, BLOCKED_MINUTES_MOST)
+
+
+def refused_for_every_device(name):
+    """Is this one of the names answer_lookup refuses for every device, always, whatever the rules
+    say (NO_SUCH_NAME_SIGNALS and BLOCKED_SIGNALS: what a browser or an Apple device asks to see
+    whether to use another DNS service)? They are written to the history as blocked, because they
+    were, but they are no fault to find and nothing the owner could allow: left in, every iPhone in
+    the house would sit at the top of "what was blocked just now" for ever."""
+    return name in NO_SUCH_NAME_SIGNALS or name in BLOCKED_SIGNALS
+
+
+def api_blocked_recent(minutes=BLOCKED_MINUTES):
+    """GET /api/blocked-recent: what QuietNet refused in the last `minutes`, for the whole house,
+    one row for each device and name, the most recently refused first.
+
+    The answer is {"minutes", "now", "rows", "cut", "from", "left_out"}. Each row is
+      "device"   the number of the device that asked (`id` in GET /api/devices), or null where no
+                 device is known for the address. Numbers, not names: the page takes the name from
+                 the device list it already holds;
+      "address"  the address the newest of those lookups was recorded under;
+      "d"        the name looked up;
+      "n"        how many times it was refused in the period, and "last" when the newest was;
+      "b", "why", "svc"   whether that device would be refused that name NOW, and why, exactly as
+                 GET /api/activity gives them (decision(), worked out without the pause, as there);
+      "needed"   who needs that whole name for their own system (needed_by), or ''.
+    The history has no record of why a lookup was refused, so the reason is today's, not the one
+    at the time: a name refused by a bedtime that has since ended, or by a block since taken away,
+    comes back with "b" false. Every row here was refused when it was made, so "b" false means
+    "was blocked then, would not be now", and "why" is then 'allowed' where the owner has allowed
+    the name since.
+
+    A lookup filed against a device (queries.device) belongs to that device; one still waiting to
+    be filed is placed by its address, as the device list places it (address_holder), and an
+    address no device is known for has rows of its own. On an older database not moved to the
+    device tables yet, every row is by address and "device" is null.
+
+    Left out: the names refused for every device always (refused_for_every_device), and a name of
+    another DNS service for a device that is kept away from them (other_dns_blocked_for), the same
+    test answer_lookup refuses it by. Neither is a fault, and neither can be allowed.
+
+    The work is bounded: see BLOCKED_ROWS and BLOCKED_GROUPS. "cut" is true when either limit was
+    reached; "from" is how far back the list reaches (the start of the period, or the time of the
+    oldest lookup read when there were more than BLOCKED_ROWS), and "left_out" how many rows
+    beyond BLOCKED_GROUPS were not given. "now" is this computer's clock, so a page can word
+    "2 minutes ago" without trusting the browser's.
+
+    Asked on the read-only connection. It keeps nothing: forgetting history (clear_history)
+    empties it with the device pages. Never called for a lookup."""
+    now = time.time()
+    since = now - minutes * 60
+    by_device = S.devices_ready
+    found = read_sql(BLOCKED_RECENT_SQL if by_device else BLOCKED_RECENT_BY_ADDRESS_SQL, (since, BLOCKED_ROWS + 1))
+    cut = len(found) > BLOCKED_ROWS
+    found = found[:BLOCKED_ROWS]
+    holders, kept_off, groups = {}, {}, {}
+    for ts, client, domain, device in found:
+        if refused_for_every_device(domain):
+            continue
+        if by_device and device is None and client:
+            if client not in holders:
+                holders[client] = address_holder(client)
+            device = holders[client]
+        who = client if device is None else device      # what its rules are read by
+        key = (who, domain)
+        g = groups.get(key)
+        if g is None:
+            if is_other_dns_service(domain):
+                if who not in kept_off:
+                    kept_off[who] = other_dns_blocked_for(who)
+                if kept_off[who]:
+                    continue
+            # Rows arrive newest first, so the first of each is its newest.
+            g = groups[key] = {"device": device, "address": client or "", "d": domain, "n": 0, "last": ts}
+        g["n"] += 1
+    rows = list(groups.values())            # in the order first met: the most recently refused first
+    left_out = max(len(rows) - BLOCKED_GROUPS, 0)
+    for g in rows[:BLOCKED_GROUPS]:
+        who = g["address"] if g["device"] is None else g["device"]
+        g["b"], g["why"], g["svc"] = decision(g["d"], who)
+        g["needed"] = needed_by(g["d"])
+    return {"minutes": minutes, "now": now, "rows": rows[:BLOCKED_GROUPS], "cut": cut or left_out > 0,
+            "from": found[-1][0] if cut else since, "left_out": left_out}
+
+
 def api_rules():
     """GET /api/rules: your own blocked and allowed addresses, newest first. Each carries
     "needed": who needs that name for their own system (see needed_by), or ''. The Blocked list
@@ -9619,6 +9742,9 @@ class Web(BaseHTTPRequestHandler):
             # doesn't know) the list is the one recorded under the address 'ip', as it always was.
             device = device_number(qs.get("device", [""])[0])
             self.send_json(api_activity(qs.get("ip", [""])[0], hours, seen, device))
+        elif url.path == "/api/blocked-recent":
+            # What was refused in the last few minutes, for the whole house. Changes nothing.
+            self.send_json(api_blocked_recent(blocked_minutes(qs.get("minutes", [""])[0])))
         elif url.path == "/api/rules":
             self.send_json(api_rules())
         elif url.path == "/api/services":
