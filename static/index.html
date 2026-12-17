@@ -235,6 +235,10 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 /* The line above the cards that counts which devices are asking QuietNet. It is part of the list,
    which is drawn again at each refresh, and is plain words that wrap on a phone. */
 .coverage-line{margin:0 0 var(--gap)}
+/* The line at the top of a group's page and the words on its rows hold device names, which whoever
+   is on the network chooses and which may be one long run with no space in it: they may break
+   anywhere, so that they wrap on a phone and never push the page wider than its screen. */
+.group-reach,.members .item .info{overflow-wrap:anywhere}
 /* What was typed, shown back when nothing matches. It may be one long run with no space in it (a
    whole IPv6 address); without this it would push the page wider than a phone's screen. */
 .looked-for{overflow-wrap:anywhere}
@@ -727,6 +731,9 @@ details li{margin:4px 0}
      frame, each row is put on the page once, and drawBlocked() changes only what a row says. A
      row that appears later is announced above the list and added only when the person asks, so
      that no row ever moves under a finger that is about to press Allow.
+   - A group's page (S.group) is a frame too: viewGroup() holds the group's rules and reads nothing
+     about any device, and drawGroup() fills the line at the top and the two lists of devices, each
+     replaced only when it changes, so a device coming or going never redraws the rules' switches.
    - refresh() fetches only what the open tab needs, then renders.
    - Buttons carry data-act="name"; one click listener at the bottom looks the name up in `actions`.
      To add a button: give it data-act (plus any data-... values it needs) and add a function to `actions`.
@@ -1221,20 +1228,29 @@ function coverageWords(d){
   if(notCounted(d) && !d.last) return d.kind === 'hub' ? 'Your router: not counted as a device' : 'This computer: not counted as a device';
   return '';
 }
+// Which kind a card is, for every count and every list of names: 'not_counted' (this computer or
+// the router), 'away', 'never' or 'stopped' (on the network and silent, worded as the card words
+// it: silentWord), else 'using'. Decided with the filters' own tests, in this order, so the home
+// page's line, its buttons, the cards, a group's line and a member's row can never disagree.
+function coverageKind(d){
+  if(notCounted(d)) return 'not_counted';
+  if(notHereNow(d)) return 'away';
+  if(notUsingQuietNet(d)) return silentWord(d);
+  return 'using';
+}
 // How many devices there are of each kind, leaving out this computer and the router: `all`,
 // those `using` QuietNet, those on the network with nothing on record (`never`) or that last
 // asked more than a day ago (`stopped`), and those `away`. Counted with the filters' own tests
-// and the cards' own choice of words (silentWord), so the line, the buttons and the cards always
+// and the cards' own choice of words (coverageKind), so the line, the buttons and the cards always
 // agree: `never` and `stopped` together are the number on "Not using QuietNet", `away` the one on
 // "Not here now".
 function coverageCounts(list){
   const n = {all:0, using:0, never:0, stopped:0, away:0};
   list.forEach(d => {
-    if(notCounted(d)) return;
+    const kind = coverageKind(d);
+    if(kind === 'not_counted') return;
     n.all++;
-    if(notHereNow(d)) n.away++;
-    else if(notUsingQuietNet(d)) n[silentWord(d)]++;
-    else n.using++;
+    n[kind]++;
   });
   return n;
 }
@@ -1493,9 +1509,16 @@ function tile(d){
         <span class="meta addr">${addressWords(d, !!(d.hint && d.name))}</span>
         ${suggestionLines(d, true)}${sameAsLine(d)}</span>
       <span class="tile-figs">${tileFigs(d)}</span>
-      <span class="tile-badges">${d.off ? '<span class="badge danger">Internet off</span>' : ''}${d.enforced ? '<span class="badge accent">Live-enforced</span>' : ''}${d.paused ? '<span class="badge warn">Rules paused</span>' : ''}${d.other_dns ? '<span class="badge warn">Tried another DNS service</span>' : ''}${v6Bypass(d) ? '<span class="badge warn">Can bypass over IPv6</span>' : ''}${byNumberOnly(d) ? '<span class="badge">Recognised by its number</span>' : ''}${askedAbout(d) ? '<span class="badge warn">Same device?</span>' : ''}${d.group ? `<span class="badge">${esc(groupName(d.group))}</span>` : ''}</span>
+      <span class="tile-badges">${cardBadges(d, true)}</span>
       ${ICON.go}
     </button>`;
+}
+// The labels a device's card carries ("Live-enforced", "Tried another DNS service", "Can bypass
+// over IPv6" and the rest), in words and not by colour alone, and its group's name when `withGroup`.
+// One function for the card on the home page and the device's row on its group's page, so the two
+// can never word a label differently. Every value is escaped.
+function cardBadges(d, withGroup){
+  return `${d.off ? '<span class="badge danger">Internet off</span>' : ''}${d.enforced ? '<span class="badge accent">Live-enforced</span>' : ''}${d.paused ? '<span class="badge warn">Rules paused</span>' : ''}${d.other_dns ? '<span class="badge warn">Tried another DNS service</span>' : ''}${v6Bypass(d) ? '<span class="badge warn">Can bypass over IPv6</span>' : ''}${byNumberOnly(d) ? '<span class="badge">Recognised by its number</span>' : ''}${askedAbout(d) ? '<span class="badge warn">Same device?</span>' : ''}${withGroup && d.group ? `<span class="badge">${esc(groupName(d.group))}</span>` : ''}`;
 }
 // The list of cards: the devices given (shownDevices), or what to do when QuietNet knows of no
 // device at all, or what was looked for when the search and the filters leave none. Above the
@@ -2310,41 +2333,155 @@ function newDeviceCard(){
       with none of their rules. Choose a group here and any device QuietNet has never seen before is put in it
       straight away, so a child's phone with a new address stays covered. Devices already known are not changed.</p></div>`;
 }
+/* ---------- A group's page ----------
+   The page is a frame (viewGroup) holding the group's name, its rules and the headings, and three
+   parts filled from the device list (drawGroup): the line at the top that says how many of the
+   group's devices have lookups reaching QuietNet (reachLine), the rows of its devices, and the rows
+   of the devices that can be added. render() replaces the frame only when its own text changes,
+   which is when the rules or the group change; each part is replaced only when its own text
+   changes (drawPart). The device words change as devices come and go ("active 3 min ago", "last
+   seen 14 minutes ago", a member that has gone out), so in the frame they would have replaced the
+   rules with them, and taken the keyboard off a switch or a service button, at every such change.
+
+   What the line and the rows say about each device comes from the same functions as its card on
+   the home page and its own page: coverageKind() (notUsingQuietNet, notHereNow, silentWord under
+   it), coverageWords() and cardBadges(). The line is there only when the Pi sends its word with
+   every card (coverageKnown), as the home page's count line is. It counts lookups that reach
+   QuietNet, never what a device does: a device that asks QuietNet can still send other lookups
+   elsewhere, which the "Can bypass over IPv6" label is for. */
+
+// The most devices a sentence of the line names; the rest are counted ("and 3 more"), so that a
+// big group does not turn the line into a paragraph.
+const NAMES_IN_A_LINE = 3;
+// The devices of a group, in name order: one row each, and the line counts the same list.
+function groupMembers(g){ return byName(S.devices.filter(d => d.group === g.id)); }
+// Up to NAMES_IN_A_LINE devices by name, then how many more, already escaped: "Ella's iPad",
+// "Ella's iPad and Tom's phone", "A, B, C and 2 more". Each is named as pickers name it
+// (pickerLabel), so two "Unnamed device" are told apart by their addresses.
+function namesInLine(list){
+  const shown = list.slice(0, NAMES_IN_A_LINE).map(d => esc(pickerLabel(d))), more = list.length - shown.length;
+  if(more > 0) return shown.join(', ') + ' and ' + num(more) + ' more';
+  return shown.length > 1 ? shown.slice(0, -1).join(', ') + ' and ' + shown[shown.length - 1] : shown.join('');
+}
+// The word for one device or for several: wordFor(list, 'is', 'are').
+function wordFor(list, single, several){ return list.length === 1 ? single : several; }
+// The sentence that opens the line: how many of the group's devices have lookups that reached
+// QuietNet in the last day (coverageCounts' `using` among `all`), and that these rules apply to
+// those lookups. Worded as lookups reaching QuietNet and nothing more: QuietNet cannot know what a
+// device sends elsewhere. When none has, it says QuietNet has no record of any asking, as the home
+// page's line does: the record may be gone. Every number is written with num().
+function reachHeadline(n){
+  if(!n.using) return n.all === 1 ? 'QuietNet has no record of this group\'s 1 device asking anything in the last day.'
+    : `QuietNet has no record of any of this group's ${num(n.all)} devices asking anything in the last day.`;
+  if(n.using === n.all) return n.all === 1 ? 'Lookups from this group\'s 1 device have reached QuietNet in the last day, and these rules apply to them.'
+    : `Lookups from ${n.all === 2 ? 'both' : 'all ' + num(n.all)} of this group's devices have reached QuietNet in the last day, and these rules apply to them.`;
+  return `Lookups from ${num(n.using)} of this group's ${num(n.all)} devices have reached QuietNet in the last day, and these rules apply to them.`;
+}
+// The sentence for the members on the network with no lookup on record (coverageKind 'never'),
+// named, with the way to set a device up. What is known and no more: "no record" (history can be
+// forgotten), that the device may not be set up yet, and that until it asks the rules have nothing
+// of its to apply to, which is so whatever the reason.
+function reachNever(list){
+  return `${namesInLine(list)} ${wordFor(list, 'is', 'are')} on your network, but QuietNet has no record of ${wordFor(list, 'it', 'them')} asking anything:
+    ${wordFor(list, 'it', 'they')} may not be set up to use QuietNet yet, and until ${wordFor(list, 'it asks', 'they ask')}, there is nothing of ${wordFor(list, 'its', 'theirs')} for these rules to apply to.
+    <button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button>`;
+}
+// The sentence for the members on the network that have asked before but not for a day or more
+// ('stopped'). It is not counted as getting round the rules and not worded as a fault: a
+// television in standby reads this way every day. Nor is it counted among the devices whose
+// lookups reached QuietNet, which a phone on a VPN reads the same as; the harmless reason comes
+// first, as on the device's page.
+function reachStopped(list){
+  return `${namesInLine(list)} ${wordFor(list, 'is', 'are')} on your network and ${wordFor(list, 'has', 'have')} not asked QuietNet anything for a day or more:
+    ${wordFor(list, 'it', 'they')} may simply have had nothing to look up, or may be asking somewhere else. These rules apply to whatever ${wordFor(list, 'it asks', 'they ask')} QuietNet next.`;
+}
+// The sentence for the members not on the network now ('away'): the rules apply when they are back.
+function reachAway(list){
+  return `${namesInLine(list)} ${wordFor(list, 'is', 'are')} not on your network now; these rules apply to whatever ${wordFor(list, 'it asks', 'they ask')} QuietNet when ${wordFor(list, 'it is', 'they are')} back.`;
+}
+// The sentence for the members marked "Can bypass over IPv6" (v6Bypass, exactly as their cards
+// are marked, and never cleared by the announcement trial), counted and not named: their rows
+// carry the label. It says what the label means, as the device's page does, and keeps its way to
+// the fix. `k` of `all` counted devices.
+function reachBypass(k, all){
+  const who = all === 1 ? 'It is' : k === all ? (k === 2 ? 'Both are' : `All ${num(k)} are`) : `${num(k)} of them ${k === 1 ? 'is' : 'are'}`;
+  return `${who} marked "Can bypass over IPv6": ${k === 1 ? 'it' : 'they'} can look names up over IPv6 without QuietNet seeing or blocking them.
+    The sure fix is to switch IPv6 off on your router. <button class="btn link" data-act="tab" data-tab="setup">Show me how</button>`;
+}
+// The line at the top of a group's page, or '' for a group with no household device in it, or
+// while the Pi does not send its word with every card (an older Pi: there is then nothing it could
+// say that is known). Counted from the members' own cards with coverageKind, so each name in it is
+// on a row below that says the same. A warning while a member has nothing on record or can bypass
+// over IPv6, otherwise information. Every value is escaped.
+function reachLine(members){
+  if(!members.length || !coverageKnown()) return '';
+  const n = coverageCounts(members), of = kind => members.filter(d => coverageKind(d) === kind);
+  if(!n.all) return '';
+  const never = of('never'), stopped = of('stopped'), away = of('away'), aside = of('not_counted');
+  const bypass = members.filter(d => coverageKind(d) !== 'not_counted' && v6Bypass(d)).length;
+  const say = ['<b>' + reachHeadline(n) + '</b>'];
+  if(never.length) say.push(reachNever(never));
+  if(stopped.length) say.push(reachStopped(stopped));
+  if(away.length) say.push(reachAway(away));
+  if(bypass) say.push(reachBypass(bypass, n.all));
+  if(aside.length) say.push(`${namesInLine(aside)} ${wordFor(aside, 'is', 'are')} not counted here: this computer and your router never are.`);
+  return `<div class="notice ${never.length || bypass ? 'warn' : 'info'} group-reach">${say.join(' ')}</div>`;
+}
+// What a member's row says after its address: the words its card has where its figures would go
+// (coverageWords: not on the network, on it with nothing on record, last asked some days ago, or,
+// from an older Pi, "Not using QuietNet yet"), else when it last asked. Already escaped.
+function memberWords(d){
+  const words = coverageWords(d);
+  return words ? ' · ' + words : d.last ? ' · active ' + esc(ago(d.last)) : '';
+}
+// One row of a group's page: a device in the group, which can be taken out and carries its card's
+// labels, or one that can be added (and named first). Every value is escaped.
+function groupRow(d, g, inGroup){
+  const meta = `<span class="addr">${d.ip ? esc(d.ip) : esc(noAddressWords())}</span>` + (inGroup
+    ? memberWords(d)
+    : (d.hint_detail ? ' · ' + esc(d.hint_detail) : '') + (d.group && d.group !== g.id ? ' · currently in ' + esc(groupName(d.group)) : ''));
+  const buttons = inGroup
+    ? `<button class="btn" data-act="member" data-device="${esc(keyOf(d))}" data-in="">Remove from group</button>`
+    : (suggested(d) ? `<button class="btn soft" data-act="usehint" data-device="${esc(keyOf(d))}">Use this name</button>` : '')
+      + (unknownDevice(d) ? `<button class="btn" data-act="rename" data-device="${esc(keyOf(d))}">Name it</button>` : '')
+      + `<button class="btn" data-act="member" data-device="${esc(keyOf(d))}" data-in="1" aria-label="Add ${esc(deviceName(d))} to this group">Add</button>`;
+  return `<li class="item${unknownDevice(d) ? ' unknown' : ''}"><div class="top">${avatar(d)}
+    <div class="info"><span class="title${!inGroup && suggested(d) ? ' suggested-name' : ''}">${esc(deviceName(d))}</span> ${inGroup ? cardBadges(d, false) : suggested(d) ? '<span class="badge accent">Suggested name</span>' : ''}
+      <div class="meta">${meta}</div></div>
+    <div class="item-actions">${buttons}</div></div></li>`;
+}
+// The frame of a group's page: everything but the three parts drawGroup fills. It reads the
+// group and its rules, and nothing about any device.
 function viewGroup(){
   const g = S.groups.find(x => x.id === S.group);
   if(!g) return viewGroups();
-  // One row per device: those in the group can be taken out; the rest can be added (and named first).
-  const row = (d, inGroup) => {
-    const meta = `<span class="addr">${d.ip ? esc(d.ip) : esc(noAddressWords())}</span>` + (inGroup
-      ? (d.last ? ' · active ' + esc(ago(d.last)) : '')
-      : (d.hint_detail ? ' · ' + esc(d.hint_detail) : '') + (d.group && d.group !== g.id ? ' · currently in ' + esc(groupName(d.group)) : ''));
-    const buttons = inGroup
-      ? `<button class="btn" data-act="member" data-device="${esc(keyOf(d))}" data-in="">Remove from group</button>`
-      : (suggested(d) ? `<button class="btn soft" data-act="usehint" data-device="${esc(keyOf(d))}">Use this name</button>` : '')
-        + (unknownDevice(d) ? `<button class="btn" data-act="rename" data-device="${esc(keyOf(d))}">Name it</button>` : '')
-        + `<button class="btn" data-act="member" data-device="${esc(keyOf(d))}" data-in="1" aria-label="Add ${esc(deviceName(d))} to this group">Add</button>`;
-    return `<li class="item${unknownDevice(d) ? ' unknown' : ''}"><div class="top">${avatar(d)}
-      <div class="info"><span class="title${!inGroup && suggested(d) ? ' suggested-name' : ''}">${esc(deviceName(d))}</span>${!inGroup && suggested(d) ? '<span class="badge accent">Suggested name</span>' : ''}
-        <div class="meta">${meta}</div></div>
-      <div class="item-actions">${buttons}</div></div></li>`;
-  };
-  const inside = byName(S.devices.filter(d => d.group === g.id)), others = byName(S.devices.filter(d => d.group !== g.id));
   return `<button class="btn link back" data-act="groupback">${ICON.back}All groups</button>
     <div class="pagehead"><span class="avatar lg" aria-hidden="true">${esc(initials(g.name))}</span>
       <div class="grow"><h1>${esc(g.name)}</h1>
         <div class="meta">${num(g.members.length)} device${g.members.length === 1 ? '' : 's'} · ${num(g.services)} service${g.services === 1 ? '' : 's'} blocked</div></div>
       <div class="actions"><button class="btn" data-act="grouprename">Rename</button>
         <button class="btn danger-outline group-delete" data-act="groupdelete">Delete group</button></div></div>
+    <div id="groupReach"></div>
     ${controls('group:' + g.id, 'this group')}
     <section class="card members" aria-labelledby="membersTitle">
       <h2 id="membersTitle">Devices in this group</h2>
       <p class="meta">Everything above applies to these devices.</p>
-      <ul class="list">${inside.map(d => row(d, true)).join('') || '<li class="empty">No devices in this group yet.</li>'}</ul>
+      <ul class="list" id="groupInside"></ul>
       <h3>Add a device to ${esc(g.name)}</h3>
-      <ul class="list others">${others.map(d => row(d, false)).join('')
-        || `<li class="empty">${S.devices.length ? 'Every device QuietNet knows is already in this group.' : 'No devices found yet.'}</li>`}</ul>
+      <ul class="list others" id="groupOthers"></ul>
       <p class="meta">Not seeing a device? Use <button class="btn link" data-act="tab" data-tab="home">Find devices on my network</button> on the Devices page.</p>
     </section>`;
+}
+// Fill a group's page's three parts from the device list: the line, the group's devices and the
+// rest. Each is replaced only when its own text has changed, so the rules above are left alone.
+function drawGroup(){
+  const g = S.groups.find(x => x.id === S.group);
+  if(!g) return;
+  const inside = groupMembers(g), others = byName(S.devices.filter(d => d.group !== g.id));
+  drawPart('groupReach', reachLine(inside));
+  drawPart('groupInside', inside.map(d => groupRow(d, g, true)).join('') || '<li class="empty">No devices in this group yet.</li>');
+  drawPart('groupOthers', others.map(d => groupRow(d, g, false)).join('')
+    || `<li class="empty">${S.devices.length ? 'Every device QuietNet knows is already in this group.' : 'No devices found yet.'}</li>`);
 }
 
 /* ---------- Schedules ---------- */
@@ -3192,6 +3329,7 @@ function render(){
   if($('homeTiles')) drawHome();          // the home page's frame is on the page: fill its parts
   if($('namingRows')) drawNaming();       // and so for "Name your devices": its rows are kept, and brought up to date in place
   if($('blockedRows')) drawBlocked();     // and for "Blocked in the last 10 minutes": rows kept, new ones announced
+  if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
 }
 function softRender(){
@@ -3201,7 +3339,9 @@ function softRender(){
   // "Name your devices" needs none either: its rows are kept, and drawNaming() never writes to a
   // box someone has typed in. (An open group choice there is a SELECT, which is passed over below
   // as on every page.) Nor does "Blocked in the last 10 minutes": drawBlocked() replaces no row,
-  // button or link, so the keyboard stays where it is.
+  // button or link, so the keyboard stays where it is. Nor does a group's page: what it says about
+  // its devices is in parts of its own (drawGroup), so a device coming or going leaves its rules,
+  // their switches and their buttons where they are.
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;

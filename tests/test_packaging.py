@@ -1896,7 +1896,8 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
 
     NEW_PARTS = ("coverageOf", "coverageKnown", "notUsingQuietNet", "notHereNow", "notCounted", "lastSeenWords",
                  "silentWord", "coverageWords", "coverageCounts", "askedLine", "throughRouter", "throughRouterLine",
-                 "coverageLine", "idleReasons", "noRecordReasons", "coverageNotice", "tileFigs", "longAgo", "sinceWords")
+                 "coverageLine", "idleReasons", "noRecordReasons", "coverageNotice", "tileFigs", "longAgo", "sinceWords",
+                 "coverageKind")
 
     @classmethod
     def setUpClass(cls):
@@ -1967,13 +1968,19 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
 
     def test_this_computer_and_the_router_are_left_out_of_every_count(self):
         self.assertIn("function notCounted(d){ return coverageOf(d) === 'not_counted'; }", self.page)
-        self.assertIn("if(notCounted(d)) return;", self.part("coverageCounts"))
+        self.assertIn("if(notCounted(d)) return 'not_counted';", self.part("coverageKind"))
+        self.assertIn("if(kind === 'not_counted') return;", self.part("coverageCounts"))
 
     def test_the_count_line_counts_with_the_buttons_own_tests(self):
+        kind = self.part("coverageKind")
+        self.assertIn("if(notHereNow(d)) return 'away';", kind)
+        self.assertIn("if(notUsingQuietNet(d)) return silentWord(d);", kind)
+        self.assertIn("return 'using';", kind)
+        self.assertLess(kind.index("notCounted(d)"), kind.index("notHereNow(d)"))
+        self.assertLess(kind.index("notHereNow(d)"), kind.index("notUsingQuietNet(d)"))
         counts = self.part("coverageCounts")
-        self.assertIn("if(notHereNow(d)) n.away++;", counts)
-        self.assertIn("else if(notUsingQuietNet(d)) n[silentWord(d)]++;", counts)
-        self.assertIn("else n.using++;", counts)
+        self.assertIn("const kind = coverageKind(d);", counts)
+        self.assertIn("n[kind]++;", counts)
 
     def test_the_count_line_counts_the_whole_list_as_the_buttons_do(self):
         self.assertIn("const n = coverageCounts(S.devices)", self.part("coverageLine"))
@@ -2111,7 +2118,7 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
     def test_the_bypass_label_does_not_look_at_the_word(self):
         # "Using" must never read as "covered": the label is shown exactly as it was.
         self.assertIn("function v6Bypass(d){ return !!(d.v6_bypass && d.last); }", self.page)
-        self.assertIn("${v6Bypass(d) ? '<span class=\"badge warn\">Can bypass over IPv6</span>' : ''}", self.part("tile"))
+        self.assertIn("${v6Bypass(d) ? '<span class=\"badge warn\">Can bypass over IPv6</span>' : ''}", self.part("cardBadges"))
 
     # ----- the notice on a device's own page
 
@@ -2233,6 +2240,292 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
             self.assertNotIn("style=", text, name)
             self.assertNotRegex(text, r"#[0-9a-fA-F]{3,8}\b", name)
             self.assertNotRegex(text, "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", name)
+
+    def test_the_new_parts_say_hardware_address_and_never_the_short_word(self):
+        for name in self.NEW_PARTS:
+            self.assertNotRegex(self.part(name), r"\bMAC\b", name)
+
+
+class DashboardGroupReach(unittest.TestCase):
+    """A group's page says how many of its devices have lookups reaching QuietNet, and each
+    member's row says what its card says. The line and the rows are counted and worded with the
+    home page's own functions, so a member's row, its card and its own page can never disagree.
+    These checks read the page's text; the wording functions were also run unchanged on made-up
+    cards, and the page tried by hand (docs/TESTING.md, "A group's page")."""
+
+    NEW_PARTS = ("coverageKind", "groupMembers", "namesInLine", "wordFor", "reachHeadline", "reachNever", "reachStopped",
+                 "reachAway", "reachBypass", "reachLine", "memberWords", "groupRow", "viewGroup", "drawGroup", "cardBadges")
+    SENTENCES = ("reachHeadline", "reachNever", "reachStopped", "reachAway", "reachBypass", "reachLine")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    # ----- one set of tests for the card, the row, the device's page and the line
+
+    def test_the_line_counts_the_members_with_the_home_pages_own_count(self):
+        self.assertIn("const n = coverageCounts(members), of = kind => members.filter(d => coverageKind(d) === kind);",
+                      self.part("reachLine"))
+
+    def test_the_line_names_each_kind_of_member_by_the_cards_own_test(self):
+        line = self.part("reachLine")
+        self.assertIn("const never = of('never'), stopped = of('stopped'), away = of('away'), aside = of('not_counted');", line)
+        self.assertNotRegex(line, r"d\.coverage|d\.last|d\.seen")      # no second test of its own
+
+    def test_the_home_pages_count_and_the_group_line_share_one_test_of_each_card(self):
+        self.assertIn("const kind = coverageKind(d);", self.part("coverageCounts"))
+        self.assertEqual(self.page.count("notUsingQuietNet(d)) return silentWord(d)"), 1)
+
+    def test_the_line_counts_the_same_members_the_rows_show(self):
+        draw = self.part("drawGroup")
+        self.assertIn("const inside = groupMembers(g)", draw)
+        self.assertIn("drawPart('groupReach', reachLine(inside));", draw)
+        self.assertIn("drawPart('groupInside', inside.map(d => groupRow(d, g, true)).join('')", draw)
+
+    def test_a_members_row_says_what_its_card_says(self):
+        self.assertIn("const words = coverageWords(d);", self.part("memberWords"))
+        self.assertIn("? memberWords(d)", self.part("groupRow"))
+
+    def test_a_member_that_is_asking_still_says_when_it_last_asked(self):
+        self.assertIn("return words ? ' · ' + words : d.last ? ' · active ' + esc(ago(d.last)) : '';", self.part("memberWords"))
+
+    def test_a_members_row_carries_its_cards_labels(self):
+        self.assertIn("</span> ${inGroup ? cardBadges(d, false) : suggested(d) ?", self.part("groupRow"))
+        self.assertIn('<span class="tile-badges">${cardBadges(d, true)}</span>', self.part("tile"))
+
+    def test_the_card_and_the_row_word_each_label_in_one_place(self):
+        for label in ("Can bypass over IPv6</span>", "Tried another DNS service</span>", "Live-enforced</span>",
+                      "Same device?</span>", "Rules paused</span>"):
+            self.assertEqual(self.page.count(label), 1, label)
+            self.assertIn(label, self.part("cardBadges"), label)
+
+    def test_a_members_row_leaves_out_its_own_groups_label(self):
+        self.assertIn("${withGroup && d.group ? `<span class=\"badge\">${esc(groupName(d.group))}</span>` : ''}",
+                      self.part("cardBadges"))
+
+    def test_the_bypass_label_and_sentence_go_by_the_cards_own_test_and_nothing_else(self):
+        # Never the Pi's word, and never the announcement trial: neither can clear it.
+        self.assertIn("members.filter(d => coverageKind(d) !== 'not_counted' && v6Bypass(d)).length", self.part("reachLine"))
+        for name in self.NEW_PARTS:
+            self.assertNotRegex(self.part(name), r"(?i)announc|ipv6_dns|v6_bypass", name)
+
+    # ----- the opening sentence
+
+    def test_the_line_opens_with_how_many_members_lookups_reached_quietnet(self):
+        self.assertIn("return `Lookups from ${num(n.using)} of this group's ${num(n.all)} devices have reached QuietNet in the "
+                      "last day, and these rules apply to them.`;", self.part("reachHeadline"))
+
+    def test_a_group_whose_every_device_asks_is_told_so(self):
+        self.assertIn(": `Lookups from ${n.all === 2 ? 'both' : 'all ' + num(n.all)} of this group's devices have reached",
+                      self.part("reachHeadline"))
+
+    def test_one_member_is_not_counted_as_several(self):
+        self.assertIn("return n.all === 1 ? 'Lookups from this group\\'s 1 device have reached QuietNet in the last day",
+                      self.part("reachHeadline"))
+
+    def test_a_group_where_no_member_asks_is_told_there_is_no_record_not_that_none_asked(self):
+        head = self.part("reachHeadline")
+        self.assertIn("if(!n.using) return n.all === 1 ? 'QuietNet has no record of this group\\'s 1 device asking anything", head)
+        self.assertIn(": `QuietNet has no record of any of this group's ${num(n.all)} devices asking anything in the last day.`;", head)
+
+    def test_a_member_idle_for_a_day_is_not_counted_among_those_whose_lookups_reached_quietnet(self):
+        # A television in standby and a phone on a VPN read the same; the count is of a fact, lookups today.
+        head = self.part("reachHeadline")
+        self.assertNotIn("n.stopped", head)
+        self.assertNotIn("n.away", head)
+
+    def test_the_rules_are_said_to_apply_to_lookups_never_to_everything_a_device_does(self):
+        self.assertEqual(self.part("reachHeadline").count("and these rules apply to them."), 3)
+        for name in self.SENTENCES:
+            self.assertNotRegex(self.part(name), r"(?i)rules reach (it|them|the|this|all|\$)", name)
+
+    def test_every_number_in_the_line_is_written_with_num(self):
+        allowed = (r"^(?:num\(n\.\w+\)|n\.all === 2 \? 'both' : 'all ' \+ num\(n\.all\)|who|k === 1 \? '\w+' : '\w+'"
+                   r"|num\(k\)|namesInLine\(\w+\)|wordFor\(\w+, '[\w ]+', '[\w ]+'\)"
+                   r"|never\.length \|\| bypass \? 'warn' : 'info'|say\.join\(' '\))$")
+        for name in self.SENTENCES:
+            for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
+                self.assertRegex(raw, allowed, (name, raw))
+        self.assertIn("' and ' + num(more) + ' more'", self.part("namesInLine"))
+
+    # ----- each kind of member
+
+    def test_a_member_with_nothing_on_record_is_named_with_no_record_and_not_as_unused(self):
+        never = self.part("reachNever")
+        self.assertIn("${namesInLine(list)} ${wordFor(list, 'is', 'are')} on your network, but QuietNet has no record of "
+                      "${wordFor(list, 'it', 'them')} asking anything:", never)
+        self.assertNotRegex(never, r"(?i)never asked|not using|isn't using")
+
+    def test_a_member_with_nothing_on_record_is_said_to_have_nothing_for_the_rules_until_it_asks(self):
+        self.assertIn("may not be set up to use QuietNet yet, and until ${wordFor(list, 'it asks', 'they ask')}, there is nothing "
+                      "of ${wordFor(list, 'its', 'theirs')} for these rules to apply to.", self.part("reachNever"))
+
+    def test_a_member_with_nothing_on_record_is_offered_the_way_to_set_it_up(self):
+        self.assertIn('<button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button>',
+                      self.part("reachNever"))
+        self.assertIn("if(never.length) say.push(reachNever(never));", self.part("reachLine"))
+
+    def test_a_member_idle_for_a_day_is_given_the_harmless_reason_first(self):
+        stopped = self.part("reachStopped")
+        self.assertIn("not asked QuietNet anything for a day or more:", stopped)
+        harmless, elsewhere = "may simply have had nothing to look up", "or may be asking somewhere else."
+        self.assertIn(harmless, stopped)
+        self.assertLess(stopped.index(harmless), stopped.index(elsewhere))
+
+    def test_a_member_idle_for_a_day_is_told_the_rules_apply_when_it_next_asks(self):
+        self.assertIn("These rules apply to whatever ${wordFor(list, 'it asks', 'they ask')} QuietNet next.", self.part("reachStopped"))
+
+    def test_a_member_idle_for_a_day_is_not_worded_as_a_fault(self):
+        body = self.part("reachStopped").split("{", 1)[1]
+        self.assertNotRegex(body, r"(?i)stopped|not using|get(s|ting)? round|can't see|cannot see")
+
+    def test_a_member_that_is_not_here_is_told_the_rules_apply_when_it_is_back(self):
+        self.assertIn("${wordFor(list, 'is', 'are')} not on your network now; these rules apply to whatever "
+                      "${wordFor(list, 'it asks', 'they ask')} QuietNet when ${wordFor(list, 'it is', 'they are')} back.`;",
+                      self.part("reachAway"))
+
+    def test_the_bypass_sentence_says_what_the_label_means_and_keeps_the_way_to_the_fix(self):
+        bypass = self.part("reachBypass")
+        self.assertIn("marked \"Can bypass over IPv6\": ${k === 1 ? 'it' : 'they'} can look names up over IPv6 without QuietNet "
+                      "seeing or blocking them.", bypass)
+        self.assertIn("The sure fix is to switch IPv6 off on your router.", self.part("v6BypassNotice"))
+        self.assertIn("The sure fix is to switch IPv6 off on your router. "
+                      "<button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how</button>", bypass)
+
+    def test_the_bypass_sentence_counts_the_marked_members(self):
+        self.assertIn("const who = all === 1 ? 'It is' : k === all ? (k === 2 ? 'Both are' : `All ${num(k)} are`) "
+                      ": `${num(k)} of them ${k === 1 ? 'is' : 'are'}`;", self.part("reachBypass"))
+        self.assertIn("if(bypass) say.push(reachBypass(bypass, n.all));", self.part("reachLine"))
+
+    def test_this_computer_and_the_router_in_a_group_are_named_as_not_counted(self):
+        self.assertIn("if(aside.length) say.push(`${namesInLine(aside)} ${wordFor(aside, 'is', 'are')} not counted here: "
+                      "this computer and your router never are.`);", self.part("reachLine"))
+
+    def test_each_kind_has_its_sentence_only_when_a_member_is_of_that_kind(self):
+        line = self.part("reachLine")
+        for start in ("if(never.length) say.push(", "if(stopped.length) say.push(", "if(away.length) say.push(",
+                      "if(bypass) say.push(", "if(aside.length) say.push("):
+            self.assertIn(start, line)
+
+    def test_the_opening_sentence_is_in_bold_as_a_notice_opens(self):
+        self.assertIn("const say = ['<b>' + reachHeadline(n) + '</b>'];", self.part("reachLine"))
+
+    def test_the_line_is_a_warning_only_while_a_member_has_nothing_on_record_or_can_bypass(self):
+        self.assertIn("return `<div class=\"notice ${never.length || bypass ? 'warn' : 'info'} group-reach\">${say.join(' ')}</div>`;",
+                      self.part("reachLine"))
+
+    def test_nothing_in_the_line_calls_a_device_covered_protected_or_safe(self):
+        for name in self.SENTENCES + ("memberWords", "namesInLine"):
+            self.assertNotRegex(self.part(name), r"(?i)\b(covered|protected|safe|percent|share of)\b", name)
+
+    def test_nothing_in_the_line_says_a_device_stopped_using_quietnet(self):
+        for name in self.SENTENCES:
+            self.assertNotRegex(self.part(name), r"(?i)stopped (using|asking)|not using QuietNet", name)
+
+    # ----- when there is no line
+
+    def test_a_group_with_no_devices_has_no_line(self):
+        self.assertIn("if(!members.length || !coverageKnown()) return '';", self.part("reachLine"))
+
+    def test_a_group_of_only_this_computer_and_the_router_has_no_line(self):
+        self.assertIn("if(!n.all) return '';", self.part("reachLine"))
+
+    def test_an_older_pi_that_sends_no_word_gets_no_line(self):
+        # The line goes by the same test as the home page's count line: every card carries a word.
+        self.assertIn("!coverageKnown()", self.part("reachLine"))
+        self.assertIn("return S.devices.length > 0 && S.devices.every(d => !!coverageOf(d));", self.part("coverageKnown"))
+
+    def test_an_older_pis_member_row_says_what_its_card_says_there(self):
+        # coverageWords gives "Not using QuietNet yet" with no word, as that Pi's card always did.
+        self.assertIn("if(!coverageOf(d)) return 'Not using QuietNet yet';", self.part("coverageWords"))
+        self.assertIn("const words = coverageWords(d);", self.part("memberWords"))
+
+    # ----- names
+
+    def test_a_sentence_names_three_devices_at_the_most(self):
+        self.assertIn("const NAMES_IN_A_LINE = 3;", self.page)
+        self.assertIn("list.slice(0, NAMES_IN_A_LINE)", self.part("namesInLine"))
+
+    def test_the_devices_past_three_are_counted_not_named(self):
+        self.assertIn("if(more > 0) return shown.join(', ') + ' and ' + num(more) + ' more';", self.part("namesInLine"))
+
+    def test_two_or_three_names_are_joined_with_and(self):
+        self.assertIn("return shown.length > 1 ? shown.slice(0, -1).join(', ') + ' and ' + shown[shown.length - 1] : shown.join('');",
+                      self.part("namesInLine"))
+
+    def test_every_name_in_the_line_is_escaped_and_two_alike_are_told_apart(self):
+        self.assertIn(".map(d => esc(pickerLabel(d)))", self.part("namesInLine"))
+
+    def test_the_names_are_in_the_order_of_the_rows(self):
+        self.assertIn("function groupMembers(g){ return byName(S.devices.filter(d => d.group === g.id)); }", self.page)
+
+    def test_every_value_on_a_row_is_escaped(self):
+        row = self.part("groupRow")
+        for raw in re.findall(r"\$\{([^}]*)\}", row):
+            self.assertRegex(raw, r"^(?:esc\(|avatar\(d\)|meta|buttons|unknownDevice\(d\) \?|!inGroup && suggested\(d\) \?"
+                                  r"|d\.ip \? esc\(d\.ip\) : esc\(noAddressWords\(\)\)"
+                                  r"|inGroup \? cardBadges\(d, false\) : suggested\(d\) \?)", raw)
+        self.assertNotRegex(self.part("memberWords"), r"\+ d\.\w+")
+
+    # ----- the four-second refresh
+
+    def test_the_frame_of_a_groups_page_reads_nothing_about_any_device(self):
+        frame = self.part("viewGroup")
+        for word in ("S.devices", "reachLine", "groupRow", "memberWords", "coverage"):
+            self.assertNotIn(word, frame, word)
+
+    def test_the_line_and_the_rows_are_parts_each_replaced_only_when_it_changes(self):
+        frame, draw = self.part("viewGroup"), self.part("drawGroup")
+        for part in ("groupReach", "groupInside", "groupOthers"):
+            self.assertIn('id="%s"' % part, frame)
+            self.assertIn("drawPart('%s', " % part, draw)
+
+    def test_every_refresh_fills_a_groups_page_parts(self):
+        self.assertIn("if($('groupInside')) drawGroup();", self.part("render"))
+
+    def test_no_refresh_is_skipped_for_a_groups_page(self):
+        # A skip would leave the line and the rows standing still. (Its comments may name the page.)
+        code = "\n".join(line.split("//")[0] for line in self.part("softRender").splitlines())
+        self.assertNotIn("group", code.lower())
+
+    def test_the_line_sits_above_the_rules(self):
+        frame = self.part("viewGroup")
+        self.assertLess(frame.index('<div id="groupReach"></div>'), frame.index("${controls('group:' + g.id, 'this group')}"))
+
+    def test_the_groups_list_carries_no_count_that_changes_as_devices_come_and_go(self):
+        tiles = self.part("viewGroups")
+        for word in ("reachLine", "coverage", "S.devices", "reach"):
+            self.assertNotIn(word, tiles, word)
+
+    # ----- the page's own rules
+
+    def test_the_line_and_the_rows_wrap_long_names_on_a_phone(self):
+        self.assertIn(".group-reach,.members .item .info{overflow-wrap:anywhere}", self.css)
+
+    def test_the_line_is_coloured_by_notice_classes_every_look_already_has(self):
+        for rule in (".notice.warn{background:var(--warn-soft);color:var(--warn)}",
+                     ".notice.info{background:var(--accent-soft);color:var(--accent-soft-ink)}"):
+            self.assertIn(rule, self.css)
+
+    def test_the_new_parts_ask_the_pi_nothing(self):
+        for name in self.NEW_PARTS:
+            self.assertNotIn("api(", self.part(name), name)
+            self.assertNotIn("refresh(", self.part(name), name)
+
+    def test_the_new_parts_carry_no_inline_styles_fixed_colours_or_emoji(self):
+        for name in self.NEW_PARTS:
+            text = self.part(name)
+            self.assertNotIn("style=", text, name)
+            self.assertNotRegex(text, r"#[0-9a-fA-F]{3,8}\b", name)
+            self.assertNotRegex(text, "[\U0001F000-\U0001FAFF☀-➿️]", name)
 
     def test_the_new_parts_say_hardware_address_and_never_the_short_word(self):
         for name in self.NEW_PARTS:
