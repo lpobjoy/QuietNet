@@ -1216,8 +1216,8 @@ class BlockedJustNow(Api):
         server.set_device_name(tv, "Living room TV")
         self.refused(KID, self.JUNK, device=tv)
         status, text = self.get("/api/blocked-recent")
-        self.assertEqual(sorted(text["rows"][0]), ["address", "b", "d", "device", "kind", "last", "n", "needed", "svc",
-                                                     "why"])
+        self.assertEqual(sorted(text["rows"][0]), ["address", "b", "d", "device", "kind", "last", "listed", "n", "needed",
+                                                     "svc", "why"])
         self.assertNotIn("Living room TV", json.dumps(text))
 
     def test_a_lookup_filed_against_a_device_stays_with_it_when_another_device_has_the_address(self):

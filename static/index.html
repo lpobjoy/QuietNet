@@ -4023,7 +4023,9 @@ function showMoreBlocked(){
 // is asked first, with Cancel under the Enter key, and the question says whose address it is and
 // that it is for the whole house. The page cannot tell beforehand whether the owner's block is on
 // this address or on a wider one, which "Unblock" does not lift, so the question says that too.
-// "Unblock" answers "done" whatever it changed, so afterwards the row says only that QuietNet has
+// On a row the advert list refused whose name the list of a kind of site holds too, at it or
+// beneath it (x.listed, from the Pi), the Pi lets it through only with "kinds", so the question
+// says that list as well, and only then is "kinds" sent. "Unblock" answers "done" whatever it changed, so afterwards the row says only that QuietNet has
 // taken the change, and the list is asked for at once: what that answer shows is what the row
 // then says (allowedWords), and only then may it say "Allowed". The row stays where it is. A
 // failure is said on the row in plain words and the button stays. The keyboard goes back to the
@@ -4032,17 +4034,19 @@ async function allowBlocked(row){
   if(!row || row.busy || row.allowed || row.gone || !canAllow(row.x)) return;
   const name = String(row.x.d), card = cardOf(blockedDevKey(row.x)), who = card ? deviceName(card) : 'the device on this row';
   const kind = row.x.why !== 'you' && row.x.why !== 'list' && row.x.kind ? String(row.x.kind) : '';
+  const listed = row.x.why === 'list' && row.x.listed ? String(row.x.listed) : '';
   const yes = await ask({title:'Allow this address for the whole house?', ok:'Allow for the whole house', careful:true,
     text:name + (row.x.why === 'you'
       ? ' is blocked by you. Allowing it takes your block on this address away for every device in the house, not only for ' + who + '. If your block is on a wider address that covers this one, nothing is changed and the row will say so. To undo it, block the address again on the Blocked list page.'
       : kind ? ' is on the ' + kind + ' list. Allowing it lets every device in the house reach it from now on, wherever "' + kind + '" is switched on, not only ' + who + '. Do this only for a site the list has by mistake. To undo it, remove it from "Always allowed" on the Blocked list page.'
+      : listed ? ' is on the advert and tracker list, and the ' + listed + ' list holds it or an address beneath it. Allowing it lets every device in the house reach it from now on, not only ' + who + ', and that includes wherever "' + listed + '" is switched on. Do this only for a site the lists have by mistake. To undo it, remove it from "Always allowed" on the Blocked list page.'
       : ' is on the advert and tracker list. Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from "Always allowed" on the Blocked list page.')});
   if(row.gone || !document.contains(row.el)) return;                 // forgotten, or the view left, while the question was open
   if(!yes){ row.allow.focus(); return; }
   row.busy = true; row.note = null;
   drawBlocked();
   let failed = null, done = null;
-  try{ done = await api('/api/unblock', kind ? {domain:name, kinds:true} : {domain:name}); }catch(e){ failed = e; }
+  try{ done = await api('/api/unblock', kind || listed ? {domain:name, kinds:true} : {domain:name}); }catch(e){ failed = e; }
   row.busy = false;
   if(row.gone || !document.contains(row.el)) return;                 // the same, while it was being sent
   if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};

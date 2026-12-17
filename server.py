@@ -813,6 +813,14 @@ dhcp_window = [0.0, 0]
 # look knocks on that many at most, counting those named during its wait (newcomers_to_knock).
 dhcp_knocks = set()
 dhcp_knocks_lock = threading.Lock()
+# Guards the lists of kinds of site as a whole: S.site_names, their files, and the service map
+# that is built from them (use_services()). Each change reads S.site_names, puts a new one in its
+# place and builds S.dom2svc from it; two at once (both Download buttons pressed close together,
+# or a removal during the other list's download) could each put their own in place, so that a
+# list is said to be here while its names are missing from the map, or the other way about.
+# Held only around that work: never while anything is downloaded, never with db_lock, and never
+# taken by a lookup, which only reads S.dom2svc.
+site_lists_lock = threading.Lock()
 # Whether the last read of the neighbour table on this thread found no way to read it at all
 # (`.failed`, set by neighbour_table). The table it returns is empty then, exactly as when it was
 # read and nobody was listed, which is right for its many callers but not for the two knocks:
@@ -4416,12 +4424,6 @@ def load_lists(downloaded=True):
     S.junk_amazon = read_download(AMAZON_FILE, "Amazon devices list", read_name_list, set()) if downloaded else set()
     S.makers = read_download(MAKERS_FILE, "register of device makers", read_makers, {})
     count_junk()
-    found = {}
-    for kind, spec in SITE_LISTS.items():
-        names_here = read_download(spec["file"], "%s list" % spec["name"], read_name_list, frozenset())
-        if names_here:
-            found[kind] = frozenset(names_here)
-    S.site_names = found
     named = []
     try:
         with open(os.path.join(HERE, "services.json"), encoding="utf-8") as f:
@@ -4429,7 +4431,14 @@ def load_lists(downloaded=True):
     except Exception as e:
         say("Could not read the list of services that can be blocked, so none of them can be until QuietNet is "
             "restarted (%s)." % describe_error(e), flush=True)
-    use_services(named)
+    with site_lists_lock:              # a download or a removal must not land between the read and the map
+        found = {}
+        for kind, spec in SITE_LISTS.items():
+            names_here = read_download(spec["file"], "%s list" % spec["name"], read_name_list, frozenset())
+            if names_here:
+                found[kind] = frozenset(names_here)
+        S.site_names = found
+        use_services(named)
 
 
 def site_services():
@@ -4457,12 +4466,21 @@ def use_services(named):
     The names on each downloaded list of a kind of site (S.site_names) are written first, the last
     kind in SITE_LISTS first, so that a name on both lists stays with the first kind; then each
     named service's own addresses, so that a name on a list and also a named service's (Reddit, X,
-    YouTube) keeps that service's switch. S.svc_names is set before S.dom2svc, so a lookup never
-    finds a service it has no name for."""
+    YouTube) keeps that service's switch. A listed name beneath a named service's address
+    ("m.youtube.com" under YouTube's "youtube.com") is left out altogether: decision() takes the
+    nearest name in the map, so it would otherwise be blocked as the kind of site wherever that is
+    switched on, whatever YouTube's own switch says, and could not be allowed (site_kind_of() gives
+    '' beneath a named service). The named service decides everything beneath its own addresses.
+    S.svc_names is set before S.dom2svc, so a lookup never finds a service it has no name for.
+
+    Called holding site_lists_lock (load_lists(), update_site_list(), remove_site_list()), so that
+    the map always matches S.site_names."""
+    named_addresses = {d for v in named for d in v["domains"]}
     owners = {}
     for kind in reversed(list(SITE_LISTS)):
         for name in S.site_names.get(kind, ()):
-            owners[name] = kind
+            if not any(s in named_addresses for s in suffixes(name)):
+                owners[name] = kind
     for v in named:
         for d in v["domains"]:
             owners[d] = v["id"]
@@ -5315,14 +5333,25 @@ def unblock(domain, kinds=False):
     With `kinds`, also add one when the name is on the downloaded list of a kind of site (adult
     sites, gambling: site_kind_of()), written as asked or with "www." in front (clean_domain()
     takes it off): that is "Allow" for a site such a list holds by mistake, which the owner is
-    asked about first. Never without `kinds`: the owner taking away a block of their own on such a
-    name ("Unblock") must not open it to the devices the list is switched on for. And never for a
-    name under a named service (site_kind_of() says '' then): an allow beats a service block."""
+    asked about first. Never without `kinds`, not even where the advert list blocks the name too:
+    the owner taking away a block of their own on such a name ("Unblock"), or allowing it from a
+    row that was refused by the advert list, must not open it to the devices the list of a kind of
+    site is switched on for, which the question they were asked did not speak of. (decision() is
+    asked here with no device, so it sees only the whole house's rules and would say 'list'.) An
+    allow covers every name beneath it, so a name with a listed name beneath it is not allowed
+    without `kinds` either (site_listed_beneath()). And never for a name under a named service
+    (site_kind_of() says '' then): an allow beats a service block."""
     with db_lock:
         S.blocked.discard(domain)
         db.execute("DELETE FROM blocked WHERE domain=?", (domain,))
-        listed = kinds and (site_kind_of(domain) or site_kind_of("www." + domain))
-        if decision(domain)[1] == "list" or listed:  # a list still blocks it: keep it allowed from now on
+        listed = site_kind_of(domain) or site_kind_of("www." + domain)
+        # A list still blocks it: keep it allowed from now on. Where a list of a kind of site
+        # holds the name, or a name beneath it, only when the Allow says so.
+        if kinds:
+            allow = bool(listed) or decision(domain)[1] == "list"
+        else:
+            allow = not listed and not site_listed_beneath(domain) and decision(domain)[1] == "list"
+        if allow:
             S.allowed.add(domain)
             db.execute("INSERT OR REPLACE INTO allowed VALUES(?,?)", (domain, time.time()))
         db.commit()
@@ -5526,7 +5555,12 @@ def update_site_list(kind):
     the list's "fewest" is taken to be broken. The file is written beside the old one and then put
     in its place, so a power cut part-way leaves the old list whole. The names go into S.dom2svc
     as the made-up service `kind` (use_services()); they never reach is_junk() and are not
-    counted as advert addresses."""
+    counted as advert addresses.
+
+    Saving the file, the change to S.site_names and the new map (use_services()) are done holding
+    site_lists_lock, so a download of the other list or a removal finishing at the same moment
+    can neither lose this list from memory nor put back a map without its names; the download
+    itself is not, so one slow download never holds up the other."""
     spec = SITE_LISTS[kind]
     S.site_state[kind], S.site_error[kind] = "downloading", ""
     try:
@@ -5535,11 +5569,12 @@ def update_site_list(kind):
             raise ValueError("the download held only %d usable names, far fewer than a whole list holds, so it "
                              "was taken to be broken" % len(found))
         part = spec["file"] + ".new"
-        with open(part, "w", encoding="utf-8") as f:
-            f.write("\n".join(sorted(found)))
-        os.replace(part, spec["file"])
-        S.site_names = dict(S.site_names, **{kind: frozenset(found)})
-        use_services(named_services())
+        with site_lists_lock:
+            with open(part, "w", encoding="utf-8") as f:
+                f.write("\n".join(sorted(found)))
+            os.replace(part, spec["file"])
+            S.site_names = dict(S.site_names, **{kind: frozenset(found)})
+            use_services(named_services())
         rules_changed()            # block decisions may differ even if the list is the same size
         S.site_state[kind] = "idle"
         say("Downloaded the %s list from Steven Black's hosts project: %s names. It blocks only where it is "
@@ -5557,19 +5592,24 @@ def remove_site_list(kind):
     (site_services()), and so does every block and schedule that names it: from now on each is
     said to be on with the list not on this computer (site_list_missing()), and blocks nothing
     until the list is downloaded again. The dashboard's call warns first which rules lean on it
-    (leaning_on()); a line in the log says it was removed and how many rules name it."""
-    if S.site_state.get(kind) == "downloading":
-        return False
-    found = dict(S.site_names)
-    found.pop(kind, None)
-    S.site_names = found
-    use_services(named_services())
-    for path in (SITE_LISTS[kind]["file"], SITE_LISTS[kind]["file"] + ".new"):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-    S.site_state[kind], S.site_error[kind] = "idle", ""
+    (leaning_on()); a line in the log says it was removed and how many rules name it.
+
+    The change to S.site_names, the new map and the deletion of the files are done holding
+    site_lists_lock, as update_site_list() does, so that a download of the other list finishing
+    at the same moment cannot put this list's names back in the map, or lose its own."""
+    with site_lists_lock:
+        if S.site_state.get(kind) == "downloading":
+            return False
+        found = dict(S.site_names)
+        found.pop(kind, None)
+        S.site_names = found
+        use_services(named_services())
+        for path in (SITE_LISTS[kind]["file"], SITE_LISTS[kind]["file"] + ".new"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        S.site_state[kind], S.site_error[kind] = "idle", ""
     rules_changed()
     leaning = len(leaning_on(kind))
     say("Removed the %s list. %s" % (SITE_LISTS[kind]["name"], "Nothing was switched on for it." if not leaning else
@@ -5593,6 +5633,46 @@ def site_kind_of(domain):
     if any(o and o not in SITE_LISTS for o in owners):
         return ""
     return next((o for o in owners if o), "")
+
+
+def site_listed_beneath(domain):
+    """The kind of site (a key of SITE_LISTS) whose list holds a name beneath this one
+    ("x.example.net" for "example.net"), or '' when none does. An allow on this name would let
+    that one through as well (decision() looks at every name a lookup sits beneath), so unblock()
+    does not add one without being asked with `kinds`. Reads the whole of S.dom2svc, which is
+    replaced whole and never changed in place, so it is safe to read without a lock; for unblock()
+    and "Blocked in the last 10 minutes" only, never on the lookup path."""
+    tail = "." + domain
+    return next((svc for name, svc in S.dom2svc.items() if svc in SITE_LISTS and name.endswith(tail)), "")
+
+
+def kind_that_blocks(domain, who, why, detail):
+    """The kind of site (a key of SITE_LISTS) whose list decision() blocked `domain` by for the
+    device `who`, given what decision() answered (`why`, `detail`); '' when it was not such a
+    list. For "Blocked in the last 10 minutes" (api_blocked_recent()), which must name the list
+    that blocked the name, not merely the nearest list that holds it: the two lists can hold names
+    at different levels ("foo.example.org" on one, "bets.foo.example.org" on the other), and
+    decision() goes on past a kind that is not switched on to the other kind's name above it.
+
+    For a block ('service') `detail` is the service's own name, so the kind is the one of that
+    name. For a schedule this walks the names as decision()'s service step does (nearest first;
+    the first one in the map that a block or a schedule in force reaches is the one that
+    decided): if that step changes, change this with it. Reads S only."""
+    if why == "service":
+        return next((kind for kind, spec in SITE_LISTS.items() if spec["name"] == detail), "")
+    if why != "schedule" or internet_cut(who):
+        return ""
+    scopes = scopes_for(who)
+    timed = [x for x in active_schedules() if x["scope"] in scopes]
+    for s in suffixes(domain):
+        svc = S.dom2svc.get(s)
+        if not svc:
+            continue
+        if any(svc in S.svc_blocks.get(sc, ()) for sc in scopes):
+            return ""
+        if any(svc in x["services"] for x in timed):
+            return svc if svc in SITE_LISTS else ""
+    return ""
 
 
 def scope_words(scope, start=True):
@@ -11244,9 +11324,18 @@ def api_blocked_recent(minutes=BLOCKED_MINUTES):
         g["needed"] = needed_by(g["d"])
         # The name of the list of a kind of site that blocks it now (a block or a schedule of
         # "Adult sites" or "Gambling", not an all-internet schedule), for the page to word the
-        # reason and offer Allow; '' otherwise.
-        kind = site_kind_of(g["d"]) if g["b"] and g["why"] in ("service", "schedule") and not internet_cut(who) else ""
+        # reason and offer Allow; '' otherwise. Taken from what decision() matched, never from the
+        # nearest list that holds the name (kind_that_blocks()).
+        kind = kind_that_blocks(g["d"], who, g["why"], g["svc"]) if g["b"] else ""
         g["kind"] = SITE_LISTS[kind]["name"] if kind else ""
+        # The list of a kind of site that holds the name (or a name beneath it) on a row the
+        # advert list refused: an Allow there lets it through only when it says so (unblock()),
+        # so the page names that list in its question and sends "kinds".
+        listed = ""
+        if g["b"] and g["why"] == "list":
+            bare = clean_domain(g["d"]) or g["d"]      # what the page's Allow will send, as unblock() gets it
+            listed = site_kind_of(bare) or site_kind_of("www." + bare) or site_listed_beneath(bare)
+        g["listed"] = SITE_LISTS[listed]["name"] if listed else ""
     return {"minutes": minutes, "now": now, "rows": rows[:BLOCKED_GROUPS], "cut": cut or left_out > 0,
             "from": found[-1][0] if cut else since, "left_out": left_out}
 
@@ -11842,7 +11931,8 @@ class Web(BaseHTTPRequestHandler):
                 return self.send_json({"error": needed_refusal(who), "needed": who, "domain": domain}, 409)
             if path == "/api/unblock":
                 # "kinds": exactly true, from "Allow" on a row blocked by a list of a kind of site
-                # (adult sites, gambling), which asks first: see unblock().
+                # (adult sites, gambling), or on an advert-list row whose name such a list holds
+                # ("listed" in GET /api/blocked-recent), which asks first: see unblock().
                 unblock(domain, kinds=body.get("kinds") is True)
             else:
                 {"/api/block": block, "/api/forget": forget}[path](domain)

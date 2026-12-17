@@ -745,7 +745,19 @@ class DashboardSiteLists(unittest.TestCase):
                       "wherever \"' + kind + '\" is switched on, not only ' + who + '.", allow)
 
     def test_allow_for_a_kind_of_site_says_so_to_the_pi(self):
-        self.assertIn("api('/api/unblock', kind ? {domain:name, kinds:true} : {domain:name})", self.part("allowBlocked"))
+        self.assertIn("api('/api/unblock', kind || listed ? {domain:name, kinds:true} : {domain:name})",
+                      self.part("allowBlocked"))
+
+    def test_allow_on_an_advert_row_whose_name_a_kind_of_site_holds_asks_naming_that_list(self):
+        allow = self.part("allowBlocked")
+        self.assertIn("const listed = row.x.why === 'list' && row.x.listed ? String(row.x.listed) : '';", allow)
+        self.assertIn("listed ? ' is on the advert and tracker list, and the ' + listed + ' list holds it or an address "
+                      "beneath it. Allowing it lets every device in the house reach it from now on, not only ' + who + ', "
+                      "and that includes wherever \"' + listed + '\" is switched on.", allow)
+
+    def test_allow_on_a_plain_advert_row_still_says_only_the_advert_list(self):
+        self.assertIn(": ' is on the advert and tracker list. Allowing it lets every device in the house reach it from now on, "
+                      "not only ' + who + '. To undo it,", self.part("allowBlocked"))
 
     def test_the_reason_for_such_a_row_names_the_list(self):
         reason = self.part("blockedReason")
@@ -4647,7 +4659,7 @@ class DashboardBlockedJustNow(unittest.TestCase):
         self.assertIn("Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from \"Always allowed\" on the Blocked list page.'", allow)
 
     def test_allowing_uses_the_call_that_unblock_on_a_device_page_uses(self):
-        self.assertIn("try{ done = await api('/api/unblock', kind ? {domain:name, kinds:true} : {domain:name}); }"
+        self.assertIn("try{ done = await api('/api/unblock', kind || listed ? {domain:name, kinds:true} : {domain:name}); }"
                       "catch(e){ failed = e; }", self.part("allowBlocked"))
         self.assertIn("api('/api/unblock', {domain:d.d})", self.page)
         self.assertEqual(self.section.count("api('/api/") + self.drawing.count("api('/api/"), 2)

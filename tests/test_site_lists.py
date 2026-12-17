@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import sys
+import threading
 import time
 from unittest import mock
 
@@ -31,6 +32,12 @@ BET = "spin.bet-made-up.example.net"            # on the made-up gambling list
 ONLY_WWW = "www.onlywww-made-up.example.net"    # on the made-up adult list only with "www." in front
 NAMED = "youtube.com"                           # a named service's own address, put on the adult list too
 ORDINARY = "www.bbc.co.uk"
+UNDER_NAMED = "m.youtube.com"                   # beneath YouTube's own address, put on the adult list in some tests
+NEST = "foo.nest-made-up.example.org"           # on the adult list in the nested tests...
+NEST_BENEATH = "bets." + NEST                   # ...and this, beneath it, on the gambling list
+CASINO = "casino-made-up.example.net"           # on the gambling list in the nested tests...
+CASINO_BENEATH = "live." + CASINO               # ...and this, beneath it, on the adult list
+ADVERT = "ads.made-up.example.net"              # put on the advert list only, in some tests
 
 
 def a_hosts_list(names, filler=1000, what="adult"):
@@ -47,6 +54,48 @@ def remove_if_there(path):
     """Delete a file this test may have made in the throwaway data folder; nothing if it is not there."""
     if os.path.exists(path):
         os.remove(path)
+
+
+class LockWithABell:
+    """Stands in for site_lists_lock: a real lock, which rings (`asked`) as soon as it is asked for
+    a second time, so that a test can tell when a second change of the lists is waiting for it.
+    A change made without the lock never rings it."""
+
+    def __init__(self):
+        self.lock, self.asks, self.asked = threading.Lock(), 0, threading.Event()
+
+    def __enter__(self):
+        """Count the ask, ring from the second on, then take the lock."""
+        self.asks += 1
+        if self.asks > 1:
+            self.asked.set()
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        """Give the lock back."""
+        self.lock.release()
+
+
+class CopiedInTheMiddle(dict):
+    """S.site_names as a change of the lists copies it: the first time it is copied (dict()
+    reads keys() for a dictionary of its own kind), `nudge` is called first, so that another
+    change can run between the read and the writing back of the copy."""
+
+    def __init__(self, nudge, *names):
+        super().__init__(*names)
+        self.nudge, self.copied = nudge, False
+
+    def keys(self):
+        """Call `nudge` the first time, then give the keys."""
+        if not self.copied:
+            self.copied = True
+            self.nudge()
+        return super().keys()
+
+    def __iter__(self):
+        """Through keys(), so that dict() copies by keys()."""
+        return iter(self.keys())
 
 
 class SiteLists(Base):
@@ -193,6 +242,16 @@ class Blocking(SiteLists):
         self.download()
         self.assertEqual(server.S.dom2svc[NAMED], "youtube")
 
+    def test_a_listed_name_beneath_a_named_services_address_keeps_that_services_switch(self):
+        self.download(text=a_hosts_list([UNDER_NAMED]))
+        server.set_service_block(self.kid_scope(), "adult", True)
+        self.assertFalse(is_blocked(UNDER_NAMED, KID))
+
+    def test_a_listed_name_beneath_a_named_services_address_is_blocked_by_that_services_switch(self):
+        self.download(text=a_hosts_list([UNDER_NAMED]))
+        server.set_service_block(self.kid_scope(), "youtube", True)
+        self.assertEqual(server.decision(UNDER_NAMED, self.kid), (True, "service", "YouTube"))
+
     def test_a_block_on_adult_sites_does_not_block_a_named_services_address_on_the_list(self):
         self.download()
         server.set_service_block(self.kid_scope(), "adult", True)
@@ -258,6 +317,38 @@ class TheAllowedList(SiteLists):
     def test_allow_with_no_list_on_this_computer_adds_nothing(self):
         server.unblock(LISTED, kinds=True)
         self.assertNotIn(LISTED, server.S.allowed)
+
+    def on_the_advert_list(self, *names):
+        """Put these names on the downloaded advert list for this test only."""
+        self.addCleanup(setattr, server.S, "junk_community", server.S.junk_community)
+        server.S.junk_community = set(names)
+
+    def test_unblock_does_not_let_a_name_on_the_advert_list_and_a_kinds_list_through(self):
+        # A plain Unblock, or Allow on the laptop's advert-list row, must not open it to the child.
+        self.download()
+        self.on_the_advert_list(LISTED)
+        server.set_service_block(self.kid_scope(), "adult", True)
+        server.unblock(LISTED)
+        self.assertTrue(is_blocked(LISTED, KID))
+
+    def test_unblock_does_not_let_through_a_listed_name_beneath_the_name_unblocked(self):
+        self.download()
+        self.on_the_advert_list("adult-made-up.example.net")       # LISTED's parent
+        server.set_service_block(self.kid_scope(), "adult", True)
+        server.unblock("adult-made-up.example.net")
+        self.assertTrue(is_blocked(LISTED, KID))
+
+    def test_allow_with_kinds_lets_a_name_on_the_advert_list_and_a_kinds_list_through(self):
+        self.download()
+        self.on_the_advert_list(LISTED)
+        server.unblock(LISTED, kinds=True)
+        self.assertFalse(is_blocked(LISTED, ADULT))
+
+    def test_unblock_still_allows_a_name_only_the_advert_list_holds(self):
+        self.download()
+        self.on_the_advert_list(ADVERT)
+        server.unblock(ADVERT)
+        self.assertFalse(is_blocked(ADVERT, ADULT))
 
 
 class NotAdverts(SiteLists):
@@ -467,6 +558,117 @@ class Removing(SiteLists):
     def test_removing_a_list_that_was_never_downloaded_is_no_error(self):
         self.assertTrue(server.remove_site_list("gambling"))
 
+    def test_removing_a_list_forgets_remembered_answers(self):
+        self.download()
+        with server.answer_cache_lock:
+            server.answer_cache[("x.example.net", 1, 1)] = (time.monotonic() + 60, time.monotonic(), b"")
+        server.remove_site_list("adult")
+        self.assertNotIn(("x.example.net", 1, 1), server.answer_cache)
+
+    def test_removing_a_list_has_the_enforcers_plan_worked_out_afresh(self):
+        self.download()
+        before = server.S.rules_version
+        server.remove_site_list("adult")
+        self.assertGreater(server.S.rules_version, before)
+
+
+class TwoChangesAtOnce(SiteLists):
+    """Two changes of the lists at once (both Download buttons pressed close together, or a removal
+    while the other list is being put in place) take turns: neither undoes the other. Each test
+    makes the second change start while the first is building its map, and goes on with the
+    first only once the second has finished or is waiting for the lock: no test rests on how long
+    anything takes."""
+
+    def setUp(self):
+        super().setUp()
+        self.bell = LockWithABell()
+        patch = mock.patch.object(server, "site_lists_lock", self.bell)
+        patch.start()
+        self.addCleanup(patch.stop)
+        lists = {server.SITE_LISTS["adult"]["url"]: a_hosts_list([LISTED]),
+                 server.SITE_LISTS["gambling"]["url"]: a_hosts_list([BET], 200, "gambling")}
+        patch = mock.patch.object(server, "download_text", side_effect=lambda url, most=None: lists[url])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def let_in(self, second):
+        """A function that, the first time it is called, starts `second` in a thread of its own and
+        returns once `second` has finished or is waiting for the lock; later calls do nothing.
+        Call self.wait_for_it() afterwards."""
+        self.started, finished = [], threading.Event()
+
+        def other():
+            """The second change, noting when it is done."""
+            try:
+                second()
+            finally:
+                finished.set()
+
+        def now():
+            """Start the second change, the first time only, and give it its turn."""
+            if self.started:
+                return
+            self.started.append(threading.Thread(target=other, daemon=True))
+            self.started[0].start()
+            deadline = time.monotonic() + 30
+            while not (finished.wait(0.01) or self.bell.asked.is_set()):
+                self.assertLess(time.monotonic(), deadline, "the second change neither finished nor waited")
+        return now
+
+    def wait_for_it(self):
+        """Wait for the second change to finish, which it must."""
+        self.assertTrue(self.started, "the second change was never started")
+        self.started[0].join(30)
+        self.assertFalse(self.started[0].is_alive(), "the second change never finished")
+
+    def while_building_the_map(self, first, second):
+        """Run `first`, letting `second` in once `first` has worked out the names for its map and
+        before it puts the map in place (at site_services())."""
+        real, nudge = server.site_services, self.let_in(second)
+
+        def in_between():
+            """site_services(), with the second change let in first."""
+            nudge()
+            return real()
+
+        with mock.patch.object(server, "site_services", in_between):
+            first()
+        self.wait_for_it()
+
+    def while_reading_the_lists(self, first, second):
+        """Run `first`, letting `second` in as `first` copies S.site_names to make its own change."""
+        server.S.site_names = CopiedInTheMiddle(self.let_in(second), server.S.site_names)
+        first()
+        self.wait_for_it()
+
+    def test_a_start_builds_the_map_holding_the_lock(self):
+        held, real = [], server.site_services
+        with mock.patch.object(server, "site_services", lambda: held.append(self.bell.lock.locked()) or real()):
+            server.load_lists()
+        self.assertEqual(held, [True])
+
+    def test_two_downloads_at_once_leave_both_lists_blocking(self):
+        self.while_building_the_map(lambda: server.update_site_list("adult"),
+                                    lambda: server.update_site_list("gambling"))
+        self.assertEqual((server.S.dom2svc.get(LISTED), server.S.dom2svc.get(BET)), ("adult", "gambling"))
+
+    def test_two_downloads_at_once_leave_both_lists_said_to_be_here(self):
+        self.while_reading_the_lists(lambda: server.update_site_list("adult"),
+                                     lambda: server.update_site_list("gambling"))
+        self.assertEqual(sorted(server.S.site_names), ["adult", "gambling"])
+
+    def test_a_removal_during_the_other_lists_download_keeps_the_downloaded_list(self):
+        server.update_site_list("gambling")
+        self.while_reading_the_lists(lambda: server.remove_site_list("gambling"),
+                                     lambda: server.update_site_list("adult"))
+        self.assertEqual((sorted(server.S.site_names), server.S.dom2svc.get(LISTED)), (["adult"], "adult"))
+
+    def test_a_removal_during_the_other_lists_download_leaves_no_names_of_the_removed_list(self):
+        server.update_site_list("gambling")
+        self.while_building_the_map(lambda: server.update_site_list("adult"),
+                                    lambda: server.remove_site_list("gambling"))
+        self.assertEqual((server.site_list_missing("gambling"), server.S.dom2svc.get(BET)), (True, None))
+
 
 class WhatLeansOnAList(SiteLists):
     """The blocks and schedules that name a kind of site, in words, for the warning before a
@@ -646,6 +848,44 @@ class History(SiteLists, Api):
         server.set_service_block(self.kid_scope(), "youtube", True)
         self.looked_up(KID, "www." + NAMED)
         self.assertEqual(self.recent_row()["kind"], "")
+
+    def nested_lists(self):
+        """Lists that hold names at different levels: NEST and CASINO_BENEATH on the adult list,
+        NEST_BENEATH and CASINO on the gambling list."""
+        self.download(text=a_hosts_list([NEST, CASINO_BENEATH]))
+        self.download("gambling", text=a_hosts_list([NEST_BENEATH, CASINO], 200, "gambling"))
+
+    def test_a_row_names_the_list_that_blocked_it_not_a_nearer_one_that_is_switched_off(self):
+        self.nested_lists()
+        server.set_service_block(self.kid_scope(), "adult", True)
+        self.looked_up(KID, NEST_BENEATH)
+        self.assertEqual(self.recent_row()["kind"], "Adult sites")
+
+    def test_a_row_names_the_list_switched_on_when_the_other_holds_a_name_beneath(self):
+        self.nested_lists()
+        server.set_service_block(self.kid_scope(), "gambling", True)
+        self.looked_up(KID, CASINO_BENEATH)
+        self.assertEqual(self.recent_row()["kind"], "Gambling")
+
+    def test_a_row_names_the_list_a_schedule_blocked_it_by_when_the_lists_are_nested(self):
+        self.nested_lists()
+        self.schedule(**in_force_now(scope=self.kid_scope(), off=False, services=["gambling"]))
+        self.looked_up(KID, CASINO_BENEATH)
+        self.assertEqual(self.recent_row()["kind"], "Gambling")
+
+    def test_a_row_refused_by_the_advert_list_names_the_kinds_list_that_holds_it(self):
+        self.addCleanup(setattr, server.S, "junk_community", server.S.junk_community)
+        server.S.junk_community = {LISTED}
+        self.looked_up(ADULT, LISTED)
+        row = self.recent_row()
+        self.assertEqual((row["why"], row["listed"]), ("list", "Adult sites"))
+
+    def test_a_row_refused_by_the_advert_list_alone_names_no_kinds_list(self):
+        self.addCleanup(setattr, server.S, "junk_community", server.S.junk_community)
+        server.S.junk_community = {ADVERT}
+        self.looked_up(ADULT, ADVERT)
+        row = self.recent_row()
+        self.assertEqual((row["why"], row["listed"]), ("list", ""))
 
     def test_allow_with_kinds_through_the_call_lets_the_name_through_for_every_device(self):
         server.set_service_block("all", "adult", True)
