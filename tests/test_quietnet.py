@@ -596,7 +596,7 @@ class EnforcementPlan(Base):
     def test_an_all_internet_schedule_is_a_full_cut(self):
         body = in_force_now(name="Bedtime", scope="device:" + KID, off=True, services=[])
         self.assertIsNone(server.save_schedule(body))
-        server.S.sched_cache = (0.0, [])
+        server.S.sched_cache = (0.0, [], -1)
         self.live_cut()
         self.assertTrue(server.enforcement_plan()[KID]["off"])
 

@@ -854,8 +854,10 @@ async function api(path, body){
   if(!r.ok){
     // The status and the answer go with the error, for a caller that acts on one kind of refusal:
     // 404 means the Pi has no such call (an older QuietNet reached through the relay), 409 that a
-    // preview is out of date or that a name is needed and the person has not yet said they are sure
-    // (see blockAddress). Everything else shows e.message as before.
+    // preview is out of date, that a name is needed and the person has not yet said they are sure
+    // (see blockAddress), or that a schedule's time off was asked for from a page gone out of date
+    // (the ease action, which says the sentence like any other refusal). Everything else shows
+    // e.message as before.
     const e = new Error(j.error || 'Something went wrong. Is QuietNet still running?');
     e.status = r.status; e.answer = j;
     throw e;
@@ -2693,13 +2695,18 @@ function schedBadges(x){
 // time off ends before the window does. In the morning end of a window that opened the evening
 // before (x.morning), "Not tonight" would ease only the rest of that night, so it reads "Off until
 // 07:00" (the window's end) instead: tonight's bedtime is offered "Not tonight" once the morning
-// end is over. Every value is escaped; the schedule's number and the key are read back by the
-// script, so they go through esc() too.
+// end is over. Each button carries the schedule as it was drawn: its mark (x.mark, what the
+// schedule is) and the opening of the window a press would ease (x.opens), which the press sends
+// back, so that a press from a page gone out of date is refused by the Pi instead of easing a
+// schedule made since at the same number, or the next night's bedtime. Every value is escaped;
+// the schedule's number, its mark, the opening and the key are read back by the script, so they
+// go through esc() too.
 function easeControls(x, where){
   if(!x || !('offer' in x)) return '';               // an older Pi: nothing to offer
   const key = where + '-' + x.id, not = x.morning ? 'Off until ' + x.end : 'Not ' + tonightWord(x);
   const b = (label, what, cls) => `<button class="btn${cls}" data-act="ease" data-row="${esc(key)}" data-id="${esc(x.id)}"
-    data-ease="${esc(what)}" aria-label="${esc(label + ', ' + x.name)}">${esc(label)}</button>`;
+    data-ease="${esc(what)}" data-mark="${esc(x.mark || '')}" data-opens="${esc(x.opens == null ? '' : x.opens)}"
+    aria-label="${esc(label + ', ' + x.name)}">${esc(label)}</button>`;
   const e = x.eased;
   const btns = e ? (e.whole ? '' : b(not, 'tonight', '')) + b('Back on now', '0', ' primary')
     : x.offer === 'now' ? b('15 more minutes', '15', '') + b('An hour more', '60', '') + b(not, 'tonight', '')
@@ -3943,11 +3950,17 @@ const actions = {
   schedcancel(){ S.edit = null; refresh(true); },
   // "15 more minutes", "An hour more", "Not tonight" and "Back on now" (see easeControls). What
   // happened is said under the buttons, a failure too, with no pop-up; a second press in the same
-  // place while the first is on its way is ignored.
+  // place while the first is on its way is ignored. A press that gives time off sends the
+  // schedule's mark and its window's opening as the button was drawn with them (d.mark, d.opens),
+  // never as the schedule is now; the Pi refuses it with 409 if either is out of date, and its
+  // sentence is said here like any other refusal, then the schedule is shown as it now is.
+  // "Back on now" sends neither: it only ever puts a schedule back in force.
   async ease(d){
     if(S.easeBusy === d.row) return;
     const was = document.activeElement, id = +d.id;
-    const body = d.ease === 'tonight' ? {id, tonight:true} : {id, minutes:+d.ease};
+    const drawn = {mark:String(d.mark || ''), opens:d.opens === '' || d.opens == null ? null : +d.opens};
+    const body = d.ease === 'tonight' ? Object.assign({id, tonight:true}, drawn)
+      : +d.ease ? Object.assign({id, minutes:+d.ease}, drawn) : {id, minutes:0};
     S.easeBusy = d.row;
     try{ const a = await api('/api/schedule-ease', body); S.easeSaid = {row:d.row, text:String(a.said || 'Done.'), bad:false, mark:null}; }
     catch(e){ S.easeSaid = {row:d.row, text:easeFailed(e), bad:true, mark:null}; }

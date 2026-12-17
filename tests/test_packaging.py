@@ -3592,8 +3592,34 @@ class DashboardBedtimeEase(unittest.TestCase):
     # ----- a press
 
     def test_a_press_asks_the_pi_with_the_schedules_number_and_what_was_pressed(self):
-        self.assertIn("const body = d.ease === 'tonight' ? {id, tonight:true} : {id, minutes:+d.ease};", self.action())
-        self.assertIn("await api('/api/schedule-ease', body)", self.action())
+        action = self.action()
+        self.assertIn("const body = d.ease === 'tonight' ? Object.assign({id, tonight:true}, drawn)", action)
+        self.assertIn(": +d.ease ? Object.assign({id, minutes:+d.ease}, drawn) : {id, minutes:0};", action)
+        self.assertIn("await api('/api/schedule-ease', body)", action)
+
+    def test_each_button_carries_the_schedules_mark_and_opening_as_they_were_drawn(self):
+        self.assertIn('data-mark="${esc(x.mark || \'\')}" data-opens="${esc(x.opens == null ? \'\' : x.opens)}"',
+                      self.part("easeControls"))
+
+    def test_a_press_that_gives_time_off_sends_the_mark_and_opening_its_button_was_drawn_with(self):
+        # From the button (d), never from the schedule as the page holds it at the press (S.schedules).
+        action = self.action()
+        self.assertIn("const drawn = {mark:String(d.mark || ''), opens:d.opens === '' || d.opens == null ? null : +d.opens};",
+                      action)
+        self.assertNotIn("S.schedules", action[:action.index("await api(")])
+
+    def test_back_on_now_sends_neither_a_mark_nor_an_opening(self):
+        self.assertIn(": {id, minutes:0};", self.action())
+
+    def test_a_press_refused_as_out_of_date_is_said_in_its_place_and_the_schedule_shown_as_it_now_is(self):
+        # The Pi answers 409 with a sentence; api() gives any refusal its status and sentence, the
+        # line under the buttons says it, and the schedules are asked for again.
+        action = self.action()
+        self.assertIn("e.status = r.status; e.answer = j;", self.part("api"))
+        self.assertIn("return e && e.status ? whyNotSaved(e) :", self.part("easeFailed"))
+        self.assertIn("return e && e.status ? String(e.message || 'QuietNet refused it.')", self.part("whyNotSaved"))
+        self.assertLess(action.index("catch(e){ S.easeSaid = {row:d.row, text:easeFailed(e), bad:true, mark:null}; }"),
+                        action.index("await refresh(true);"))
 
     def test_a_press_says_what_the_pi_did(self):
         self.assertIn("S.easeSaid = {row:d.row, text:String(a.said || 'Done.'), bad:false, mark:null};", self.action())

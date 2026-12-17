@@ -554,7 +554,8 @@ class State:
     dev_group = {}          # device key -> group id
     group_names = {}        # group id -> name
     schedules = []          # timed rules, e.g. bedtime (see load_schedules)
-    sched_cache = (0.0, [])  # (when worked out, schedules in force at that moment)
+    sched_cache = (0.0, [], -1)  # (when worked out, schedules in force at that moment, from which sched_gen)
+    sched_gen = 0           # raised by load_schedules() each time it replaces S.schedules (see active_schedules)
     scan_state = "idle"     # idle | scanning
     scan_ts = 0.0
     scan_info = {}          # what the last scan covered: {"network", "addresses", "capped"}
@@ -4376,7 +4377,8 @@ def load_schedules():
         {"id": r[0], "name": r[1], "scope": r[2], "days": [int(c) for c in r[3]], "start": r[4], "end": r[5],
          "off": bool(r[6]), "services": json.loads(r[7]), "enabled": bool(r[8]), "ease": ease_of(r[9])}
         for r in sql("SELECT id,name,scope,days,t_from,t_to,off,services,enabled,%s FROM schedules ORDER BY id" % ease)]
-    S.sched_cache = (0.0, [])
+    S.sched_gen += 1                        # after the list is replaced: see active_schedules()
+    S.sched_cache = (0.0, [], -1)
     rules_changed()
 
 
@@ -4403,12 +4405,20 @@ def active_schedules(now=None):
     Worked out at most once every 5 seconds and remembered, because decision() calls this for
     every single lookup. So an ease that runs out takes effect, with no one touching anything,
     within 5 seconds of its end. `now` (seconds since 1970) is for the tests; the program always
-    leaves it out and goes by this computer's clock."""
-    stamp, active = S.sched_cache
+    leaves it out and goes by this computer's clock.
+
+    What is remembered carries the number of the list it was worked out from (S.sched_gen, which
+    load_schedules() raises just after it replaces S.schedules), and is used only while that is
+    still the number. A lookup already working from the old list can store its answer after a
+    reload has cleared it ("Back on now", a saved schedule); without the number that old answer
+    would be used for up to 5 seconds. The number is read before the list, so an answer is never
+    tagged with a newer number than the list it came from. No lock: one more comparison."""
+    stamp, active, gen = S.sched_cache
     now = time.time() if now is None else now
-    if abs(now - stamp) > 5:
-        active = [x for x in S.schedules if schedule_in_force_now(x, now)]
-        S.sched_cache = (now, active)
+    if gen != S.sched_gen or abs(now - stamp) > 5:
+        gen, schedules = S.sched_gen, S.schedules
+        active = [x for x in schedules if schedule_in_force_now(x, now)]
+        S.sched_cache = (now, active, gen)
     return active
 
 
@@ -4530,8 +4540,9 @@ def next_opening(x, after):
 
 def clock_words(moment, now):
     """A moment as the owner reads it, by this computer's clock: "21:45" on the day `now` falls
-    on, "07:00 tomorrow" on the next, "21:00 on Monday" after that. Never the browser's clock,
-    which may be in another time zone or wrong."""
+    on, "07:00 tomorrow" on the next, "21:00 on Monday" up to six days ahead, and with the date
+    from a week ahead ("21:00 on Friday 27 November"), where the day's name alone would read as
+    today. Never the browser's clock, which may be in another time zone or wrong."""
     def noon(t):
         """Midday on the day `t` falls on, so that a change of summer time can't move the count."""
         lt = time.localtime(t)
@@ -4542,7 +4553,10 @@ def clock_words(moment, now):
         return at
     if days == 1:
         return at + " tomorrow"
-    return at + " on " + time.strftime("%A", time.localtime(moment))
+    lt = time.localtime(moment)
+    if days >= 7:                           # the day of the month by hand: "%-d" is not on every system
+        return "%s on %s %d %s" % (at, time.strftime("%A", lt), lt.tm_mday, time.strftime("%B", lt))
+    return at + " on " + time.strftime("%A", lt)
 
 
 def schedule_label(x):
@@ -4562,6 +4576,33 @@ def ease_offer(x, now):
     if schedule_in_force(x, now):
         return "now"
     return "later" if window_later_today(x, now) else ""
+
+
+def ease_opens(x, now):
+    """The moment (seconds since 1970) the window that a press for this schedule would ease
+    opened or will open: the window open at `now`, else the one opening later today, else None.
+    The page is given it with each schedule ("opens") and sends it back with "Not tonight", so
+    that a press that arrives after that window has closed (a phone woken from its sleep, a slow
+    relay) is refused instead of easing the next one. Goes by the window alone."""
+    window = window_now(x, now) or window_later_today(x, now)
+    return window[0] if window else None
+
+
+# What a schedule's mark is made of: everything that says what the schedule is. Not its ease,
+# which a press changes, and which a second press from the same page must not be refused for.
+MARKED = ("id", "name", "scope", "days", "start", "end", "off", "services", "enabled")
+# The form of a mark (schedule_mark()).
+MARK_FORM = re.compile(r"[0-9a-f]{24}")
+
+
+def schedule_mark(x):
+    """A short code that says what this schedule is (MARKED): its number, name, who it is for,
+    days, times, what it blocks and whether it is switched on. The page is given it with each
+    schedule ("mark") and sends it back with every press that gives time off; ease_schedule()
+    refuses one that differs. A schedule's number is used again once the highest-numbered one is
+    deleted, so a page drawn before that could otherwise ease a different schedule, perhaps the
+    whole house's. Steady: the same for as long as the schedule is not changed."""
+    return hashlib.sha256(json.dumps([x[k] for k in MARKED]).encode()).hexdigest()[:24]
 
 
 def eased_view(x, now):
@@ -4588,6 +4629,24 @@ EASE_UNSAVED = ("QuietNet could not save the time off, because it cannot write t
                 "if it goes on, restart QuietNet.")
 
 
+class Stale(str):
+    """A refusal of a press made from a page that no longer shows the schedule as it is: the
+    sentence for the owner, answered with 409 rather than 400 (the page then shows the schedule
+    as it is now). Compares and prints as the plain sentence."""
+
+
+# A press that gives time off with no mark, or one that can't be read (an older page).
+EASE_UNMARKED = Stale("The page did not say which schedule it was showing, so nothing has changed and the schedule "
+                      "still applies. Reload the page, then press again.")
+# A press whose mark differs from the schedule's now: changed, switched off or on, or deleted and
+# another made at its number since the page was drawn.
+EASE_CHANGED = Stale("This schedule has been changed since the page was drawn, so nothing has changed. The list now "
+                     "shows it as it is; press again if you still want the time off.")
+# A press for a window other than the one it would ease now, when nothing better can be said.
+EASE_OTHER_WINDOW = Stale("What the page showed for this schedule is out of date, so nothing has changed. The list "
+                          "now shows it as it is; press again if you still want the time off.")
+
+
 def tonight_word(x):
     """"tonight" for a schedule whose window runs overnight or starts in the evening (from 17:00),
     else "today" (a homework schedule from 16:00 to 18:00): the word for "Not tonight" and
@@ -4598,7 +4657,7 @@ def tonight_word(x):
 def ease_schedule(body, now=None):
     """POST /api/schedule-ease: give one schedule time off, or end it. Returns (error, answer):
     a sentence for the owner and None, or None and {"ok": True, "said", "until", "back_at",
-    "capped"}.
+    "capped"}. A sentence that is a Stale is answered with 409, any other with 400.
 
     `body` is {"id", "minutes": 15, 30 or 60} for that much more time off while the schedule is
     in force (measured from now, and never past the end of the window it is in force for:
@@ -4608,7 +4667,14 @@ def ease_schedule(body, now=None):
     ease. The ease is saved with the schedule, in S and the database together while holding
     db_lock, and the schedules in force, every remembered answer and the enforcer's plan are
     worked out afresh at once (load_schedules()). One line goes to the log, after the lock is
-    let go. `now` is for the tests; the program leaves it out."""
+    let go. `now` is for the tests; the program leaves it out.
+
+    Every press that gives time off also carries the schedule's "mark" as the page drew it
+    (schedule_mark()), and "Not tonight" the "opens" of the window it would ease (ease_opens());
+    "minutes" may carry it too. A press with no mark, or whose mark or opening is no longer the
+    schedule's, is refused and nothing changes: a schedule's number is used again after a delete,
+    and a press can arrive long after it was made. "Back on now" needs neither: it only ever puts
+    a schedule back in force."""
     now = time.time() if now is None else now
     sid, minutes = body.get("id"), body.get("minutes")
     if not isinstance(sid, int) or isinstance(sid, bool):
@@ -4618,10 +4684,18 @@ def ease_schedule(body, now=None):
     if "minutes" in body and (not isinstance(minutes, int) or isinstance(minutes, bool)
                               or minutes not in (0,) + EASE_MINUTES):
         return EASE_CHOICES, None
+    mark, opens, sent = body.get("mark"), body.get("opens"), "opens" in body
+    if minutes != 0:                        # time off: the page must say what it showed
+        if not isinstance(mark, str) or not MARK_FORM.fullmatch(mark):
+            return EASE_UNMARKED, None
+        if (minutes is None and not sent) or (opens is not None and not an_opening(opens)):
+            return EASE_UNMARKED, None
     with db_lock:
         x = next((s for s in S.schedules if s["id"] == sid), None)
         if x is None:
             return NO_SUCH_SCHEDULE, None
+        if minutes != 0 and mark != schedule_mark(x):
+            return EASE_CHANGED, None
         name = '"%s"' % x["name"]
         if not x["enabled"]:
             return ("%s is switched off, so it is not blocking anything and there is nothing to ease. Switch it on "
@@ -4631,7 +4705,7 @@ def ease_schedule(body, now=None):
         elif not ease_column(add=True):
             return EASE_UNSAVED, None
         else:
-            error, answer, line = give_ease(x, minutes, now)
+            error, answer, line = give_ease(x, minutes, now, opens, sent)
             if error:
                 return error, None
     if line:
@@ -4639,15 +4713,47 @@ def ease_schedule(body, now=None):
     return None, answer
 
 
-def give_ease(x, minutes, now):
+def an_opening(value):
+    """Can `value`, sent by the page as a window's "opens", be a moment at all: a number of
+    seconds since 1970 (not true or false, which JSON numbers are not, and not NaN or infinity)?"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < 1e11
+
+
+def ended_words(x, opens, now):
+    """Why "Not tonight" (or "Off until 07:00") sent for the window that opened at `opens` is
+    refused at `now`, as a Stale: when that window was this schedule's and closed earlier today,
+    '"Bedtime" ended at 07:00, so nothing has changed.' and how to keep it off tonight, if a
+    window opens later today; otherwise that the page was out of date (EASE_OTHER_WINDOW), as for
+    an `opens` of None (the page showed no window) while there is one."""
+    if opens is None:
+        return EASE_OTHER_WINDOW
+    lt = time.localtime(opens)
+    if "%02d:%02d" % (lt.tm_hour, lt.tm_min) != x["start"] or lt.tm_wday not in x["days"] or window_now(x, now):
+        return EASE_OTHER_WINDOW
+    closed = clock_moment(opens, 1 if clock_minutes(x["start"]) > clock_minutes(x["end"]) else 0, x["end"])
+    if not clock_moment(now, 0, "00:00") <= closed <= now:
+        return EASE_OTHER_WINDOW
+    tonight = tonight_word(x)
+    later = (" To keep it off %s, choose Not %s." % (tonight, tonight)) if window_later_today(x, now) else ""
+    return Stale('"%s" ended at %s, so nothing has changed.%s' % (x["name"], clock_words(closed, now), later))
+
+
+def give_ease(x, minutes, now, opens, sent):
     """The work of ease_schedule() for "minutes" (15, 30 or 60) or, with `minutes` None, for
     "tonight", on the switched-on schedule `x`. Call holding db_lock. Returns (error, answer,
-    the line for the log)."""
+    the line for the log). `opens` is the opening of the window the page showed, which must be
+    the window this press would ease (for "minutes" only when `sent`).
+
+    Nothing is saved that eased() would not honour: time off longer than EASE_LONGEST (a window
+    of nearly a whole day, pressed early on the day it opens, across a change of summer time) is
+    refused, so that the owner is never told a schedule is off while it is in force."""
     name, tonight = '"%s"' % x["name"], tonight_word(x)
     window = window_now(x, now)
     if minutes is None:
         morning = morning_end(x, now)       # the rest of a night that opened yesterday, not tonight's
         window = window or window_later_today(x, now)
+        if opens != (window[0] if window else None):
+            return ended_words(x, opens, now), None, ""     # pressed for a window that has closed, or another
         if window is None:
             coming = next_opening(x, now)
             return ("%s is not on now and does not come on again today, so there is nothing to ease %s.%s"
@@ -4658,8 +4764,14 @@ def give_ease(x, minutes, now):
             later = (" To keep it off when it comes on later today, choose Not %s." % tonight
                      if window_later_today(x, now) else "")
             return "%s is not on right now, so there is no time to add.%s" % (name, later), None, ""
+        if sent and opens != window[0]:
+            return EASE_OTHER_WINDOW, None, ""
         until = min(now + minutes * 60, window[1])
         capped, words = until < now + minutes * 60, EASE_WORDS[minutes]
+    if until - now > EASE_LONGEST:          # eased() would not count it: say so, and save nothing
+        return ("%s runs for nearly a whole day, so time off for all of it is longer than QuietNet can give at "
+                "once. Nothing has changed and it still applies. Choose Not %s again once it has come on."
+                % (name, tonight)), None, ""
     ease = {"from": now, "until": until, "whole": until >= window[1]}
     db.execute("UPDATE schedules SET ease=? WHERE id=?", (json.dumps(ease), x["id"]))
     db.commit()
@@ -10589,14 +10701,17 @@ def api_schedules():
     shown_scope). "eased" is its time off for tonight as the page shows it (eased_view(), null
     for none), "offer" what the page may offer for it now (ease_offer()), and "morning" whether
     its window is in its morning end now (morning_end()), when "Not tonight" and "Off tonight"
-    would not be true and the page words them by the window's end instead."""
+    would not be true and the page words them by the window's end instead. "mark" says what the
+    schedule is (schedule_mark()) and "opens" when the window a press would ease opened or opens
+    (ease_opens(), null for none): the page sends both back with a press that gives time off, so
+    that a press from a page that is out of date is refused (ease_schedule())."""
     now, out = time.time(), []
     for x in S.schedules:
         who = scope_device(x["scope"])
         shown = {k: v for k, v in x.items() if k != "ease"}       # the ease is given as the page reads it
         out.append(dict(shown, scope=shown_scope(x["scope"]), device=who if isinstance(who, int) else None,
                         active=schedule_in_force_now(x, now), eased=eased_view(x, now), offer=ease_offer(x, now),
-                        morning=morning_end(x, now)))
+                        morning=morning_end(x, now), mark=schedule_mark(x), opens=ease_opens(x, now)))
     return out
 
 
@@ -11008,7 +11123,9 @@ class Web(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if path == "/api/schedule-ease":    # "15 more minutes", "Not tonight", "Back on now"
             error, answer = ease_schedule(body)
-            return self.send_json({"error": error}, 400) if error else self.send_json(answer)
+            if error:                       # a Stale: the page no longer shows the schedule as it is
+                return self.send_json({"error": error}, 409 if isinstance(error, Stale) else 400)
+            return self.send_json(answer)
         if path == "/api/group":            # create, or rename when an id is given
             name = str(body.get("name", "")).strip()[:40]
             if not name:

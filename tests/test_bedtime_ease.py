@@ -29,6 +29,24 @@ from test_start_stop import SavedData
 FRIDAY_NIGHT = at(4, "21:30")
 
 
+def drawn(body, now=None):
+    """`body` as the page sends it from a page drawn at `now` (by default this computer's clock):
+    for a press that gives time off, with the schedule's mark and the opening of the window it
+    would ease, as GET /api/schedules gives them. Unchanged for "Back on now" and for a number
+    QuietNet does not list."""
+    x = next((s for s in server.S.schedules if s["id"] == body.get("id")), None)
+    if x is None or body.get("minutes") == 0:
+        return dict(body)
+    now = server.time.time() if now is None else now
+    return dict(body, mark=server.schedule_mark(x), opens=server.ease_opens(x, now))
+
+
+def press(body, now=None):
+    """Ask for an ease at `now` as the page does, from a page drawn at that moment (drawn());
+    returns (error, answer)."""
+    return server.ease_schedule(drawn(body, now), now)
+
+
 def clock_at(moment):
     """Stand in for this computer's clock, which then reads `moment` (seconds since 1970)."""
     return mock.patch.object(server.time, "time", lambda: moment)
@@ -50,7 +68,7 @@ class Easing(Base):
 
     def ease(self, x, now, **body):
         """Ask for an ease at `now`; returns (error, answer)."""
-        return server.ease_schedule(dict(body, id=x["id"]), now)
+        return press(dict(body, id=x["id"]), now)
 
     def kept(self, x):
         """The ease as S holds it for this schedule now."""
@@ -159,7 +177,7 @@ class Easing(Base):
         self.ease(x, FRIDAY_NIGHT, minutes=60)
         self.assertEqual(server.active_schedules(FRIDAY_NIGHT + 30), [])     # remembered: eased, none in force
         self.ease(x, FRIDAY_NIGHT + 60, minutes=0)
-        self.assertEqual(server.S.sched_cache, (0.0, []))
+        self.assertEqual(server.S.sched_cache, (0.0, [], -1))
 
     def test_back_on_now_counts_as_a_change_of_rules(self):
         x = self.bedtime()
@@ -170,9 +188,9 @@ class Easing(Base):
 
     def test_back_on_now_blocks_the_next_lookup_at_once(self):
         x = self.schedule(**in_force_now())
-        self.assertIsNone(server.ease_schedule({"id": x["id"], "minutes": 15})[0])
+        self.assertIsNone(press({"id": x["id"], "minutes": 15})[0])
         self.assertFalse(is_blocked("www.bbc.co.uk", KID))                   # remembered: eased, none in force
-        self.assertIsNone(server.ease_schedule({"id": x["id"], "minutes": 0})[0])
+        self.assertIsNone(press({"id": x["id"], "minutes": 0})[0])
         self.assertTrue(is_blocked("www.bbc.co.uk", KID))
 
     def test_back_on_now_without_an_ease_changes_nothing(self):
@@ -205,7 +223,7 @@ class Easing(Base):
     def test_an_unknown_schedule_is_refused(self):
         self.bedtime()
         for sid in (999, "1", True, None, [1], 1.5):
-            self.assertEqual(server.ease_schedule({"id": sid, "minutes": 15}, FRIDAY_NIGHT),
+            self.assertEqual(press({"id": sid, "minutes": 15, "mark": "0" * 24}, FRIDAY_NIGHT),
                              (server.NO_SUCH_SCHEDULE, None), sid)
 
     def test_minutes_outside_the_set_are_refused(self):
@@ -255,7 +273,7 @@ class Easing(Base):
         x = self.bedtime()
         self.assertEqual([s["id"] for s in server.active_schedules(FRIDAY_NIGHT)], [x["id"]])
         self.ease(x, FRIDAY_NIGHT, minutes=15)
-        self.assertEqual(server.S.sched_cache, (0.0, []))
+        self.assertEqual(server.S.sched_cache, (0.0, [], -1))
 
     def test_an_ease_counts_as_a_change_of_rules(self):
         x = self.bedtime()
@@ -266,7 +284,7 @@ class Easing(Base):
     def test_an_ease_lets_the_next_lookup_through_at_once(self):
         x = self.schedule(**in_force_now())
         self.assertTrue(is_blocked("www.bbc.co.uk", KID))
-        self.assertIsNone(server.ease_schedule({"id": x["id"], "minutes": 15})[0])
+        self.assertIsNone(press({"id": x["id"], "minutes": 15})[0])
         self.assertFalse(is_blocked("www.bbc.co.uk", KID))
 
     # ----- what else ends an ease
@@ -280,7 +298,7 @@ class Easing(Base):
 
     def test_saving_an_eased_schedule_is_said_in_the_log(self):
         x = self.schedule(**in_force_now(scope="all"))
-        server.ease_schedule({"id": x["id"], "minutes": 15})
+        press({"id": x["id"], "minutes": 15})
         self.said.clear()
         server.save_schedule(dict(x, name="Lights out"))
         self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the whole house ended because '
@@ -292,7 +310,7 @@ class Easing(Base):
             server.db.commit()
         server.init_db()
         x = self.schedule(**in_force_now(scope="group:%d" % gid))
-        server.ease_schedule({"id": x["id"], "minutes": 15})
+        press({"id": x["id"], "minutes": 15})
         self.said.clear()
         server.delete_group(gid)
         self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the Kids group ended because '
@@ -302,6 +320,158 @@ class Easing(Base):
         x = self.bedtime()
         self.assertIsNone(server.save_schedule(dict(x, name="Lights out")))
         self.assertEqual(server.S.schedules[0]["name"], "Lights out")
+
+    # ----- a press from a page that is out of date
+
+    def test_a_small_hours_press_that_arrives_after_the_window_closed_changes_nothing_and_says_so(self):
+        # "Off until 07:00" pressed on a page drawn at 06:59, arriving 20 seconds after 07:00 (a phone
+        # woken from its sleep, a slow relay): it must not ease the whole of that evening's bedtime.
+        x = self.bedtime()
+        body = drawn({"id": x["id"], "tonight": True}, at(5, "06:59"))
+        error, answer = server.ease_schedule(body, at(5, "07:00") + 20)
+        self.assertEqual((error, answer), ('"Bedtime" ended at 07:00, so nothing has changed. To keep it off tonight, '
+                                           'choose Not tonight.', None))
+        self.assertIsNone(self.kept(x))
+
+    def test_not_tonight_for_a_window_other_than_the_one_it_would_ease_is_refused(self):
+        x = self.bedtime()
+        body = dict(drawn({"id": x["id"], "tonight": True}, FRIDAY_NIGHT), opens=at(4, "21:00") - 7 * 86400)
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_OTHER_WINDOW, None))
+        self.assertIsNone(self.kept(x))
+
+    def test_not_tonight_without_the_opening_of_its_window_is_refused(self):
+        x = self.bedtime()
+        body = drawn({"id": x["id"], "tonight": True}, FRIDAY_NIGHT)
+        del body["opens"]
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_UNMARKED, None))
+        self.assertIsNone(self.kept(x))
+
+    def test_more_minutes_for_a_window_other_than_the_one_on_now_are_refused(self):
+        x = self.bedtime()
+        body = drawn({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT - 86400)       # drawn on Thursday night
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_OTHER_WINDOW, None))
+        self.assertIsNone(self.kept(x))
+
+    def test_a_press_from_before_the_schedule_was_deleted_and_another_made_at_its_number_is_refused(self):
+        sams = self.schedule(name="Sam's bedtime")                           # for one device
+        body = drawn({"id": sams["id"], "minutes": 15}, FRIDAY_NIGHT)
+        server.sql("DELETE FROM schedules WHERE id=?", (sams["id"],), commit=True)
+        server.load_schedules()
+        house = self.bedtime()                                               # the whole house, at the same number
+        self.assertEqual(house["id"], sams["id"])
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_CHANGED, None))
+        self.assertIsNone(self.kept(house))
+        self.assertTrue(server.schedule_in_force_now(server.S.schedules[0], FRIDAY_NIGHT))
+
+    def test_a_press_from_before_the_schedule_was_changed_is_refused(self):
+        x = self.bedtime()
+        body = drawn({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        self.assertIsNone(server.save_schedule(dict(x, scope="all", start="20:30")))
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_CHANGED, None))
+        self.assertIsNone(self.kept(x))
+
+    def test_a_press_that_gives_time_off_without_a_mark_is_refused(self):
+        x = self.bedtime()
+        for body in ({"minutes": 15}, {"tonight": True, "opens": at(4, "21:00")}):
+            self.assertEqual(server.ease_schedule(dict(body, id=x["id"]), FRIDAY_NIGHT), (server.EASE_UNMARKED, None), body)
+        self.assertIsNone(self.kept(x))
+
+    def test_a_mark_or_an_opening_that_cannot_be_read_is_refused(self):
+        x = self.bedtime()
+        good = drawn({"id": x["id"], "tonight": True}, FRIDAY_NIGHT)
+        for spoilt in ({"mark": ""}, {"mark": good["mark"].upper()}, {"mark": good["mark"] + "0"}, {"mark": 5},
+                       {"mark": None}, {"mark": [good["mark"]]}, {"opens": True}, {"opens": str(good["opens"])},
+                       {"opens": float("nan")}, {"opens": float("inf")}, {"opens": [good["opens"]]}, {"opens": -1}):
+            self.assertEqual(server.ease_schedule(dict(good, **spoilt), FRIDAY_NIGHT), (server.EASE_UNMARKED, None), spoilt)
+        self.assertIsNone(self.kept(x))
+
+    def test_a_second_press_from_the_same_page_is_not_refused_for_the_time_off_the_first_gave(self):
+        x = self.bedtime()
+        body = drawn({"id": x["id"], "tonight": True}, FRIDAY_NIGHT)          # drawn before the first press
+        self.assertIsNone(self.ease(x, FRIDAY_NIGHT, minutes=15)[0])
+        self.assertIsNone(server.ease_schedule(body, FRIDAY_NIGHT + 60)[0])
+        self.assertEqual(self.kept(x)["until"], at(5, "07:00"))
+
+    def test_back_on_now_needs_neither_a_mark_nor_an_opening(self):
+        x = self.bedtime()
+        self.ease(x, FRIDAY_NIGHT, minutes=60)
+        error, answer = server.ease_schedule({"id": x["id"], "minutes": 0}, FRIDAY_NIGHT + 60)
+        self.assertIsNone(error)
+        self.assertEqual(answer["said"], '"Bedtime" is back on now.')
+        self.assertIsNone(self.kept(x))
+
+    def test_the_list_gives_each_schedule_its_mark(self):
+        x = self.bedtime()
+        with clock_at(FRIDAY_NIGHT):
+            self.assertEqual(server.api_schedules()[0]["mark"], server.schedule_mark(x))
+
+    def test_a_schedules_mark_changes_with_what_it_is_and_not_with_its_time_off(self):
+        x = self.bedtime()
+        before = server.schedule_mark(x)
+        self.ease(x, FRIDAY_NIGHT, minutes=15)
+        self.assertEqual(server.schedule_mark(server.S.schedules[0]), before)
+        for change in ({"name": "Lights out"}, {"scope": "group:1"}, {"days": [4]}, {"start": "20:30"}, {"end": "06:00"},
+                       {"off": False}, {"services": ["tiktok"]}, {"enabled": False}, {"id": x["id"] + 1}):
+            self.assertNotEqual(server.schedule_mark(dict(x, **change)), before, change)
+
+    def test_the_list_gives_the_opening_of_the_window_a_press_would_ease(self):
+        self.bedtime()
+        for drawn_at, opens in ((at(5, "06:59"), at(4, "21:00")), (FRIDAY_NIGHT, at(4, "21:00")),
+                                (at(5, "07:00"), at(5, "21:00")), (at(4, "16:00"), at(4, "21:00"))):
+            with clock_at(drawn_at):
+                self.assertEqual(server.api_schedules()[0]["opens"], opens, drawn_at)
+
+    def test_the_list_gives_no_opening_when_no_window_is_open_or_opens_later_today(self):
+        self.bedtime(days=[5])                                               # Saturdays only; it is Friday
+        with clock_at(at(4, "16:00")):
+            self.assertIsNone(server.api_schedules()[0]["opens"])
+
+    def test_a_bedtime_next_on_a_week_ahead_is_worded_with_its_date(self):
+        # Fridays only, off tonight: it comes on again in six days and a bit, which "on Friday" alone
+        # would read as today.
+        x = self.bedtime(days=[4])
+        _, answer = self.ease(x, FRIDAY_NIGHT, tonight=True)
+        self.assertEqual(answer["said"], '"Bedtime" is off for the rest of tonight, until 07:00 tomorrow. It comes on '
+                                         'again by itself at 21:00 on Friday 27 November.')
+
+    def test_a_moment_two_to_six_days_ahead_is_worded_by_the_day_alone(self):
+        self.assertEqual(server.clock_words(at(10, "21:00"), at(4, "16:00")), "21:00 on Thursday")
+
+
+class OverAClockChange(Base):
+    """A window of nearly a whole day, eased early on the day it opens, across the night the clocks
+    go back: time off longer than eased() honours must never be saved or said. The time zone is
+    set for these tests alone, so they do not depend on this computer's."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.addCleanup(server.time.tzset)
+        was = os.environ.get("TZ")
+        self.addCleanup(lambda: os.environ.pop("TZ", None) if was is None else os.environ.__setitem__("TZ", was))
+        os.environ["TZ"] = "Europe/London"
+        server.time.tzset()
+        # The clocks go back an hour in the early hours of Sunday 25 October 2026.
+        self.saturday = server.time.mktime((2026, 10, 24, 0, 1, 0, 0, 0, -1))
+        self.assertEqual(server.time.localtime(self.saturday).tm_wday, 5)
+        self.x = self.schedule(name="Late", scope="all", days=[5], start="23:59", end="23:58")
+
+    def test_time_off_longer_than_any_that_counts_is_not_saved(self):
+        error, answer = press({"id": self.x["id"], "tonight": True}, self.saturday)
+        self.assertIsNotNone(error)
+        self.assertIsNone(answer)
+        self.assertIsNone(server.S.schedules[0]["ease"])
+        self.assertIsNone(server.sql("SELECT ease FROM schedules")[0][0])
+
+    def test_time_off_longer_than_any_that_counts_is_not_said_to_be_given(self):
+        error, _ = press({"id": self.x["id"], "tonight": True}, self.saturday)
+        self.assertEqual(error, '"Late" runs for nearly a whole day, so time off for all of it is longer than QuietNet '
+                                'can give at once. Nothing has changed and it still applies. Choose Not tonight again '
+                                'once it has come on.')
+        with clock_at(self.saturday + 60):
+            self.assertIsNone(server.api_schedules()[0]["eased"])
 
 
 class EasingOverTheWeb(Api):
@@ -320,14 +490,19 @@ class EasingOverTheWeb(Api):
         return next(s for s in server.S.schedules if s["id"] == self.x["id"])["ease"]
 
     def test_the_call_answers_with_what_was_done(self):
-        status, out = self.post("/api/schedule-ease", {"id": self.x["id"], "minutes": 15})
+        status, out = self.post("/api/schedule-ease", drawn({"id": self.x["id"], "minutes": 15}))
         self.assertEqual(status, 200)
         self.assertTrue(out["ok"])
         self.assertIn("is off for another 15 minutes", out["said"])
 
     def test_a_refusal_comes_back_as_400_with_a_sentence(self):
-        status, out = self.post("/api/schedule-ease", {"id": self.x["id"], "minutes": 45})
+        status, out = self.post("/api/schedule-ease", drawn({"id": self.x["id"], "minutes": 45}))
         self.assertEqual((status, out), (400, {"error": server.EASE_CHOICES}))
+
+    def test_a_press_from_a_page_out_of_date_comes_back_as_409_with_a_sentence(self):
+        status, out = self.post("/api/schedule-ease", {"id": self.x["id"], "minutes": 15})     # no mark
+        self.assertEqual((status, out), (409, {"error": server.EASE_UNMARKED}))
+        self.assertIsNone(self.kept())
 
     def test_the_call_takes_json_only(self):
         status, _ = self.post("/api/schedule-ease", raw=json.dumps({"id": self.x["id"], "minutes": 15}),
@@ -336,55 +511,55 @@ class EasingOverTheWeb(Api):
         self.assertIsNone(self.kept())
 
     def test_switching_a_schedule_off_ends_its_ease(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": False})
         self.assertIsNone(self.kept())
 
     def test_switching_a_schedule_back_on_leaves_it_in_force_with_no_ease(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": False})
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": True})
         self.assertIsNone(self.kept())
         self.assertTrue(self.get("/api/schedules")[1][0]["active"])
 
     def test_the_switch_ends_an_ease_even_when_it_is_already_on(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": True})
         self.assertIsNone(self.kept())
 
     def test_deleting_a_schedule_removes_its_ease(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.ok("/api/schedule-delete", {"id": self.x["id"]})
         self.assertEqual(server.sql("SELECT COUNT(*) FROM schedules")[0][0], 0)
 
     def test_switching_off_an_eased_schedule_is_said_in_the_log(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": False})
         self.assertIn('The time off given to the schedule "Bedtime" for the whole house ended because it was '
                       'switched off.', self.said)
 
     def test_switching_an_eased_schedule_on_again_is_said_in_the_log(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.said.clear()
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": True})
         self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the whole house ended because '
                                      'it was switched on.'])
 
     def test_deleting_an_eased_schedule_is_said_in_the_log(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "tonight": True}))
         self.said.clear()
         self.ok("/api/schedule-delete", {"id": self.x["id"]})
         self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the whole house ended because '
                                      'it was deleted.'])
 
     def test_the_list_says_an_eased_schedule_is_not_on_right_now(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "minutes": 15})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "minutes": 15}))
         x = self.get("/api/schedules")[1][0]
         self.assertFalse(x["active"])
         self.assertFalse(x["eased"]["whole"])
 
     def test_the_list_gives_no_ease_kept_inside_the_pi(self):
-        self.ok("/api/schedule-ease", {"id": self.x["id"], "minutes": 15})
+        self.ok("/api/schedule-ease", drawn({"id": self.x["id"], "minutes": 15}))
         self.assertNotIn("ease", self.get("/api/schedules")[1][0])
 
     def test_a_schedule_for_a_group_is_eased_like_any_other(self):
@@ -396,7 +571,7 @@ class EasingOverTheWeb(Api):
         server.set_device_group(self.device(KID), gid)
         x = self.schedule(**in_force_now(scope="group:%d" % gid, name="Kids' bedtime"))
         self.assertTrue(is_blocked("www.bbc.co.uk", KID))
-        self.ok("/api/schedule-ease", {"id": x["id"], "minutes": 15})
+        self.ok("/api/schedule-ease", drawn({"id": x["id"], "minutes": 15}))
         self.assertFalse(is_blocked("www.bbc.co.uk", KID))
 
 
@@ -413,7 +588,7 @@ class TheOneTestOfInForce(Base):
 
     def rules_and_page(self, now):
         """Which schedules the rules have in force, and which the page is told are on, at `now`."""
-        server.S.sched_cache = (0.0, [])
+        server.S.sched_cache = (0.0, [], -1)
         with clock_at(now):
             return ([s["id"] for s in server.active_schedules()],
                     [s["id"] for s in server.api_schedules() if s["active"]])
@@ -422,15 +597,15 @@ class TheOneTestOfInForce(Base):
         self.assertEqual(self.rules_and_page(FRIDAY_NIGHT), ([self.x["id"]], [self.x["id"]]))
 
     def test_the_rules_and_the_page_agree_while_a_schedule_is_eased(self):
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
         self.assertEqual(self.rules_and_page(FRIDAY_NIGHT + 60), ([], []))
 
     def test_the_rules_and_the_page_agree_once_the_ease_has_run_out(self):
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
         self.assertEqual(self.rules_and_page(FRIDAY_NIGHT + 900), ([self.x["id"]], [self.x["id"]]))
 
     def test_an_eased_schedule_is_not_in_force_until_its_ease_ends(self):
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
         x = server.S.schedules[0]
         self.assertFalse(server.schedule_in_force_now(x, FRIDAY_NIGHT + 899))
         self.assertTrue(server.schedule_in_force_now(x, FRIDAY_NIGHT + 900))
@@ -447,13 +622,13 @@ class TheOneTestOfInForce(Base):
         self.assertIn("active=schedule_in_force_now(x, now)", inspect.getsource(server.api_schedules))
 
     def test_the_page_is_told_when_the_ease_ends(self):
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
         with clock_at(FRIDAY_NIGHT + 60):
             x = server.api_schedules()[0]
         self.assertEqual(x["eased"], {"until": FRIDAY_NIGHT + 900, "back_at": "21:45", "whole": False, "next": ""})
 
     def test_the_page_is_told_when_a_schedule_eased_for_tonight_comes_on_again(self):
-        server.ease_schedule({"id": self.x["id"], "tonight": True}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "tonight": True}, FRIDAY_NIGHT)
         with clock_at(FRIDAY_NIGHT + 60):
             x = server.api_schedules()[0]
         self.assertEqual((x["eased"]["back_at"], x["eased"]["whole"], x["eased"]["next"]),
@@ -493,14 +668,14 @@ class TheOneTestOfInForce(Base):
 
     def test_time_off_to_the_end_of_a_morning_is_told_with_the_morning_end(self):
         # The page then words it "Off until 07:00", never "Off tonight": tonight's bedtime applies.
-        server.ease_schedule({"id": self.x["id"], "minutes": 60}, at(5, "06:30"))
+        press({"id": self.x["id"], "minutes": 60}, at(5, "06:30"))
         with clock_at(at(5, "06:31")):
             x = server.api_schedules()[0]
         self.assertEqual((x["morning"], x["eased"]["whole"], x["eased"]["back_at"], x["eased"]["next"]),
                          (True, True, "07:00", "21:00"))
 
     def test_the_page_is_offered_nothing_new_while_a_schedule_is_eased(self):
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
         with clock_at(FRIDAY_NIGHT + 60):
             self.assertEqual(server.api_schedules()[0]["offer"], "")
 
@@ -517,7 +692,7 @@ class RunningOut(Base):
         quiet.start()
         self.addCleanup(quiet.stop)
         self.x = self.schedule(scope="all")
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
         self.end = FRIDAY_NIGHT + 900
 
     def test_the_remembered_schedules_follow_an_ease_running_out_within_five_seconds(self):
@@ -583,7 +758,7 @@ class RunningOut(Base):
 
     def test_ending_an_ease_puts_one_line_in_the_log(self):
         self.said.clear()
-        server.ease_schedule({"id": self.x["id"], "minutes": 0}, FRIDAY_NIGHT + 60)
+        press({"id": self.x["id"], "minutes": 0}, FRIDAY_NIGHT + 60)
         self.assertEqual(self.said, ['The schedule "Bedtime" for the whole house is back on: its time off was '
                                      'ended from the dashboard.'])
 
@@ -592,6 +767,51 @@ class RunningOut(Base):
         with clock_at(self.end + 6):
             server.decision("www.bbc.co.uk", KID)
         self.assertEqual(self.said, [])
+
+
+class TheRememberedSchedules(Base):
+    """active_schedules() remembers its answer for 5 seconds without a lock, because decision()
+    calls it for every lookup. An answer worked out from a list of schedules that has since been
+    replaced must never be remembered. The two threads are stood in for by doing the reload in
+    the middle of the working out; nothing races on timing and nothing waits."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.x = self.schedule(scope="all")
+        press({"id": self.x["id"], "minutes": 60}, FRIDAY_NIGHT)
+
+    def test_a_lookup_working_from_the_old_schedules_does_not_undo_back_on_now(self):
+        real, done = server.schedule_in_force_now, []
+
+        def back_on_meanwhile(x, now):
+            """The one test, with "Back on now" given from the dashboard just as a lookup has
+            started working from the list as it was (the first time only)."""
+            if not done:
+                done.append(True)
+                self.assertIsNone(server.ease_schedule({"id": self.x["id"], "minutes": 0}, now)[0])
+            return real(x, now)
+
+        with mock.patch.object(server, "schedule_in_force_now", back_on_meanwhile):
+            self.assertEqual(server.active_schedules(FRIDAY_NIGHT + 60), [])  # the old list's answer: eased
+        self.assertEqual([s["id"] for s in server.active_schedules(FRIDAY_NIGHT + 61)], [self.x["id"]])
+
+    def test_an_answer_is_remembered_with_the_list_it_was_worked_out_from(self):
+        server.active_schedules(FRIDAY_NIGHT + 60)
+        self.assertEqual(server.S.sched_cache, (FRIDAY_NIGHT + 60, [], server.S.sched_gen))
+
+    def test_reloading_the_schedules_moves_the_list_on(self):
+        before = server.S.sched_gen
+        server.load_schedules()
+        self.assertEqual(server.S.sched_gen, before + 1)
+
+    def test_the_lookup_path_takes_no_lock_to_read_what_is_remembered(self):
+        server.active_schedules(FRIDAY_NIGHT + 60)
+        with mock.patch.object(server, "db_lock", None):                     # any use of a lock would fail
+            self.assertEqual(server.active_schedules(FRIDAY_NIGHT + 61), [])
+        self.assertNotIn("lock", inspect.getsource(server.active_schedules).split('"""')[2])
 
 
 class TheClock(Base):
@@ -605,7 +825,7 @@ class TheClock(Base):
         quiet.start()
         self.addCleanup(quiet.stop)
         self.x = self.schedule(scope="all")
-        server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        press({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
 
     def test_a_clock_gone_back_before_the_ease_was_given_leaves_the_schedule_in_force(self):
         a_week_back = FRIDAY_NIGHT - 7 * 86400                              # the same window, a week earlier
@@ -629,7 +849,7 @@ class TheClock(Base):
     def test_the_longest_ease_that_can_be_given_counts(self):
         # "Not tonight" just after midnight, for a window opening just before the next midnight.
         x = self.schedule(name="Late", scope="all", days=[4], start="23:59", end="23:58")   # Fridays only
-        error, _ = server.ease_schedule({"id": x["id"], "tonight": True}, at(4, "00:01"))
+        error, _ = press({"id": x["id"], "tonight": True}, at(4, "00:01"))
         self.assertIsNone(error)
         kept = next(s for s in server.S.schedules if s["id"] == x["id"])
         self.assertFalse(server.schedule_in_force_now(kept, at(5, "00:30")))
@@ -667,8 +887,8 @@ class DecisionUnchanged(Base):
         quiet.start()
         self.addCleanup(quiet.stop)
         x = self.schedule(scope="all")
-        server.ease_schedule({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)
-        server.S.sched_cache = (0.0, [])        # nothing remembered: the lookup works the schedules out, ease and all
+        press({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)
+        server.S.sched_cache = (0.0, [], -1)        # nothing remembered: the lookup works the schedules out, ease and all
         no_database = mock.patch.multiple(server, sql=mock.Mock(side_effect=AssertionError("database")),
                                           read_sql=mock.Mock(side_effect=AssertionError("database")),
                                           db=mock.Mock(execute=mock.Mock(side_effect=AssertionError("database"))))
@@ -746,12 +966,12 @@ class ColumnNotYetAdded(SavedData):
     def test_time_off_is_refused_with_a_sentence_while_the_column_cannot_be_added(self):
         with self.held_for_writing():
             self.restart()
-            self.assertEqual(server.ease_schedule({"id": 1, "minutes": 15}, FRIDAY_NIGHT), (server.EASE_UNSAVED, None))
+            self.assertEqual(press({"id": 1, "minutes": 15}, FRIDAY_NIGHT), (server.EASE_UNSAVED, None))
 
     def test_the_column_is_added_as_soon_as_a_write_works(self):
         with self.held_for_writing():
             self.restart()
-        self.assertEqual(server.ease_schedule({"id": 1, "minutes": 15}, FRIDAY_NIGHT)[0], None)
+        self.assertEqual(press({"id": 1, "minutes": 15}, FRIDAY_NIGHT)[0], None)
         self.assertIsNotNone(server.sql("SELECT ease FROM schedules WHERE id=1")[0][0])
 
     def test_a_schedule_can_be_saved_while_the_column_cannot_be_added(self):
