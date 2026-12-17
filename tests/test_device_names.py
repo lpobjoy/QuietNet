@@ -961,6 +961,55 @@ class KnockingOnQuietDevices(Base, Setup):
         with mock.patch.object(server.S, "hw_unsettled", {PHONE}):
             self.assertEqual(self.due(), [])
 
+    # ----- an address held for a device with rules is left alone, whichever device the knock is for
+
+    def a_television(self):
+        """A television with nothing of its own, confirmed at NEW and then gone; the phone has
+        dropped out too. Returns the television's number."""
+        self.look({NEW: fresh(TV)}, later=10)
+        self.look({}, later=20)
+        return self.number(TV)
+
+    def test_the_address_of_a_device_with_no_rules_is_not_knocked_on_while_the_looks_hold_it_for_one_with_rules(self):
+        # The phone, with a blocked service, is listed at the television's number on a stale entry
+        # only: the looks give that number's rules to the phone, but the record of who was
+        # confirmed there still names the television. A stranger who answered a knock there would
+        # be held to the phone's rules.
+        self.look({NEW: fresh(TV)}, later=10)
+        tv = self.number(TV)
+        server.set_service_block("dev:%d" % self.phone, "youtube", True)
+        self.look({NEW: stale(PHONE)}, later=60)
+        self.look({}, later=120)
+        self.assertEqual((server.S.addr_use[NEW][0], server.S.rules4[NEW]), (tv, self.phone))
+        self.assertEqual(self.due(later=400), [])
+
+    def test_an_address_the_looks_give_to_a_device_with_rules_is_not_knocked_on(self):
+        tv = self.a_television()
+        server.set_internet_off("dev:%d" % tv, True)
+        with mock.patch.object(server.S, "rules4", {OLD: tv}), mock.patch.object(server.S, "had4", {}):
+            self.assertEqual(self.due(), [])
+
+    def test_an_address_a_device_with_rules_had_last_is_not_knocked_on(self):
+        tv = self.a_television()
+        server.set_internet_off("dev:%d" % tv, True)
+        with mock.patch.object(server.S, "rules4", {}), mock.patch.object(server.S, "had4", {OLD: tv}):
+            self.assertEqual(self.due(), [])
+
+    def test_an_address_rules_are_kept_under_is_not_knocked_on(self):
+        with mock.patch.object(server.S, "addr_only", {OLD: 77}), mock.patch.object(server.S, "enforced", {77}):
+            self.assertEqual(self.due(), [])
+
+    def test_an_address_held_for_a_device_an_open_question_is_about_is_not_knocked_on(self):
+        tv = self.a_television()
+        with mock.patch.object(server.S, "rules4", {OLD: tv}), mock.patch.object(server.S, "provisional", {99: tv}):
+            self.assertEqual(self.due(), [])                        # not the phone's number, which is held for it
+
+    def test_an_address_held_for_a_device_with_only_a_name_is_still_knocked_on(self):
+        tv = self.a_television()
+        server.set_device_name(tv, "Lounge TV")
+        with mock.patch.object(server.S, "rules4", {OLD: tv, NEW: tv}), mock.patch.object(server.S, "had4", {OLD: tv}):
+            self.assertEqual(self.due(), [NEW, OLD])
+
     def many(self, count):
         """This many more devices, each confirmed a second after the one before and then gone.
         Returns their addresses, the first seen first."""

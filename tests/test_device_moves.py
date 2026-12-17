@@ -1544,6 +1544,15 @@ class LookSoon(unittest.TestCase):
         self.addCleanup(server.dhcp_knocks.clear)
         server.look_due.clear()
         self.addCleanup(server.look_due.clear)
+        # The look's thread reads the neighbour table to see who is listed before it knocks: a
+        # stand-in, `self.table`, with nobody in it unless the test puts someone there.
+        self.table = {}
+        listed = mock.patch.object(server, "neighbour_table", lambda: dict(self.table))
+        listed.start()
+        self.addCleanup(listed.stop)
+        running = mock.patch.object(server, "STOP_REQUEST", None)
+        running.start()
+        self.addCleanup(running.stop)
 
     def look_now(self, during_the_wait=None):
         """Ask for a look with a stand-in thread that runs at once and a wait that takes no time;
@@ -1583,6 +1592,57 @@ class LookSoon(unittest.TestCase):
         self.look_now()
         self.look_now()
         self.assertEqual([step for step in self.ran if step[0] == "knock"], [("knock", ["192.168.1.71"]), ("knock", [])])
+
+    # ----- only where nobody is listed: a packet sent to a stale entry makes Linux mark it as being
+    # checked before anyone answers, and the look would read that as a confirmation
+
+    def test_an_address_somebody_is_listed_at_on_a_stale_entry_is_not_knocked_on_for_a_newcomer(self):
+        self.table = {"192.168.1.71": stale(TV)}
+        server.dhcp_knocks.update({"192.168.1.71", "192.168.1.80"})
+        self.look_now()
+        self.assertEqual(self.ran[0], ("knock", ["192.168.1.80"]))
+
+    def test_an_address_somebody_is_listed_at_is_not_knocked_on_however_fresh_the_entry(self):
+        for entry in (fresh(TV), (TV, "")):
+            self.ran, self.table = [], {"192.168.1.71": entry}
+            server.dhcp_knocks.add("192.168.1.71")
+            self.look_now()
+            self.assertEqual(self.ran[0], ("knock", []), entry)
+
+    def test_an_address_passed_over_is_forgotten_and_not_knocked_on_by_a_later_look(self):
+        self.table = {"192.168.1.71": stale(TV)}
+        server.dhcp_knocks.add("192.168.1.71")
+        self.look_now()
+        self.table = {}
+        self.look_now()
+        self.assertEqual([step for step in self.ran if step[0] == "knock"], [("knock", []), ("knock", [])])
+
+    def test_an_address_named_during_the_wait_is_not_knocked_on_if_somebody_is_listed_there_by_then(self):
+        def named_and_listed():
+            """A second device speaks during the wait, and its number has an entry already."""
+            server.dhcp_knocks.add("192.168.1.80")
+            self.table = {"192.168.1.80": stale(TV)}
+        server.dhcp_knocks.add("192.168.1.71")
+        self.look_now(during_the_wait=named_and_listed)
+        self.assertEqual(self.ran, [("knock", ["192.168.1.71"]), ("sleep", server.DHCP_LOOK_DELAY), "look"])
+
+    def test_nothing_is_knocked_on_when_the_neighbour_table_cannot_be_read(self):
+        server.dhcp_knocks.add("192.168.1.71")
+        with mock.patch.object(server, "neighbour_table", mock.Mock(side_effect=OSError("no tool"))):
+            self.look_now()
+        self.assertEqual(self.ran, [("knock", []), ("sleep", server.DHCP_LOOK_DELAY), "look"])
+
+    def test_the_neighbour_table_is_not_read_for_a_knock_when_no_address_is_waiting(self):
+        with mock.patch.object(server, "neighbour_table", mock.Mock(side_effect=AssertionError("read"))) as read:
+            self.assertEqual(server.newcomers_to_knock(), [])
+        read.assert_not_called()
+
+    def test_the_neighbour_table_is_not_read_for_a_knock_once_a_stop_has_been_asked_for(self):
+        server.dhcp_knocks.add("192.168.1.71")
+        with mock.patch.object(server, "neighbour_table", mock.Mock(return_value={})) as read, \
+                mock.patch.object(server, "STOP_REQUEST", mock.Mock(asked=True)):
+            self.assertEqual(server.newcomers_to_knock(), [])
+        read.assert_not_called()
 
     def test_the_knock_is_sent_by_the_looks_own_thread_and_not_by_whoever_asked_for_the_look(self):
         class Later:
@@ -1703,6 +1763,11 @@ class WhereAKnockMayGo(unittest.TestCase):
     def test_this_computers_other_connection_may_not(self):
         self.assertFalse(server.may_knock("192.168.1.61"))
 
+    def test_this_computers_main_address_may_not_even_when_its_addresses_are_not_yet_known(self):
+        # S.own_addresses is empty until this computer's connections have first been read.
+        with mock.patch.object(server.S, "own_addresses", set()):
+            self.assertFalse(server.may_knock(PI))
+
     def test_something_that_is_not_an_ipv4_address_may_not(self):
         for address in ("fe80::1", "2a00:23c8:1:2::a", "192.168.1", "192.168.1.80; reboot", "", None):
             self.assertFalse(server.may_knock(address), address)
@@ -1759,6 +1824,27 @@ class OnlyTheNeighbourTableConfirms(Base, Setup):
         seen = server.S.dev_last[self.phone]
         server.note_ipv4_addresses(self.table(self.LINUX), now=self.now + 300)
         self.assertEqual(server.S.dev_last[self.phone], seen)
+
+    def newcomers(self, text, *waiting):
+        """The addresses the look after a DHCP request would knock on, of these that requests
+        named, with the neighbour table reading as this output of the `ip` tool."""
+        server.dhcp_knocks.update(waiting)
+        done = mock.Mock(stdout=text, returncode=0)
+        with mock.patch.object(server.os.path, "exists", lambda p: p == "/proc/net/arp"), \
+                mock.patch.object(server.subprocess, "run", return_value=done):
+            return server.newcomers_to_knock()
+
+    def test_a_newcomers_knock_is_not_sent_to_a_number_a_departed_device_is_still_listed_at(self):
+        # Sent there, it would turn the stale entry into one "being checked", which reads as fresh
+        # a second later with no answer from anyone: the phone that left would be confirmed.
+        self.assertEqual(self.newcomers("192.168.1.54 dev eth0 lladdr %s STALE\n" % PHONE, OLD, OTHER), [OTHER])
+
+    def test_a_number_nobody_answered_for_last_time_may_be_knocked_on_again_for_a_newcomer(self):
+        self.assertEqual(self.newcomers(self.LINUX, OLD, NEW), [OLD, NEW])
+
+    def test_an_entry_being_checked_reads_as_fresh_which_is_why_no_knock_goes_to_a_stale_one(self):
+        # What a knock on a stale entry would have left a second later, on Linux.
+        self.assertEqual(self.table("192.168.1.54 dev eth0 lladdr %s DELAY\n" % PHONE), {OLD: (PHONE, "fresh")})
 
     def test_a_device_knocked_on_and_not_at_home_still_reads_as_away(self):
         server.quiet_devices_to_knock({}, now=self.now + 900, steady=1.0)

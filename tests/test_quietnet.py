@@ -26,6 +26,7 @@ import enforcer  # noqa: E402
 KID, ADULT = "192.168.1.23", "192.168.1.40"
 KID_MAC = "aa:bb:cc:00:00:23"       # the hardware address the tests see at KID when it matters
 REAL_KNOCK = server.knock           # the knock itself: Base puts a stand-in at server.knock for every test
+REAL_HOME_SUBNET = server.known_home_subnet     # the read of the home network's range: Base stands in for it too
 
 
 class NotedSocket:
@@ -222,6 +223,13 @@ class Base(unittest.TestCase):
         server.dhcp_knocks.clear()
         self.addCleanup(server.dhcp_knocks.clear)
         server.S.knocked = {}
+        # The device list reads the home network's range to leave out neighbours on another of this
+        # computer's networks (server.known_home_subnet). No test reads this machine's routing
+        # table for that: the range is "not known" unless a test gives one, and the tests of the
+        # read itself use REAL_HOME_SUBNET with stand-ins beneath it.
+        no_range = mock.patch.object(server, "known_home_subnet", lambda: None)
+        no_range.start()
+        self.addCleanup(no_range.stop)
         running = mock.patch.object(server, "STOP_REQUEST", None)
         running.start()
         self.addCleanup(running.stop)

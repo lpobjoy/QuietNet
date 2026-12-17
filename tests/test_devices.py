@@ -24,7 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_dashboard_api import Api
-from test_quietnet import Base, fake_answer, query, server
+from test_quietnet import Base, fake_answer, query, server, REAL_HOME_SUBNET
 
 PI, ROUTER = "192.168.1.60", "192.168.1.254"
 ROUTER_MAC = "00:11:22:33:44:01"
@@ -1370,7 +1370,7 @@ class DeviceList(Api):
     def test_a_device_whose_name_was_cleared_is_not_listed_for_that_alone(self):
         tv = self.left_and_replaced()
         server.sql("DELETE FROM queries", commit=True)
-        server.S.dev_last[tv] = self.now - 2 * 86400        # and it is days since it was on the network
+        server.S.dev_confirmed[tv] = self.now - 2 * 86400   # and it is days since it was on the network
         self.ok("/api/device-name", {"device": tv, "name": "Old telly"})
         self.assertIn(tv, [d["id"] for d in self.devices(everything=True)])
         self.ok("/api/device-name", {"device": tv, "name": ""})
@@ -1654,8 +1654,185 @@ class DeviceList(Api):
 
     def test_when_a_device_was_last_confirmed_is_read_from_memory(self):
         self.look({OLD_SPOT: fresh(TV)})
-        server.S.dev_last[server.S.hw_device[TV]] = self.now - 77.5
+        server.S.dev_confirmed[server.S.hw_device[TV]] = self.now - 77.5
         self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 77.5)
+
+    # ----- making a device's entry is not a sighting: only a look that confirms it is
+
+    def test_the_time_an_entry_was_made_is_not_sent_as_when_the_device_was_seen(self):
+        # S.dev_last, which the rules read, is set when an entry is made; the page is not sent it.
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        tv = server.S.hw_device[TV]
+        server.S.dev_last[tv] = self.now
+        self.assertEqual(self.cards()[tv]["seen"], self.now - 900)
+
+    def test_naming_an_address_listed_on_its_own_does_not_make_it_read_as_on_the_network(self):
+        server.sql("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,0)",
+                   (self.now - 3 * 86400, OTHER, "old.example.com"), commit=True)
+        self.ok("/api/device-name", {"ip": OTHER, "name": "Printer"})
+        d = self.cards()[server.S.addr_only[OTHER]]
+        self.assertEqual((d["kind"], d["name"], d["coverage"], d["seen"]), ("addr", "Printer", "away", None))
+
+    def test_naming_an_address_a_scan_found_does_not_make_it_read_as_on_the_network(self):
+        server.sql("INSERT INTO seen(ip, mac, host, ts) VALUES(?,?,?,?)", (OTHER, LAPTOP, "", self.now - 20 * 86400),
+                   commit=True)
+        self.ok("/api/device-name", {"ip": OTHER, "name": "Spare laptop"})
+        d = self.cards()[server.S.hw_device[LAPTOP]]
+        self.assertEqual((d["kind"], d["coverage"], d["seen"]), ("hw", "away", None))
+
+    def test_lookups_filed_under_an_address_do_not_make_it_read_as_on_the_network(self):
+        server.sql("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,0)",
+                   (self.now - 2 * 86400, "10.8.0.2", "old.example.com"), commit=True)
+        self.assertEqual(server.tidy_history(self.now), 1)
+        d = self.cards()[server.S.addr_only["10.8.0.2"]]
+        self.assertEqual((d["kind"], d["coverage"], d["seen"]), ("addr", "away", None))
+
+    def test_a_stale_ipv6_entry_for_a_hardware_address_never_seen_gives_it_no_card(self):
+        server.note_ipv6_addresses({V6_C: stale(LAPTOP)}, now=self.now)
+        self.assertIn(LAPTOP, server.S.hw_device)                   # the device is made, as before
+        self.assertEqual(self.cards(everything=True), {})
+
+    def test_a_device_made_for_a_stale_ipv6_entry_and_then_named_is_not_said_to_be_here(self):
+        server.note_ipv6_addresses({V6_C: stale(LAPTOP)}, now=self.now)
+        laptop = server.S.hw_device[LAPTOP]
+        server.set_device_name(laptop, "Den laptop")
+        d = self.cards()[laptop]
+        self.assertEqual((d["coverage"], d["seen"]), ("away", None))
+
+    def test_a_device_first_found_on_a_fresh_ipv6_entry_is_seen_at_that_look(self):
+        server.note_ipv6_addresses({V6_C: fresh(LAPTOP)}, now=self.now - 30)
+        d = self.cards()[server.S.hw_device[LAPTOP]]
+        self.assertEqual((d["coverage"], d["seen"]), ("never", self.now - 30))
+
+    def test_a_silent_number_behind_a_range_extender_keeps_its_card_once_the_extender_stops_answering_for_it(self):
+        # While the extender answers, the number is listed for the warning on its card. Asleep, it
+        # has no entry and no warning: it is listed because a look confirmed it in the last day.
+        with mock.patch.object(server.S, "shared_macs", {EXTENDER}):
+            self.look({OLD_SPOT: fresh(EXTENDER), NEW_SPOT: fresh(EXTENDER)}, ago=60)
+        self.look({})
+        d = self.cards()[server.S.addr_only[OLD_SPOT]]
+        self.assertEqual((d["kind"], d["ip"], d["n"], d["warning"], d["coverage"], d["seen"]),
+                         ("addr", OLD_SPOT, 0, "", "never", self.now - 60))
+
+    # ----- after a restart: what was saved says when a device was confirmed, or nothing does
+
+    def restart(self):
+        """Save what the looks have seen, as each minute's pass does, and load it as a start does."""
+        server.save_address_use()
+        server.load_devices()
+
+    def test_after_a_restart_a_device_was_seen_when_a_look_last_confirmed_it(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        self.look({OLD_SPOT: fresh(TV)}, ago=120)
+        self.restart()
+        self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 120)
+
+    def test_after_a_restart_a_device_whose_entry_was_only_made_has_still_not_been_seen(self):
+        server.sql("INSERT INTO seen(ip, mac, host, ts) VALUES(?,?,?,?)", (OTHER, LAPTOP, "", self.now - 20 * 86400),
+                   commit=True)
+        self.ok("/api/device-name", {"ip": OTHER, "name": "Spare laptop"})
+        self.restart()
+        d = self.cards()[server.S.hw_device[LAPTOP]]
+        self.assertEqual((d["coverage"], d["seen"]), ("away", None))
+
+    def test_after_a_restart_a_time_saved_for_a_device_known_only_by_an_address_is_not_taken_as_a_sighting(self):
+        # Its saved time also moves on when a lookup is filed under it (holder_at): no look said so.
+        number = server.device_for_address("10.8.0.2", make=True)
+        server.S.device_seen[number] = time.time() + 50
+        server.set_device_name(number, "Work laptop")
+        self.restart()
+        self.assertEqual(self.cards()[number]["seen"], None)
+
+    def test_after_a_restart_a_merged_device_was_seen_when_a_look_last_confirmed_either_hardware_address(self):
+        self.look({OLD_SPOT: fresh(TV), NEW_SPOT: fresh(LAPTOP)}, ago=900)
+        self.look({OLD_SPOT: fresh(TV)}, ago=300)
+        self.look({NEW_SPOT: fresh(LAPTOP)}, ago=120)
+        tv = server.S.hw_device[TV]
+        server.merge_devices(tv, server.S.hw_device[LAPTOP])
+        self.restart()
+        self.assertEqual(server.S.dev_confirmed, {tv: self.now - 120})
+
+    def test_after_a_restart_a_time_the_device_was_given_by_a_merge_is_not_taken_as_a_sighting(self):
+        # A merge saves the later of the two devices' times with the one kept, and one of them
+        # may only be the time an entry was made.
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        self.look({OLD_SPOT: fresh(TV)}, ago=300)
+        tv = server.S.hw_device[TV]
+        server.merge_devices(tv, server.device_for_address(OTHER, make=True))
+        self.restart()
+        self.assertEqual(self.cards()[tv]["seen"], self.now - 300)
+
+    def test_the_times_from_before_a_restart_are_read_once_and_not_for_the_page(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        self.look({OLD_SPOT: fresh(TV)}, ago=300)
+        with mock.patch.object(server, "confirmed_before", mock.Mock(side_effect=AssertionError("read"))):
+            server.forget_old_devices(self.now)
+            self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 300)
+
+    def test_forgetting_a_device_forgets_when_it_was_confirmed(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=31 * 86400)
+        self.look({OTHER: fresh(LAPTOP)})
+        server.forget_old_devices(self.now)
+        self.assertEqual(set(server.S.dev_confirmed), {server.S.hw_device[LAPTOP]})
+
+    def test_the_hourly_tidy_keeps_when_each_device_was_confirmed(self):
+        # forget_old_devices loads the saved rows again; a device confirmed once must not lose its time.
+        self.look({OTHER: fresh(LAPTOP)}, ago=300)
+        server.forget_old_devices(self.now)
+        self.assertEqual(self.cards()[server.S.hw_device[LAPTOP]]["seen"], self.now - 300)
+
+    # ----- a neighbour on another of this computer's networks is no household device
+
+    CONTAINER, CONTAINER_MAC = "172.17.0.2", "02:42:ac:11:00:02"
+
+    def home_range(self, text="192.168.1.0/24"):
+        """Stand in for the read of the home network's range (Base leaves it "not known")."""
+        home = mock.patch.object(server, "known_home_subnet", lambda: server.ipaddress.IPv4Network(text))
+        home.start()
+        self.addCleanup(home.stop)
+
+    def test_a_neighbour_outside_the_home_network_gets_no_card_just_for_being_seen(self):
+        self.home_range()
+        self.look({self.CONTAINER: fresh(self.CONTAINER_MAC), OLD_SPOT: fresh(TV)})
+        self.assertEqual([d["ip"] for d in self.cards().values()], [OLD_SPOT])
+
+    def test_a_silent_device_inside_a_bigger_home_network_keeps_its_card(self):
+        self.home_range("192.168.0.0/22")
+        self.look({"192.168.3.9": fresh(TV)})
+        self.assertEqual([(d["ip"], d["coverage"]) for d in self.cards().values()], [("192.168.3.9", "never")])
+
+    def test_a_silent_device_seen_only_at_an_ipv6_address_keeps_its_card(self):
+        self.home_range()
+        server.note_ipv6_addresses({V6_C: fresh(LAPTOP)}, now=self.now)
+        self.assertEqual([(d["ip"], d["coverage"]) for d in self.cards().values()], [(V6_C, "never")])
+
+    def test_a_neighbour_outside_the_home_network_that_asks_quietnet_keeps_its_card(self):
+        self.home_range()
+        self.look({self.CONTAINER: fresh(self.CONTAINER_MAC)})
+        self.lookup(self.CONTAINER)
+        self.assertEqual([(d["ip"], d["coverage"]) for d in self.cards().values()], [(self.CONTAINER, "using")])
+
+    def test_every_silent_device_is_listed_while_the_home_networks_range_is_not_known(self):
+        self.look({self.CONTAINER: fresh(self.CONTAINER_MAC), OLD_SPOT: fresh(TV)})
+        self.assertEqual(sorted(d["ip"] for d in self.cards().values()), [self.CONTAINER, OLD_SPOT])
+
+    def test_the_home_networks_range_is_read_once_however_many_silent_devices_there_are(self):
+        self.look({OLD_SPOT: fresh(TV), NEW_SPOT: fresh(PHONE), OTHER: fresh(LAPTOP)})
+        with mock.patch.object(server, "known_home_subnet", mock.Mock(return_value=None)) as read:
+            self.cards()
+        self.assertEqual(read.call_count, 1)
+
+    def test_the_home_networks_range_is_not_read_when_every_device_has_a_card_already(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        with mock.patch.object(server, "known_home_subnet", mock.Mock(side_effect=AssertionError("read"))):
+            self.assertEqual(len(self.cards()), 1)
+
+    def test_a_look_timed_earlier_does_not_move_the_time_back(self):
+        # A Pi's clock can be set back; "seen" keeps the latest time a look confirmed the device.
+        self.look({OLD_SPOT: fresh(TV)}, ago=120)
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 120)
 
     def test_a_stale_entry_does_not_count_as_a_confirmation(self):
         self.look({OLD_SPOT: fresh(TV)}, ago=900)
@@ -1812,6 +1989,40 @@ class WhoIsOnTheNetwork(unittest.TestCase):
     def test_this_computer_and_the_router_are_not_counted_whatever_they_do(self):
         self.assertEqual([self.word(fixed=True), self.word(fixed=True, asked_today=9, last_asked=self.NOW, seen_ago=1),
                           self.word(fixed=True, seen_ago=1)], ["not_counted"] * 3)
+
+    HOME = server.ipaddress.IPv4Network("192.168.1.0/24")
+
+    def test_an_ipv4_address_outside_the_home_networks_range_is_on_another_network(self):
+        self.assertEqual([server.on_another_network(a, self.HOME) for a in ("172.17.0.2", "192.168.2.9", "10.8.0.2")],
+                         [True, True, True])
+
+    def test_an_address_inside_the_home_networks_range_is_not(self):
+        self.assertEqual([server.on_another_network(a, self.HOME) for a in ("192.168.1.1", "192.168.1.254")], [False, False])
+
+    def test_an_ipv6_address_is_never_said_to_be_on_another_network(self):
+        self.assertEqual([server.on_another_network(a, self.HOME) for a in ("fe80::1c2d", "2a00:23c8:1:2::a")], [False, False])
+
+    def test_nothing_is_on_another_network_while_the_home_range_is_not_known(self):
+        self.assertFalse(server.on_another_network("172.17.0.2", None))
+
+    def test_no_address_or_one_that_cannot_be_read_is_not_said_to_be_on_another_network(self):
+        self.assertEqual([server.on_another_network(a, self.HOME) for a in ("", "not an address")], [False, False])
+
+    def home_subnet_read(self, local_ip, home_subnet):
+        """What the real read of the home range gives with this address for this computer and
+        this stand-in beneath it for the routing table's answer."""
+        with mock.patch.object(server.S, "local_ip", local_ip), mock.patch.object(server, "home_subnet", home_subnet):
+            return REAL_HOME_SUBNET()
+
+    def test_the_home_range_is_the_one_this_computers_address_belongs_to(self):
+        self.assertEqual(self.home_subnet_read(PI, lambda ip: (ip, self.HOME)), (PI, self.HOME))
+
+    def test_the_home_range_is_not_known_while_this_computer_has_no_home_address(self):
+        # Asked anyway, the read would make up a range of 256 addresses around 127.0.0.1.
+        self.assertEqual([self.home_subnet_read(none, lambda ip: self.HOME) for none in ("", "127.0.0.1")], [None, None])
+
+    def test_a_fault_reading_the_home_range_leaves_it_not_known(self):
+        self.assertIsNone(self.home_subnet_read(PI, mock.Mock(side_effect=OSError("no routing table"))))
 
     def test_there_is_no_word_that_says_a_device_is_covered(self):
         words = {self.word(a, last, ago, fixed) for a in (0, 5) for last in (0, self.NOW - 99) for ago in (None, 5, 9000)
@@ -2094,6 +2305,16 @@ class TheMove(OlderHousehold):
 
     def test_failing_that_an_address_goes_to_the_hardware_address_the_last_scan_found_there(self):
         self.assertEqual(self.device_of(OLD_SPOT), ("hw", "hw:" + TV, 0))
+
+    def test_after_the_move_a_device_was_last_seen_when_the_older_version_last_saw_it_not_at_the_move(self):
+        # The move stamps every device it makes with the time of the move; that is no sighting.
+        tv, phone = server.S.hw_device[TV], server.S.hw_device[PHONE]
+        self.assertEqual((server.S.dev_confirmed.get(tv), server.S.dev_confirmed.get(phone)), (self.now - 60, self.now - 120))
+        self.assertGreater(server.S.dev_last[tv], self.now - 60)
+
+    def test_after_the_move_a_device_known_only_by_an_address_has_not_been_seen(self):
+        number = server.S.addr_only["192.168.1.99"]
+        self.assertEqual((server.S.dev_last[number] > 0, number in server.S.dev_confirmed), (True, False))
 
     def test_the_tv_at_two_addresses_becomes_one_device(self):
         self.assertEqual(self.device_of(OLD_SPOT)[:2], self.device_of(NEW_SPOT)[:2])

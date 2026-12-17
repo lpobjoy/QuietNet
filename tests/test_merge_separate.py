@@ -1306,6 +1306,43 @@ class WithoutALookStraightAfter(TwoDevices):
         self.assertEqual(server.S.addr_device[V6_A], new)
 
 
+class WhenAMergedOrSeparatedDeviceWasLastSeen(TwoDevices):
+    """When a look last confirmed a device on the network (S.dev_confirmed, sent to the page as
+    "seen") goes with the device through a merge and a separation, and is never the time an entry
+    was made. Every time is passed to the looks."""
+
+    def test_a_merged_device_was_last_seen_when_either_of_the_two_was(self):
+        self.look({AT_WIFI: fresh(WIFI)}, later=60)
+        server.merge_devices(self.cable, self.wifi)
+        self.assertEqual((server.S.dev_confirmed[self.cable], self.wifi in server.S.dev_confirmed), (self.now + 60, False))
+
+    def test_merging_in_a_device_no_look_has_confirmed_does_not_move_when_the_other_was_seen(self):
+        named = server.device_for_address(OTHER, make=True)     # an entry made just now, for an address nobody is at
+        server.merge_devices(self.cable, named)
+        self.assertEqual(server.S.dev_confirmed[self.cable], self.now)
+
+    def separated(self):
+        """Merge the two cards and separate the Wi-Fi one again with no look straight after (not
+        how the API does it). Returns the new device's number."""
+        _, preview = server.separate_preview(self.cable, WIFI)
+        error, new = server.separate_by_hand(self.cable, WIFI, "none", preview["marker"])
+        self.assertIsNone(error)
+        return new
+
+    def test_a_separated_hardware_address_was_last_seen_when_a_look_last_confirmed_it(self):
+        server.merge_devices(self.cable, self.wifi)
+        self.look({AT_WIFI: fresh(WIFI)}, later=60)
+        self.assertEqual(server.S.dev_confirmed[self.separated()], self.now + 60)
+
+    def test_a_separated_hardware_address_confirmed_only_when_first_found_has_no_time_until_the_next_look(self):
+        # What is saved for it can't tell that one look from the making of its entry.
+        server.merge_devices(self.cable, self.wifi)
+        new = self.separated()
+        self.assertNotIn(new, server.S.dev_confirmed)
+        self.look({AT_WIFI: fresh(WIFI)}, later=5)
+        self.assertEqual(server.S.dev_confirmed[new], self.now + 5)
+
+
 class TheDashboardPage(unittest.TestCase):
     """The page's parts for one card per device, the address list, pickers by name, Merge,
     Separate and the "Same device?" question. Reads the page's script only."""
