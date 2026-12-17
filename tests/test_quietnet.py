@@ -25,6 +25,58 @@ import enforcer  # noqa: E402
 
 KID, ADULT = "192.168.1.23", "192.168.1.40"
 KID_MAC = "aa:bb:cc:00:00:23"       # the hardware address the tests see at KID when it matters
+REAL_KNOCK = server.knock           # the knock itself: Base puts a stand-in at server.knock for every test
+
+
+class NotedSocket:
+    """One stand-in UDP socket made by NotedSockets: it sends nothing, and notes with its maker
+    what it was asked to send and whether it has been closed."""
+
+    def __init__(self, maker, made_with):
+        """Remember who made it and what kind of socket was asked for."""
+        self.maker, self.made_with, self.closed = maker, made_with, False
+
+    def __enter__(self):
+        """Used in a `with`, as the knock does."""
+        return self
+
+    def __exit__(self, *error):
+        """Leaving the `with` closes it, as a real socket's does."""
+        self.close()
+
+    def close(self):
+        """Note that it was closed."""
+        self.closed = True
+
+    def sendto(self, data, where):
+        """Note one packet, unless the test asked for a send to this address to fail."""
+        if self.maker.each:
+            self.maker.each()
+        if where[0] in self.maker.refuse:
+            raise OSError("No route to host")
+        self.maker.sent.append((data, where))
+
+
+class NotedSockets:
+    """Stands in for socket.socket while a knock is tried, so that nothing reaches the real
+    network: `made` are the sockets it handed out, `sent` every (data, (address, port)) they
+    were asked to send. `refuse` are addresses a send to which fails, `broken` means no socket
+    can be opened at all, and `each` is called before every send (to ask for a stop part way)."""
+
+    def __init__(self, refuse=(), broken=False, each=None):
+        """Remember what the test asked for; nothing made or sent yet."""
+        self.made, self.sent, self.refuse, self.broken, self.each = [], [], set(refuse), broken, each
+
+    def __call__(self, *made_with):
+        """Hand out a stand-in socket, or fail as a system with none left would."""
+        if self.broken:
+            raise OSError("Too many open files")
+        self.made.append(NotedSocket(self, made_with))
+        return self.made[-1]
+
+    def addresses(self):
+        """The addresses knocked on, in the order they were."""
+        return [where[0] for _, where in self.sent]
 
 
 def at(day, hhmm):
@@ -159,6 +211,20 @@ class Base(unittest.TestCase):
         nobody = mock.patch.object(server, "neighbours", return_value={})
         nobody.start()
         self.addCleanup(nobody.stop)
+        # And nothing is ever sent to the real home network: a round of looking for names, a scan
+        # and the look after a DHCP request each knock on addresses (server.knock). The tests of
+        # the knock itself use REAL_KNOCK with a stand-in socket. No address is waiting to be
+        # knocked on, no device has been, and no stop has been asked for.
+        self.knocks = []
+        silent = mock.patch.object(server, "knock", lambda addresses: self.knocks.append(list(addresses)) or 0)
+        silent.start()
+        self.addCleanup(silent.stop)
+        server.dhcp_knocks.clear()
+        self.addCleanup(server.dhcp_knocks.clear)
+        server.S.knocked = {}
+        running = mock.patch.object(server, "STOP_REQUEST", None)
+        running.start()
+        self.addCleanup(running.stop)
         server.v6_askers.clear()
         server.v6_wanted.clear()
         server.S.other_dns = {}

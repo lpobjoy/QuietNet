@@ -833,5 +833,244 @@ class NamedInTheLog(WithALog, Base, Setup):
         self.assertIn('(HTTPS): answered "no such name"', self.line(65, self.answer(0, code=3)))
 
 
+class KnockingOnQuietDevices(Base, Setup):
+    """The round of looking for names knocks once on the last address of a device QuietNet knows
+    whose entry has dropped out of the neighbour table (server.quiet_devices_to_knock), so that
+    one which is at home and never asks QuietNet anything is listed again. Each limit on that
+    knock is held here. The neighbour table is passed in and Base stands in for the knock itself
+    (`self.knocks`): nothing reaches a network."""
+
+    def setUp(self):
+        super().setUp()
+        self.start_clean()
+        home = mock.patch.object(server, "home_subnet", lambda ip: server.ipaddress.IPv4Network("192.168.1.0/24"))
+        home.start()
+        self.addCleanup(home.stop)
+        self.look({OLD: fresh(PHONE)})
+        drain()
+        self.phone = self.number(PHONE)
+
+    def due(self, table=None, later=300, steady=1000.0):
+        """The addresses the round would knock on, `later` seconds after the phone was last
+        confirmed, with this neighbour table (empty unless given) and this steady-clock time."""
+        return server.quiet_devices_to_knock(table or {}, now=self.now + later, steady=steady)
+
+    def test_a_known_device_that_has_dropped_out_of_the_table_is_knocked_on_at_its_last_address(self):
+        self.assertEqual(self.due({PI: PI_MAC, ROUTER: ROUTER_MAC}), [OLD])
+
+    def test_a_device_listed_in_the_table_is_not_knocked_on(self):
+        # The round's own questions reach it, and keep its entry alive.
+        self.assertEqual(self.due({OLD: PHONE}), [])
+
+    def test_a_device_listed_on_a_stale_entry_is_not_knocked_on(self):
+        self.assertEqual(self.due({OLD: stale(PHONE)}), [])
+
+    def test_a_device_listed_at_another_address_is_not_knocked_on_at_its_old_one(self):
+        self.assertEqual(self.due({NEW: PHONE}), [])
+
+    def test_an_address_somebody_else_is_listed_at_is_not_knocked_on(self):
+        self.assertEqual(self.due({OLD: TV}), [])
+
+    def test_only_the_address_it_was_most_recently_confirmed_at_is_knocked_on(self):
+        self.look({NEW: fresh(PHONE)}, later=60)
+        self.assertEqual(self.due(later=400), [NEW])
+
+    def test_an_address_outside_the_home_network_is_never_knocked_on(self):
+        with mock.patch.object(server, "home_subnet", lambda ip: server.ipaddress.IPv4Network("192.168.1.0/27")):
+            self.assertEqual(self.due(), [])
+
+    def test_one_of_this_computers_own_addresses_is_never_knocked_on(self):
+        server.S.own_addresses = {OLD}
+        self.assertEqual(self.due(), [])
+
+    def test_the_router_and_this_computer_are_never_knocked_on(self):
+        self.assertEqual(self.due({}), [OLD])
+
+    def test_a_device_known_only_by_an_address_is_never_knocked_on(self):
+        number = server.device_for_address(OTHER, make=True)
+        with mock.patch.dict(server.S.addr_use, {OTHER: [number, self.now, self.now, 0, self.now]}):
+            self.assertEqual(self.due(), [OLD])
+
+    def test_a_device_seen_since_at_an_ipv6_address_is_still_knocked_on_at_its_ipv4_one(self):
+        # A knock goes over IPv4 only: the newer IPv6 address must not stand in the way.
+        use = list(server.S.addr_use[OLD])
+        use[2] += 50
+        with mock.patch.dict(server.S.addr_use, {"fe80::1": use}):
+            self.assertEqual(self.due(), [OLD])
+
+    def test_a_device_known_only_at_an_ipv6_address_is_not_knocked_on(self):
+        with mock.patch.dict(server.S.addr_use, {"fe80::1": server.S.addr_use.pop(OLD)}):
+            self.assertEqual(self.due(), [])
+
+    def test_a_device_with_only_a_name_is_knocked_on(self):
+        server.set_device_name(self.phone, "Hall camera")
+        self.assertEqual(self.due(), [OLD])
+
+    def test_a_device_in_a_group_is_not_knocked_on(self):
+        server.set_device_group(self.phone, self.make_group("Children"))
+        self.assertEqual(self.due(), [])
+
+    def test_a_device_with_its_internet_switched_off_is_not_knocked_on(self):
+        server.set_internet_off("dev:%d" % self.phone, True)
+        self.assertEqual(self.due(), [])
+
+    def test_a_device_with_a_blocked_service_is_not_knocked_on(self):
+        server.set_service_block("dev:%d" % self.phone, "youtube", True)
+        self.assertEqual(self.due(), [])
+
+    def test_a_device_with_a_schedule_is_not_knocked_on(self):
+        self.schedule(scope="dev:%d" % self.phone)
+        self.assertEqual(self.due(), [])
+
+    def test_a_device_with_cut_live_connections_on_is_not_knocked_on(self):
+        server.set_live_cut(self.phone, True)
+        self.assertEqual(self.due(), [])
+
+    def test_a_newcomer_held_to_another_devices_rules_is_not_knocked_on(self):
+        with mock.patch.object(server.S, "provisional", {self.phone: 99}):
+            self.assertEqual(self.due(), [])
+
+    def test_a_device_whose_rules_a_newcomer_is_held_to_is_not_knocked_on(self):
+        with mock.patch.object(server.S, "provisional", {99: self.phone}):
+            self.assertEqual(self.due(), [])
+
+    def test_a_device_a_same_device_question_is_about_is_not_knocked_on(self):
+        for notice in ({"from_device": self.phone, "to_device": 99}, {"from_device": 99, "to_device": self.phone}):
+            with mock.patch.object(server.S, "device_notices", [notice]):
+                self.assertEqual(self.due(), [], notice)
+
+    def test_a_device_whose_rules_wait_for_the_owner_to_choose_is_not_knocked_on(self):
+        for conflict in ({"device": self.phone, "held": 99}, {"device": 99, "held": self.phone}):
+            with mock.patch.object(server.S, "rule_conflicts", [conflict]):
+                self.assertEqual(self.due(), [], conflict)
+
+    def test_a_device_holding_rules_set_aside_is_not_knocked_on(self):
+        with mock.patch.object(server.S, "set_aside", frozenset({self.phone})):
+            self.assertEqual(self.due(), [])
+
+    def test_a_number_behind_a_wifi_range_extender_is_never_knocked_on(self):
+        with mock.patch.object(server.S, "addr_only", {OLD: 77}), \
+                mock.patch.object(server.S, "behind_extender", {77: EXTENDER}):
+            self.assertEqual(self.due(), [])
+
+    def test_a_range_extenders_hardware_address_is_never_knocked_on(self):
+        with mock.patch.object(server.S, "shared_macs", {PHONE}):
+            self.assertEqual(self.due(), [])
+
+    def test_a_hardware_address_at_two_numbers_at_once_is_never_knocked_on(self):
+        with mock.patch.object(server.S, "hw_unsettled", {PHONE}):
+            self.assertEqual(self.due(), [])
+
+    def many(self, count):
+        """This many more devices, each confirmed a second after the one before and then gone.
+        Returns their addresses, the first seen first."""
+        table = {"192.168.1.%d" % (100 + i): fresh("00:11:22:33:55:%02x" % i) for i in range(count)}
+        for i, address in enumerate(sorted(table, key=lambda a: int(a.split(".")[3]))):
+            self.look({address: table[address]}, later=10 + i)
+        return sorted(table, key=lambda a: int(a.split(".")[3]))
+
+    def test_no_more_than_sixteen_devices_are_knocked_on_in_one_round(self):
+        self.many(20)
+        self.assertEqual((server.KNOCKS_A_ROUND, len(self.due())), (16, 16))
+
+    def test_the_devices_seen_most_recently_are_knocked_on_first(self):
+        addresses = self.many(20)
+        self.assertEqual(self.due(), list(reversed(addresses))[:16])
+
+    def test_a_device_left_out_of_a_full_round_is_knocked_on_in_the_next(self):
+        addresses = self.many(20)
+        self.due(later=300, steady=1000.0)
+        self.assertEqual(self.due(later=301, steady=1001.0), list(reversed(addresses[:4])) + [OLD])
+
+    def test_a_device_is_not_knocked_on_again_until_a_tenth_of_its_absence_has_passed(self):
+        self.assertEqual(server.KNOCK_SHARE, 10)
+        self.assertEqual(self.due(later=300, steady=1000.0), [OLD])
+        self.assertEqual(self.due(later=329, steady=1029.0), [])        # gone 329 seconds: 32.9 to wait
+        self.assertEqual(self.due(later=334, steady=1034.0), [OLD])
+
+    def test_the_longer_a_device_has_been_gone_the_less_often_it_is_knocked_on(self):
+        hours = 10 * 3600
+        self.assertEqual(self.due(later=hours, steady=1000.0), [OLD])
+        self.assertEqual(self.due(later=hours + 3000, steady=4000.0), [])     # gone 39,000 seconds: 3,900 to wait
+        self.assertEqual(self.due(later=hours + 4100, steady=5100.0), [OLD])  # gone 40,100 seconds: 4,010 to wait
+
+    def test_the_wait_between_knocks_goes_by_the_steady_clock_not_the_time_of_day(self):
+        # A Pi's clock jumps when it first hears the time: that must not bring every knock forward.
+        self.due(later=300, steady=1000.0)
+        self.assertEqual(self.due(later=300 + 86400, steady=1001.0), [])
+
+    def test_a_device_gone_longer_than_history_is_kept_is_not_knocked_on(self):
+        self.assertEqual(server.KNOCK_GIVE_UP, server.KEEP_DAYS * 86400)
+        self.assertEqual(self.due(later=server.KNOCK_GIVE_UP - 5), [OLD])
+        server.S.knocked = {}
+        self.assertEqual(self.due(later=server.KNOCK_GIVE_UP + 5), [])
+
+    def test_a_device_knocked_on_is_noted_and_one_passed_over_is_not(self):
+        server.set_internet_off("dev:%d" % self.phone, True)
+        self.due(steady=1000.0)
+        self.assertEqual(server.S.knocked, {})
+        server.set_internet_off("dev:%d" % self.phone, False)
+        self.due(steady=1000.0)
+        self.assertEqual(server.S.knocked, {self.phone: 1000.0})
+
+    def test_what_is_noted_about_a_device_since_forgotten_is_dropped(self):
+        server.S.knocked = {987654: 5.0}
+        self.due()
+        self.assertEqual(sorted(server.S.knocked), [self.phone])
+
+    def test_nobody_is_knocked_on_before_the_device_tables_are_in_use(self):
+        with mock.patch.object(server.S, "devices_ready", False):
+            self.assertEqual(self.due(), [])
+
+    def test_nobody_is_chosen_once_a_stop_has_been_asked_for(self):
+        with mock.patch.object(server, "STOP_REQUEST", mock.Mock(asked=True)):
+            self.assertEqual(self.due(), [])
+        self.assertEqual(server.S.knocked, {})
+
+    def test_choosing_whom_to_knock_on_confirms_nobody(self):
+        # Only a look that finds the device's hardware address on a fresh entry does that.
+        before = (dict(server.S.dev_last), dict(server.S.device_kind), dict(server.S.addr_device))
+        self.due()
+        self.assertEqual((dict(server.S.dev_last), dict(server.S.device_kind), dict(server.S.addr_device)), before)
+
+    def test_choosing_whom_to_knock_on_reads_no_database(self):
+        with mock.patch.object(server, "db", None), mock.patch.object(server, "sql", mock.Mock(side_effect=AssertionError)), \
+                mock.patch.object(server, "read_sql", mock.Mock(side_effect=AssertionError)):
+            self.assertEqual(self.due(), [OLD])
+
+    # ----- the round itself
+
+    def round(self, table, **stand_ins):
+        """One round of looking for names with this neighbour table; returns what happened, in
+        order: ("knock", addresses) and ("ask", the devices asked about)."""
+        order = []
+        stand_ins.setdefault("knock", lambda addresses: order.append(("knock", list(addresses))))
+        with mock.patch.object(server, "neighbours", lambda: dict(table)), \
+                mock.patch.object(server, "home_connections", lambda: []), \
+                mock.patch.object(server, "say", lambda *a, **k: order.append(("said", a[0]))), \
+                mock.patch.object(server.NAMER, "round", lambda devices: order.append(("ask", dict(devices))) or {}), \
+                mock.patch.object(server.S, "hints", {}), mock.patch.multiple(server, **stand_ins):
+            server.look_for_names()
+        return order
+
+    def test_a_round_knocks_on_the_quiet_devices_before_it_asks_for_names(self):
+        self.assertEqual(self.round({NEW: TV}), [("knock", [OLD]), ("ask", {NEW: TV})])
+
+    def test_a_round_does_not_knock_on_a_device_it_is_about_to_ask(self):
+        self.assertEqual(self.round({OLD: PHONE}), [("knock", []), ("ask", {OLD: PHONE})])
+
+    def test_a_fault_in_the_knock_is_said_and_does_not_stop_the_names_being_looked_for(self):
+        order = self.round({NEW: TV}, knock=mock.Mock(side_effect=OSError("network is down")))
+        self.assertEqual(order, [("said", "Could not knock on the devices that have gone quiet:"), ("ask", {NEW: TV})])
+
+    def test_a_fault_choosing_whom_to_knock_on_does_not_stop_the_names_being_looked_for(self):
+        order = self.round({NEW: TV}, quiet_devices_to_knock=mock.Mock(side_effect=ValueError("bad row")))
+        self.assertEqual(order[-1], ("ask", {NEW: TV}))
+
+    def test_the_round_starts_no_thread_for_its_knocks(self):
+        with mock.patch.object(server.threading, "Thread", mock.Mock(side_effect=AssertionError("a new thread"))):
+            self.assertEqual(self.round({NEW: TV})[0], ("knock", [OLD]))
+
+
 if __name__ == "__main__":
     unittest.main()

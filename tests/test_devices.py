@@ -1370,6 +1370,7 @@ class DeviceList(Api):
     def test_a_device_whose_name_was_cleared_is_not_listed_for_that_alone(self):
         tv = self.left_and_replaced()
         server.sql("DELETE FROM queries", commit=True)
+        server.S.dev_last[tv] = self.now - 2 * 86400        # and it is days since it was on the network
         self.ok("/api/device-name", {"device": tv, "name": "Old telly"})
         self.assertIn(tv, [d["id"] for d in self.devices(everything=True)])
         self.ok("/api/device-name", {"device": tv, "name": ""})
@@ -1625,6 +1626,197 @@ class DeviceList(Api):
     def test_the_status_says_the_device_tables_are_ready(self):
         self.assertEqual(self.get("/api/status")[1]["devices"],
                          {"state": "ready", "notice": "", "filling": False, "report": [], "conflicts": [], "old_rules": 0})
+
+    # ----- who is asking QuietNet: "seen" and "coverage"
+
+    def cards(self, later=0, everything=False):
+        """The list as it would be `later` seconds from now, by each device's number (or by its
+        address for one listed on its own). The time is passed in: nothing here waits."""
+        return {d["id"] if d["id"] is not None else d["ip"]: d
+                for d in server.api_devices(everything, now=self.now + later)}
+
+    def asked(self, number, days_ago):
+        """Put a lookup by this device in the history, this many days back."""
+        server.sql("INSERT INTO queries(ts,client,domain,blocked,device) VALUES(?,?,?,0,?)",
+                   (self.now - days_ago * 86400, OLD_SPOT, "old.example.com", number), commit=True)
+
+    def test_the_list_sent_to_the_page_carries_both_new_fields(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        d = self.devices()[0]
+        self.assertEqual(d["coverage"], "using")
+        self.assertAlmostEqual(d["seen"], self.now, delta=2)
+
+    def test_an_entry_says_when_the_device_was_last_confirmed_on_the_network(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        self.look({OLD_SPOT: fresh(TV)}, ago=120)
+        self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 120)
+
+    def test_when_a_device_was_last_confirmed_is_read_from_memory(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        server.S.dev_last[server.S.hw_device[TV]] = self.now - 77.5
+        self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 77.5)
+
+    def test_a_stale_entry_does_not_count_as_a_confirmation(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=900)
+        self.look({OLD_SPOT: stale(TV)}, ago=60)
+        self.assertEqual(self.cards()[server.S.hw_device[TV]]["seen"], self.now - 900)
+
+    def test_a_device_on_the_network_that_never_asked_anything_gets_a_card_that_says_so(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        d = self.cards()[server.S.hw_device[TV]]
+        self.assertEqual((d["ip"], d["mac"], d["n"], d["last"], d["coverage"]), (OLD_SPOT, TV, 0, 0, "never"))
+
+    def test_a_silent_device_keeps_its_card_for_a_day_after_it_was_last_on_the_network(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        self.assertIn(server.S.hw_device[TV], self.cards(later=server.ADDRESS_RECENT - 5))
+        self.assertNotIn(server.S.hw_device[TV], self.cards(later=server.ADDRESS_RECENT + 5))
+
+    def test_the_router_gets_no_card_just_for_being_on_the_network(self):
+        self.look({ROUTER: fresh(ROUTER_MAC)})
+        self.assertEqual(self.cards(), {})
+
+    def test_a_device_that_asked_today_is_using_quietnet(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        self.assertEqual(self.cards()[server.S.hw_device[TV]]["coverage"], "using")
+
+    def test_a_device_that_asked_today_is_still_using_quietnet_after_it_has_gone_out(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        self.lookup(OLD_SPOT)
+        self.assertEqual(self.cards(later=3600)[server.S.hw_device[TV]]["coverage"], "using")
+
+    def test_a_device_on_the_network_that_last_asked_days_ago_has_stopped(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        tv = server.S.hw_device[TV]
+        self.asked(tv, days_ago=3)
+        d = self.cards()[tv]
+        self.assertEqual((d["coverage"], d["n"], d["last"]), ("stopped", 0, self.now - 3 * 86400))
+
+    def test_a_device_that_last_asked_days_ago_and_is_not_on_the_network_is_away(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        tv = server.S.hw_device[TV]
+        self.asked(tv, days_ago=3)
+        self.assertEqual(self.cards(later=server.ON_NETWORK_WINDOW + 1)[tv]["coverage"], "away")
+
+    def test_a_silent_device_reads_as_on_the_network_for_ten_minutes_after_a_look_confirmed_it(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        tv = server.S.hw_device[TV]
+        self.assertEqual([self.cards(later=later)[tv]["coverage"] for later in (0, 30, 150, 599, 600, 3600)],
+                         ["never", "never", "never", "never", "away", "away"])
+
+    def test_the_word_does_not_follow_an_entry_going_stale_between_two_rounds(self):
+        # Known issue 99: a silent device's entry is fresh for about half a minute in every two.
+        self.look({OLD_SPOT: fresh(TV)}, ago=90)
+        self.look({OLD_SPOT: stale(TV)}, ago=5)
+        d = self.cards()[server.S.hw_device[TV]]
+        self.assertEqual(d["coverage"], "never")
+
+    def test_this_computer_is_never_counted_and_has_no_last_seen_time(self):
+        self.lookup(PI)
+        d = [d for d in self.cards().values() if d["this_computer"]][0]
+        self.assertEqual((d["kind"], d["coverage"], d["seen"]), ("pi", "not_counted", None))
+
+    def test_the_router_is_never_counted_whether_or_not_it_asks(self):
+        self.look({ROUTER: fresh(ROUTER_MAC)})
+        self.lookup(ROUTER)
+        d = [d for d in self.cards().values() if d["kind"] == "hub"][0]
+        self.assertEqual(d["coverage"], "not_counted")
+        self.assertEqual([d["coverage"] for d in self.cards(later=3 * 86400).values() if d["kind"] == "hub"], ["not_counted"])
+
+    def test_an_address_listed_on_its_own_is_using_while_lookups_arrive_and_has_no_last_seen_time(self):
+        self.lookup(OTHER)
+        d = self.cards()[OTHER]
+        self.assertEqual((d["id"], d["coverage"], d["seen"]), (None, "using", None))
+
+    def test_an_address_listed_on_its_own_that_last_asked_days_ago_is_away(self):
+        server.sql("INSERT INTO queries(ts,client,domain,blocked) VALUES(?,?,?,0)",
+                   (self.now - 3 * 86400, OTHER, "old.example.com"), commit=True)
+        self.assertEqual(self.cards()[OTHER]["coverage"], "away")
+
+    def test_a_device_whose_number_has_gone_to_another_is_not_on_the_network(self):
+        self.look({OLD_SPOT: fresh(TV)}, ago=60)
+        self.look({OLD_SPOT: fresh(PHONE)})
+        d = self.cards(everything=True)[server.S.hw_device[TV]]
+        self.assertEqual((d["ip"], d["coverage"], d["seen"]), ("", "away", self.now - 60))
+
+    def test_before_the_device_tables_are_in_use_no_card_carries_a_word(self):
+        self.lookup(OTHER)
+        with mock.patch.object(server.S, "devices_ready", False):
+            listed = server.api_devices()
+        self.assertEqual([(d["ip"], d["coverage"], d["seen"]) for d in listed], [(OTHER, "", None)])
+
+    def test_working_out_the_words_asks_the_database_nothing_more(self):
+        # The three small questions about the history and the scan's rows, as before.
+        self.look({OLD_SPOT: fresh(TV), NEW_SPOT: fresh(PHONE)})
+        self.lookup(OLD_SPOT)
+        with mock.patch.object(server, "read_sql", wraps=server.read_sql) as history, \
+                mock.patch.object(server, "sql", wraps=server.sql) as other:
+            self.cards()
+        self.assertEqual((history.call_count, [call.args[0] for call in other.call_args_list]),
+                         (3, ["SELECT ip, mac, host, ts FROM seen"]))
+
+    def test_working_out_the_words_stores_nothing(self):
+        self.look({OLD_SPOT: fresh(TV), NEW_SPOT: fresh(PHONE)})
+        self.lookup(OLD_SPOT)
+        before = (server.db.total_changes, dict(server.S.dev_last), dict(server.S.device_seen))
+        self.cards(later=700)
+        self.assertEqual((server.db.total_changes, dict(server.S.dev_last), dict(server.S.device_seen)), before)
+
+    def test_a_lookup_is_answered_without_working_out_any_word_or_knocking(self):
+        self.look({OLD_SPOT: fresh(TV)})
+        never = mock.Mock(side_effect=AssertionError("on the lookup path"))
+        with mock.patch.multiple(server, coverage_word=never, on_network=never, knock=never, may_knock=never,
+                                 quiet_devices_to_knock=never, stop_asked=never):
+            self.lookup(OLD_SPOT)
+            self.assertFalse(server.decision("www.bbc.co.uk", OLD_SPOT)[0])
+
+
+class WhoIsOnTheNetwork(unittest.TestCase):
+    """The two small rules behind a card's word (server.on_network, server.coverage_word). Both
+    read only what they are given, so every time here is passed in."""
+
+    NOW = 1800000000.0
+
+    def word(self, asked_today=0, last_asked=0, seen_ago=None, fixed=False):
+        """The word for a device last confirmed `seen_ago` seconds back (None: never)."""
+        seen = None if seen_ago is None else self.NOW - seen_ago
+        return server.coverage_word(fixed, asked_today, last_asked, seen, self.NOW)
+
+    def test_a_device_counts_as_on_the_network_for_ten_minutes_after_it_was_confirmed(self):
+        self.assertEqual(server.ON_NETWORK_WINDOW, 600)
+        self.assertEqual([server.on_network(self.NOW - ago, self.NOW) for ago in (0, 1, 120, 599, 600, 601, 86400)],
+                         [True, True, True, True, False, False, False])
+
+    def test_the_window_outlasts_four_rounds_of_looking_for_names(self):
+        # A silent device is confirmed only just after a round: one missed round must not flip its card.
+        self.assertGreaterEqual(server.ON_NETWORK_WINDOW, 4 * (120 + server.names.ROUND_SECONDS))
+
+    def test_a_device_never_confirmed_is_not_on_the_network(self):
+        self.assertEqual([server.on_network(seen, self.NOW) for seen in (None, 0, 0.0)], [False, False, False])
+
+    def test_a_device_that_asked_in_the_last_day_is_using_whether_or_not_it_is_here(self):
+        self.assertEqual([self.word(asked_today=3, last_asked=self.NOW - 60, seen_ago=ago) for ago in (5, 7200, None)],
+                         ["using", "using", "using"])
+
+    def test_a_device_here_that_asked_before_but_not_today_has_stopped(self):
+        self.assertEqual(self.word(last_asked=self.NOW - 3 * 86400, seen_ago=30), "stopped")
+
+    def test_a_device_here_with_nothing_in_the_history_never_asked(self):
+        self.assertEqual(self.word(seen_ago=30), "never")
+
+    def test_a_device_not_here_is_away_whether_or_not_it_ever_asked(self):
+        self.assertEqual([self.word(last_asked=last, seen_ago=ago) for last in (0, self.NOW - 3 * 86400) for ago in (600, 86400, None)],
+                         ["away"] * 6)
+
+    def test_this_computer_and_the_router_are_not_counted_whatever_they_do(self):
+        self.assertEqual([self.word(fixed=True), self.word(fixed=True, asked_today=9, last_asked=self.NOW, seen_ago=1),
+                          self.word(fixed=True, seen_ago=1)], ["not_counted"] * 3)
+
+    def test_there_is_no_word_that_says_a_device_is_covered(self):
+        words = {self.word(a, last, ago, fixed) for a in (0, 5) for last in (0, self.NOW - 99) for ago in (None, 5, 9000)
+                 for fixed in (False, True)}
+        self.assertEqual(words, {"using", "stopped", "never", "away", "not_counted"})
 
 
 class TheDashboardPage(unittest.TestCase):

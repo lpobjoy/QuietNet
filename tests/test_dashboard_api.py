@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, not_in_force_now, query, server
+from test_quietnet import REAL_KNOCK, NotedSockets
 
 
 class Api(Base):
@@ -1621,6 +1622,99 @@ class Scanning(Api):
         server.S.scan_state = "idle"
         scan = self.get("/api/status")[1]["scan"]
         self.assertEqual((scan["network"], scan["addresses"], scan["capped"]), ("192.168.4.0/22", 1022, False))
+
+    def test_a_scan_knocks_on_every_address_of_the_home_network_twice(self):
+        self.scan()
+        every = [str(ip) for ip in self.subnet.hosts()]
+        self.assertEqual(self.knocks, [every, every])
+
+    def test_a_scan_sends_its_knocks_with_the_one_knock_every_job_uses(self):
+        # The scan's own sending loop is gone: what it puts on the network is what knock() sends.
+        self.subnet = server.ipaddress.IPv4Network("192.168.4.0/30")
+        sockets = NotedSockets()
+        with mock.patch.object(server, "knock", REAL_KNOCK), mock.patch.object(server.socket, "socket", sockets), \
+                mock.patch.object(server.time, "sleep", lambda s: None):
+            server.scan_network()
+        self.assertEqual(sockets.sent, [(b"\0", (ip, 9)) for ip in ("192.168.4.1", "192.168.4.2")] * 2)
+        self.assertTrue(all(sock.closed for sock in sockets.made))
+
+
+class TheKnock(unittest.TestCase):
+    """The one small packet that makes this computer ask the home network who has an address
+    (server.knock), with a stand-in for the socket: nothing here reaches a network."""
+
+    def setUp(self):
+        """No stop has been asked for, unless the test asks for one."""
+        running = mock.patch.object(server, "STOP_REQUEST", None)
+        running.start()
+        self.addCleanup(running.stop)
+
+    def knock(self, addresses, **how):
+        """Knock on these addresses with a stand-in socket; returns (how many it says it sent,
+        the stand-in, which has what was sent)."""
+        sockets = NotedSockets(**how)
+        with mock.patch.object(server.socket, "socket", sockets):
+            return REAL_KNOCK(addresses), sockets
+
+    def stop_request(self, asked):
+        """A stand-in for the StopRequest the program runs under."""
+        return mock.Mock(asked=asked)
+
+    def test_a_knock_is_one_byte_to_the_discard_port_of_each_address(self):
+        _, sockets = self.knock(["192.168.1.20", "192.168.1.21"])
+        self.assertEqual(sockets.sent, [(b"\0", ("192.168.1.20", 9)), (b"\0", ("192.168.1.21", 9))])
+
+    def test_a_knock_is_sent_over_udp_on_ipv4(self):
+        _, sockets = self.knock(["192.168.1.20"])
+        self.assertEqual([sock.made_with for sock in sockets.made], [(server.socket.AF_INET, server.socket.SOCK_DGRAM)])
+
+    def test_it_says_how_many_packets_were_sent(self):
+        self.assertEqual(self.knock(["192.168.1.20", "192.168.1.21", "192.168.1.22"])[0], 3)
+
+    def test_the_socket_is_closed_once_the_knocks_are_sent(self):
+        _, sockets = self.knock(["192.168.1.20"])
+        self.assertEqual([sock.closed for sock in sockets.made], [True])
+
+    def test_a_send_that_fails_is_swallowed_and_the_rest_are_still_sent(self):
+        sent, sockets = self.knock(["192.168.1.20", "192.168.1.21", "192.168.1.22"], refuse=["192.168.1.21"])
+        self.assertEqual((sent, sockets.addresses()), (2, ["192.168.1.20", "192.168.1.22"]))
+
+    def test_the_socket_is_closed_when_every_send_fails(self):
+        sent, sockets = self.knock(["192.168.1.20"], refuse=["192.168.1.20"])
+        self.assertEqual((sent, [sock.closed for sock in sockets.made]), (0, [True]))
+
+    def test_a_socket_that_cannot_be_opened_is_swallowed(self):
+        self.assertEqual(self.knock(["192.168.1.20"], broken=True)[0], 0)
+
+    def test_no_socket_is_opened_when_there_is_nobody_to_knock_on(self):
+        sent, sockets = self.knock([])
+        self.assertEqual((sent, sockets.made), (0, []))
+
+    def test_before_the_program_is_run_no_stop_has_been_asked_for(self):
+        self.assertFalse(server.stop_asked())
+
+    def test_a_stop_is_asked_for_once_the_stop_request_says_so(self):
+        with mock.patch.object(server, "STOP_REQUEST", self.stop_request(False)):
+            self.assertFalse(server.stop_asked())
+        with mock.patch.object(server, "STOP_REQUEST", self.stop_request(True)):
+            self.assertTrue(server.stop_asked())
+
+    def test_nothing_is_sent_once_a_stop_has_been_asked_for(self):
+        with mock.patch.object(server, "STOP_REQUEST", self.stop_request(True)):
+            sent, sockets = self.knock(["192.168.1.20", "192.168.1.21"])
+        self.assertEqual((sent, sockets.sent, sockets.made), (0, [], []))
+
+    def test_a_stop_asked_for_part_way_through_ends_the_knocks_there(self):
+        stop = self.stop_request(False)
+
+        def ask_after_the_second():
+            """Ask for the stop as the second packet goes."""
+            stop.asked = len(sockets.sent) >= 1
+        sockets = NotedSockets(each=ask_after_the_second)
+        with mock.patch.object(server, "STOP_REQUEST", stop), mock.patch.object(server.socket, "socket", sockets):
+            sent = REAL_KNOCK(["192.168.1.20", "192.168.1.21", "192.168.1.22", "192.168.1.23"])
+        self.assertEqual((sent, sockets.addresses()), (2, ["192.168.1.20", "192.168.1.21"]))
+        self.assertTrue(sockets.made[0].closed)
 
 
 class EnforceAndCloud(Api):
