@@ -1536,7 +1536,8 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn("if(mine) return pickerLabel(mine);", text[by_number:])
         self.assertLess(by_number, text.index("S.devices.find(v => v.ip === scope.slice(7))"))
         self.assertIn("${esc(scopeText(x))}", self.part("viewSchedules"))
-        self.assertEqual(self.script.count("scopeText("), 2)            # the function and its one caller
+        self.assertIn("const words = scopeText(x);", self.part("forWhom"))
+        self.assertEqual(self.script.count("scopeText("), 3)            # the function, the list, and forWhom() for the home notice
 
     def test_the_group_page_lists_devices_by_name_and_names_them_by_card(self):
         self.assertIn("function groupMembers(g){ return byName(S.devices.filter(d => d.group === g.id)); }", self.page)

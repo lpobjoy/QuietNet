@@ -299,6 +299,16 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 
 .sched{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;background:var(--surface-2);border-radius:var(--r-md);padding:10px 12px;margin:8px 0}
 .sched b{font-weight:600}
+/* A schedule's time off for tonight: its buttons, how long it takes to reach a device, and what the last press did. */
+.ease{flex:1 1 100%;min-width:0}
+.ease-btns{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0 0}
+.ease .meta{margin:6px 0 0}
+.ease-said{overflow-wrap:anywhere}
+.ease-said:empty{display:none}
+.ease-reach{margin:8px 0 0}
+.bedtime .sched>.grow{margin:0}
+.bedtime .sched:first-child{margin-top:0}
+.bedtime .sched:last-child{margin-bottom:0}
 
 .list{list-style:none;margin:0;padding:0}
 .item{padding:var(--pad-row);border-top:1px solid var(--line-2)}
@@ -669,11 +679,11 @@ details li{margin:4px 0}
 /* Safari before 14.1 ignores 'gap' on flex rows. The script adds 'nogap' to the page when the
    browser cannot do it, and these margins space the rows out instead. */
 .nogap .top>*,.nogap .logo>*,.nogap .tabs>*,.nogap .notice.flex>*,.nogap .row>*,.nogap .controls>*,.nogap .pagehead>*,
-.nogap .item .top>*,.nogap .item-actions>*,.nogap label.check>*,.nogap .daychips>*,.nogap .chips>*,.nogap .theme-opt>*,.nogap .sched>*,.nogap .house-acts>*{margin-right:10px}
+.nogap .item .top>*,.nogap .item-actions>*,.nogap label.check>*,.nogap .daychips>*,.nogap .chips>*,.nogap .theme-opt>*,.nogap .sched>*,.nogap .house-acts>*,.nogap .ease-btns>*{margin-right:10px}
 .nogap .top>:last-child,.nogap .logo>:last-child,.nogap .tabs>:last-child,.nogap .notice.flex>:last-child,.nogap .row>:last-child,
 .nogap .controls>:last-child,.nogap .pagehead>:last-child,.nogap .item .top>:last-child,.nogap .item-actions>:last-child,
-.nogap label.check>:last-child,.nogap .daychips>:last-child,.nogap .chips>:last-child,.nogap .theme-opt>:last-child,.nogap .sched>:last-child,.nogap .house-acts>:last-child{margin-right:0}
-.nogap .row>*,.nogap .controls>*,.nogap .daychips>*,.nogap .notice.flex>*,.nogap .chips>*,.nogap .item-actions>*,.nogap .house-acts>*{margin-top:3px;margin-bottom:3px}
+.nogap label.check>:last-child,.nogap .daychips>:last-child,.nogap .chips>:last-child,.nogap .theme-opt>:last-child,.nogap .sched>:last-child,.nogap .house-acts>:last-child,.nogap .ease-btns>:last-child{margin-right:0}
+.nogap .row>*,.nogap .controls>*,.nogap .daychips>*,.nogap .notice.flex>*,.nogap .chips>*,.nogap .item-actions>*,.nogap .house-acts>*,.nogap .ease-btns>*{margin-top:3px;margin-bottom:3px}
 .nogap .btn>.ico,.nogap .tab>.ico{margin-right:8px}
 </style>
 </head>
@@ -770,6 +780,7 @@ const S = {tab:'home', device:null, hours:24, filter:'all', search:'', sort:'n',
            fixed:null, fixedWant:'', fixedError:'', naming:false,
            blockedOpen:false, blockedMinutes:10, blocked:null, blockedState:'asking', blockedWhy:'',
            blockedAt:0, blockedGot:0, blockedSeq:0, blockedSeen:0, blockedGotSeq:0, blockedSkew:0,
+           easeSaid:null, easeBusy:'',
            homeSearch:'', homeOnly:new Set()};
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1133,18 +1144,19 @@ function controls(scope, what){
     <div class="grow"><h2>Internet for ${what} is ${isOff ? 'OFF' : 'on'}</h2>
     <p class="meta">${c.off_from && !c.off ? 'Switched off ' + esc(c.off_from) + '.' : (c.off ? 'Switch back on to let ' + what + ' use the internet again.' : 'Switch this off to stop ' + what + ' reaching anything at all.')}</p></div>
     <label class="switch"><input type="checkbox" id="netSwitch" data-scope="${esc(scope)}" ${c.off ? '' : 'checked'} aria-label="Internet for ${what}"><span></span></label></div>`;
-  const scheds = S.schedules.filter(x => forScope(x, scope)).map(x => `<div class="sched">
+  const mine = S.schedules.filter(x => forScope(x, scope));
+  const scheds = mine.map(x => `<div class="sched">
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
-    <div class="grow"><b>${esc(x.name)}</b>${x.active ? '<span class="badge danger">On right now</span>' : ''}${x.enabled ? '' : '<span class="badge">Not in use</span>'}
+    <div class="grow"><b>${esc(x.name)}</b>${schedBadges(x)}
       <div class="meta">${esc(daysText(x.days))}, <span class="mono">${esc(x.start)}</span> to <span class="mono">${esc(x.end)}</span>${x.start > x.end ? ' next morning' : ''} · ${esc(whatText(x))}</div></div>
-    <button class="btn" data-act="schededit" data-id="${esc(x.id)}">Change</button></div>`).join('');
+    <button class="btn" data-act="schededit" data-id="${esc(x.id)}">Change</button>${easeControls(x, 'rules')}</div>`).join('');
   return `<section class="card rules" aria-label="Rules for ${what}">${net}
     <div class="part svcs${S.svcOpen ? ' open' : ''}">
       <div class="row"><div class="grow"><h2>Block apps and services for ${what}</h2>
         <p class="meta">${blocked.length ? 'Blocked:' : 'Nothing blocked.'}</p></div>
         <button class="btn" data-act="svctoggle">${S.svcOpen ? 'Done' : 'Choose services'}</button></div>
       ${blocked.length ? `<ul class="chips">${blocked.map(tag).join('')}</ul>` : ''}${grid}</div>
-    <div class="part sched-part"><h2>Schedules</h2>${scheds}
+    <div class="part sched-part"><h2>Schedules</h2>${scheds}${easeReach(mine)}
       <p class="meta">Want this to happen automatically, like at bedtime?
         <button class="btn link" data-act="schednew" data-scope="${esc(scope)}">Set a schedule</button></p></div>
     <p class="part foot meta">Blocks, schedules and the kill switch take a couple of minutes to bite.</p></section>`;
@@ -1550,6 +1562,7 @@ function homeTop(){
   const pct = today.total ? Math.round(100 * today.blocked / today.total) : 0;
   const scanning = st.scan && st.scan.state === 'scanning';
   return `
+  ${bedtimeNotice()}
   ${v6Warning(true)}
   ${v6NeighbourNotice()}
   ${firewallNotice()}
@@ -2574,9 +2587,9 @@ function viewSchedules(){
   const rows = S.schedules.map(x => `<div class="item"><div class="top">
     <label class="switch"><input type="checkbox" class="schedOn" data-id="${esc(x.id)}" ${x.enabled ? 'checked' : ''} aria-label="Use the ${esc(x.name)} schedule"><span></span></label>
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
-    <div class="info"><h2 class="title">${esc(x.name)}</h2>${x.active ? '<span class="badge danger">On right now</span>' : ''}${x.enabled ? '' : '<span class="badge">Not in use</span>'}
+    <div class="info"><h2 class="title">${esc(x.name)}</h2>${schedBadges(x)}
       <div>${esc(scopeText(x))} · ${esc(daysText(x.days))}, <span class="mono">${esc(x.start)}</span> to <span class="mono">${esc(x.end)}</span>${x.start > x.end ? ' next morning' : ''}</div>
-      <div class="meta">${esc(whatText(x))}</div></div>
+      <div class="meta">${esc(whatText(x))}</div>${easeControls(x, 'list')}</div>
     <div class="item-actions"><button class="btn" data-act="schededit" data-id="${esc(x.id)}">Change</button>
     <button class="btn link danger-text" data-act="scheddelete" data-id="${esc(x.id)}">Delete</button></div></div></div>`).join('');
   return `<div class="row section-head"><div class="grow"><h2>Schedules</h2>
@@ -2584,7 +2597,7 @@ function viewSchedules(){
       Times go by this computer's clock (it's ${esc((S.status || {}).clock || '')} now).</p></div>
     <button class="btn primary" data-act="schednew" data-preset="bedtime">Add a bedtime</button>
     <button class="btn" data-act="schednew">New schedule</button></div>
-    ${rows ? `<div class="card flush list schedules">${rows}</div>` : '<div class="card empty">No schedules yet. "Add a bedtime" is a good place to start.</div>'}`;
+    ${rows ? `<div class="card flush list schedules">${rows}</div>${easeReach(S.schedules)}` : '<div class="card empty">No schedules yet. "Add a bedtime" is a good place to start.</div>'}`;
 }
 function scheduleForm(){
   const e = S.edit;
@@ -2620,6 +2633,115 @@ function scheduleForm(){
 }
 function overnightHint(e){
   return e.start && e.end && e.start > e.end ? `This runs overnight: from ${esc(e.start)} until ${esc(e.end)} the next morning.` : '';
+}
+
+/* ---------- Easing a schedule for tonight: "15 more minutes", "Not tonight", "Back on now" ----------
+   For the film with ten minutes left, and the sleepover. The Pi decides everything here and the
+   page only shows it: whether a schedule is in force (x.active, worked out by the same test the
+   rules go by, so an eased schedule is never "On right now"), its time off (x.eased: when it ends,
+   already in words by the Pi's clock, never the browser's, which may be in another time zone or
+   wrong) and what may be offered now (x.offer: 'now' while it is in force, 'later' while its
+   window opens later today, '' otherwise). An older Pi sends neither field, and nothing is offered.
+
+   The buttons are on each schedule's row (Schedules), on each schedule line beside a device's,
+   a group's or the whole house's rules (controls()), and in a notice at the top of the home page
+   while any schedule is in force or eased (bedtimeNotice(), in the top part, homeTop(), never the
+   frame), so that a parent on a phone is one press from it. Each set of buttons is known by a
+   key, its place and the schedule's number ('home-3', 'list-3', 'rules-3'). What a press did is
+   said in the line under them (S.easeSaid), set as text after the page is drawn
+   (fillEaseSaid()), so that it is read out as it arrives and does not count as a change of the
+   page's text. A failure is said there too, without a pop-up, and the keyboard is put back where
+   it was (easeRefocus()). */
+
+// How long a press takes to reach a device, from the Pi's own numbers: a device keeps a blocked
+// answer for 60 seconds (blocked_reply() in server.py) and an allowed one for up to two minutes
+// (MAX_TTL); the Pi works out which schedules are in force every 5 seconds and the enforcer acts
+// every 2. So time off starts within about a minute, and when the schedule comes back on a device
+// can go on reaching what it had already looked up for up to two minutes, unless its live
+// connections are being cut.
+const EASE_REACH = 'Time off reaches a device within about a minute. When a schedule comes back on, a device can take up to two minutes to be stopped again (a few seconds with "Cut live connections").';
+// "tonight" for a window that runs overnight or starts in the evening, else "today": the same test
+// as the Pi's tonight_word(), so the buttons and the Pi's sentences use the same word.
+function tonightWord(x){ return String(x.start) > String(x.end) || String(x.start) >= '17:00' ? 'tonight' : 'today'; }
+// The labels beside a schedule's name: on right now, its time off, or not in use. Every value is escaped.
+function schedBadges(x){
+  const e = x.eased;
+  const off = !e ? '' : e.whole ? `<span class="badge warn">Off ${tonightWord(x)}${e.next ? ', back at ' + esc(e.next) : ''}</span>`
+    : `<span class="badge warn">Off until ${esc(e.back_at)}</span>`;
+  return `${x.active ? '<span class="badge danger">On right now</span>' : ''}${off}${x.enabled ? '' : '<span class="badge">Not in use</span>'}`;
+}
+// The buttons for one schedule in one place (`where`: 'list', 'rules' or 'home') and the line for
+// what the last press did (filled by fillEaseSaid); how long they take is said once below the
+// schedules (easeReach). While
+// the schedule is in force: "15 more minutes", "An hour more" and "Not tonight"; before its window
+// opens later today: "Not tonight" alone, since there are no minutes to add yet but a sleepover
+// can be planned in the afternoon; while eased: "Back on now", and "Not tonight" as well when the
+// time off ends before the window does. Every value is escaped; the schedule's number and the
+// key are read back by the script, so they go through esc() too.
+function easeControls(x, where){
+  if(!x || !('offer' in x)) return '';               // an older Pi: nothing to offer
+  const key = where + '-' + x.id, not = 'Not ' + tonightWord(x);
+  const b = (label, what, cls) => `<button class="btn${cls}" data-act="ease" data-row="${esc(key)}" data-id="${esc(x.id)}"
+    data-ease="${esc(what)}" aria-label="${esc(label + ', ' + x.name)}">${esc(label)}</button>`;
+  const e = x.eased;
+  const btns = e ? (e.whole ? '' : b(not, 'tonight', '')) + b('Back on now', '0', ' primary')
+    : x.offer === 'now' ? b('15 more minutes', '15', '') + b('An hour more', '60', '') + b(not, 'tonight', '')
+    : x.offer === 'later' ? b(not, 'tonight', '') : '';
+  return `<div class="ease" data-ease-row="${esc(key)}">${btns ? `<div class="ease-btns">${btns}</div>` : ''}
+    <p class="meta ease-said" role="status" tabindex="-1"></p></div>`;
+}
+// The line saying how long a press takes to reach a device (EASE_REACH), once below a set of
+// schedules when any of them offers a button; nothing otherwise.
+function easeReach(list){
+  return list.some(x => x && 'offer' in x && (x.offer || x.eased)) ? `<p class="meta ease-reach">${esc(EASE_REACH)}</p>` : '';
+}
+// Who a schedule is for, in a sentence: "the whole house", "the Kids group", a device's name. Plain text.
+function forWhom(x){
+  const words = scopeText(x);
+  return x.scope === 'all' ? 'the whole house' : String(x.scope).startsWith('group:') ? 'the ' + words : words;
+}
+// The notice at the top of the home page while any schedule is in force or eased, carrying the
+// same buttons as its row, so that "15 more minutes" is one press from the first screen. It goes
+// in the top part (homeTop()), which is replaced only when its text changes: the text here changes
+// only when a schedule comes on, goes off or is eased, never from one refresh to the next. Every
+// value is escaped.
+function bedtimeNotice(){
+  const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased));
+  if(!on.length) return '';
+  const line = x => x.eased ? (x.eased.whole
+      ? `<b>${esc(x.name)}</b> is off ${tonightWord(x)} for ${esc(forWhom(x))}${x.eased.next ? ', and comes on again at ' + esc(x.eased.next) : ''}.`
+      : `<b>${esc(x.name)}</b> is off for ${esc(forWhom(x))} until ${esc(x.eased.back_at)}, then comes back on by itself.`)
+    : `<b>${esc(x.name)}</b> is on for ${esc(forWhom(x))} until <span class="mono">${esc(x.end)}</span>.`;
+  return `<section class="card bedtime" aria-label="Schedules on now">${on.map(x => `<div class="sched">
+    <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
+    <p class="grow">${line(x)}</p>${easeControls(x, 'home')}</div>`).join('')}${easeReach(on)}</section>`;
+}
+// What a schedule's time off looks like now, to tell whether what the last press said still holds.
+const easeMark = x => x ? JSON.stringify([x.active, x.eased, x.offer, x.enabled]) : '';
+// Put what the last press did into the line under its buttons, as text, and nothing into any
+// other. Said only while the schedule is as it was just after the press: once its time off runs
+// out, or it is changed from another browser, the line is empty again. Run after every drawing.
+function fillEaseSaid(){
+  const said = S.easeSaid;
+  document.querySelectorAll('[data-ease-row]').forEach(row => {
+    const line = row.querySelector('.ease-said'), x = S.schedules.find(v => String(v.id) === String(row.dataset.easeRow).split('-')[1]);
+    const shown = said && said.row === row.dataset.easeRow && (said.mark === null || said.mark === easeMark(x));
+    sayIn(line, shown ? said.text : '');
+    if(line) line.classList.toggle('err-text', !!(shown && said.bad));
+  });
+}
+// After a press, put the keyboard back where it was: on the same button in the same place if it is
+// still offered, else on the first button there, else on the line that says what happened. Only if
+// the keyboard was lost when the place was drawn again: never taken from wherever the person has
+// since moved it.
+function easeRefocus(key, what, was){
+  const a = document.activeElement;
+  if(a && a !== document.body && (a !== was || document.contains(a))) return;
+  const row = Array.from(document.querySelectorAll('[data-ease-row]')).find(el => el.dataset.easeRow === key);
+  if(!row) return;
+  const btns = Array.from(row.querySelectorAll('button[data-act="ease"]'));
+  const to = btns.find(el => el.dataset.ease === what) || btns[0] || row.querySelector('.ease-said');
+  if(to) to.focus();
 }
 
 /* ---------- Blocked in the last 10 minutes: what QuietNet refused just now, for the whole house ----------
@@ -3385,6 +3507,7 @@ function render(){
   if($('blockedRows')) drawBlocked();     // and for "Blocked in the last 10 minutes": rows kept, new ones announced
   if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
+  fillEaseSaid();                         // what the last "15 more minutes" or "Back on now" did, as text
 }
 function softRender(){
   // Refresh without disturbing anything the person is typing into or reading. The home page needs
@@ -3429,8 +3552,8 @@ async function refresh(hard, tick){
     const ctl = scope => api('/api/controls?scope=' + encodeURIComponent(scope)).then(x => S.ctl[scope] = x);
     if(!S.services.length) jobs.push(api('/api/services').then(x => S.services = x));
     // Schedules are listed on their own tab and, for the scope shown, beside a device's, a group's
-    // or the whole house's rules.
-    if(S.tab === 'schedules' || S.tab === 'rules' || (S.tab === 'home' && S.device) || (S.tab === 'groups' && S.group))
+    // or the whole house's rules; and the home page shows those in force or eased (bedtimeNotice).
+    if(S.tab === 'schedules' || S.tab === 'rules' || S.tab === 'home' || (S.tab === 'groups' && S.group))
       jobs.push(api('/api/schedules').then(x => S.schedules = x));
     if(S.tab === 'setup') jobs.push(api('/api/cloud').then(x => S.cloud = x).catch(() => {}));
     // The commands for a fixed address: asked for when the page is opened or the button pressed,
@@ -3743,7 +3866,7 @@ async function mergeFlow(device, other){
 const NEEDS_UPDATE = 'This QuietNet needs updating before devices can be ';
 
 const actions = {
-  tab(d){ S.tab = d.tab; S.device = null; S.naming = false; S.blockedOpen = false; S.group = null; S.svcOpen = false; S.edit = null; refresh(true); },
+  tab(d){ S.easeSaid = null; S.tab = d.tab; S.device = null; S.naming = false; S.blockedOpen = false; S.group = null; S.svcOpen = false; S.edit = null; refresh(true); },
   // Open the Appearance chooser at the end of "Set up a device", with the current look focused.
   appearance(){
     S.tab = 'setup'; S.device = null; S.naming = false; S.blockedOpen = false; S.group = null; S.svcOpen = false; S.edit = null;
@@ -3778,6 +3901,24 @@ const actions = {
     S.tab = 'schedules'; S.device = null; S.group = null; S.svcOpen = false; refresh(true);
   },
   schedcancel(){ S.edit = null; refresh(true); },
+  // "15 more minutes", "An hour more", "Not tonight" and "Back on now" (see easeControls). What
+  // happened is said under the buttons, a failure too, with no pop-up; a second press in the same
+  // place while the first is on its way is ignored.
+  async ease(d){
+    if(S.easeBusy === d.row) return;
+    const was = document.activeElement, id = +d.id;
+    const body = d.ease === 'tonight' ? {id, tonight:true} : {id, minutes:+d.ease};
+    S.easeBusy = d.row;
+    try{ const a = await api('/api/schedule-ease', body); S.easeSaid = {row:d.row, text:String(a.said || 'Done.'), bad:false, mark:null}; }
+    catch(e){ S.easeSaid = {row:d.row, text:e.message, bad:true, mark:null}; }
+    finally{ S.easeBusy = ''; }
+    await refresh(true);
+    if(S.easeSaid && S.easeSaid.row === d.row && S.easeSaid.mark === null){
+      S.easeSaid.mark = easeMark(S.schedules.find(v => v.id === id));
+      fillEaseSaid();
+    }
+    easeRefocus(d.row, d.ease, was);
+  },
   schedday(d){ const i = +d.d, e = S.edit; e.days = e.days.includes(i) ? e.days.filter(x => x !== i) : [...e.days, i]; render(); },
   scheddays(d){ S.edit.days = [...DAYSETS[d.k]]; render(); },
   schedsvc(d){ const e = S.edit; e.services = e.services.includes(d.s) ? e.services.filter(x => x !== d.s) : [...e.services, d.s]; render(); },
