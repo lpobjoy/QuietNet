@@ -251,6 +251,10 @@ class ServiceCatalogue(unittest.TestCase):
         ids = [v["id"] for v in self.services]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_no_service_takes_the_id_of_a_kind_of_site(self):
+        # "adult" and "gambling" are made-up services whose names come from a downloaded list.
+        self.assertEqual([v["id"] for v in self.services if v["id"] in server.SITE_LISTS], [])
+
     def test_addresses_are_well_formed_and_lower_case(self):
         for v in self.services:
             for d in v["domains"]:
@@ -575,6 +579,181 @@ class DashboardAmazonList(unittest.TestCase):
 
     def test_both_buttons_are_disabled_during_a_download(self):
         self.assertEqual(self.view.count("${a.state === 'downloading' ? 'disabled' : ''}"), 2)
+
+
+class DashboardSiteLists(unittest.TestCase):
+    """Adult sites and gambling on the page: the card on the Blocked list page, the switches on the
+    rules of the whole house, a group and a device, the schedules, and Allow in "Blocked in the
+    last 10 minutes". Reads the page's text only; nothing is run in a browser (the page was also
+    tried by hand: docs/TESTING.md, step 122)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start + 1:])
+        return self.page[start:start + 1 + end.start()]
+
+    # ----- the card on the Blocked list page
+
+    def test_the_card_is_on_the_blocked_list_page(self):
+        self.assertIn("${siteListsCard(S.status || {})}", self.part("viewRules"))
+
+    def test_an_older_pi_that_sends_no_lists_gets_no_card(self):
+        self.assertIn("if(!lists) return '';", self.part("siteListsCard"))
+
+    def test_the_card_credits_steven_blacks_hosts_project_and_says_it_is_not_part_of_quietnet(self):
+        card = self.part("siteListsCard")
+        self.assertIn("kept by Steven Black's hosts project", card)
+        self.assertIn("and not part of QuietNet.", card)
+
+    def test_the_card_says_each_list_is_fetched_only_when_asked_and_never_sent_anywhere(self):
+        card = self.part("siteListsCard")
+        self.assertIn("Each is downloaded to this computer only when you press its button, and is\n      never sent anywhere.", card)
+
+    def test_the_card_says_nothing_is_blocked_until_a_kind_is_switched_on(self):
+        self.assertIn("Nothing is blocked until you switch", self.part("siteListsCard"))
+
+    def test_the_words_never_promise_a_list_is_complete(self):
+        self.assertIn("const KINDS_INCOMPLETE = 'No list is complete: new sites, and anything reached through a VPN or mobile "
+                      "data, get through. Use it with Safer searching.';", self.page)
+        self.assertIn("${esc(KINDS_INCOMPLETE)}", self.part("siteListsCard"))
+
+    def test_the_card_says_how_to_let_through_a_site_on_a_list_by_mistake(self):
+        self.assertIn("with Allow in \"Blocked in the last 10 minutes\"", self.page[self.page.index("const KINDS_ALLOW"):])
+        self.assertIn("${esc(KINDS_ALLOW)}", self.part("siteListsCard"))
+
+    def test_the_card_says_where_an_allowed_site_is_listed_and_taken_off_again(self):
+        self.assertIn("it is then listed under \"Always allowed\" on the Blocked list page, where it can be taken off again.'",
+                      self.page[self.page.index("const KINDS_ALLOW"):])
+
+    def test_the_count_and_the_date_are_of_the_list_on_this_computer_and_escaped(self):
+        self.assertIn("`On this computer: ${num(s.count)} addresses, last updated ${esc(ago(s.updated))}.`", self.part("siteListsCard"))
+
+    def test_the_error_is_escaped(self):
+        self.assertIn("' + esc(s.error) + '", self.part("siteListsCard"))
+
+    def test_each_list_has_its_own_download_button(self):
+        card = self.part("siteListsCard")
+        self.assertIn('data-act="getsite" data-list="${esc(id)}"', card)
+        self.assertIn("async getsite(d){ await api('/api/update-list', {list:d.list})", self.page)
+
+    def test_the_remove_button_is_shown_only_once_the_list_is_on_this_computer(self):
+        self.assertIn("${s.installed ? `<button class=\"btn\" data-act=\"dropsite\" data-list=\"${esc(id)}\"", self.part("siteListsCard"))
+
+    def test_both_buttons_are_disabled_during_a_download(self):
+        card = self.part("siteListsCard")
+        self.assertIn("const busy = s.state === 'downloading' ? 'disabled' : '';", card)
+        self.assertEqual(card.count("${busy}"), 2)
+
+    def test_a_missing_list_something_is_switched_on_for_is_said_with_who(self):
+        card = self.part("siteListsCard")
+        self.assertIn("const warn = !s.installed && used.length ?", card)
+        self.assertIn("is switched on, but the list is not\n      on this computer, so nothing is blocked by it.", card)
+
+    def test_who_is_escaped_in_that_notice(self):
+        self.assertIn("Switched on for: ${used.map(esc).join('; ')}.", self.part("siteListsCard"))
+
+    # ----- removing a list
+
+    def test_remove_asks_first_with_the_rules_that_lean_on_the_list(self):
+        flow = self.part("removeSiteList")
+        self.assertIn("if(e.status !== 409 || !Array.isArray(a.used_by)) return oops(e);", flow)
+        self.assertIn("blocks:[{head:'Switched on for', lines:a.used_by.map(t => ({text:t})), none:''}]", flow)
+        self.assertIn("const yes = await askPreview(", flow)
+
+    def test_the_question_escapes_every_name_it_shows(self):
+        preview = self.part("askPreview")
+        self.assertIn("${esc(x.text)}", preview)
+
+    def test_remove_is_sent_as_sure_only_after_a_yes(self):
+        flow = self.part("removeSiteList")
+        self.assertLess(flow.index("if(!yes) return;"), flow.index("await api('/api/remove-list', {list, sure:true})"))
+
+    def test_the_remove_button_goes_through_the_question(self):
+        self.assertIn("async dropsite(d){ await removeSiteList(d.list); refresh(true); },", self.page)
+
+    # ----- the switches on the rules of the whole house, a group and a device
+
+    def test_a_switch_on_here_with_no_list_says_so_on_its_tile(self):
+        self.assertIn("const LIST_NOT_HERE = 'On, but the list is not on this computer yet: get it on the Blocked list page';", self.page)
+        self.assertIn("${x.on ? (x.missing ? esc(LIST_NOT_HERE) : 'Blocked — tap to allow') : 'Allowed'}", self.part("controls"))
+
+    def test_a_switch_on_elsewhere_with_no_list_says_so_on_its_tile(self):
+        self.assertIn("<small>Blocked ${esc(x.from)}${x.missing ? ', but the list is not on this computer yet' : ''}</small>",
+                      self.part("controls"))
+
+    def test_a_tag_with_no_list_says_so(self):
+        self.assertIn("gone = x.missing ? ' <span class=\"tag-from\">list not on this computer yet</span>' : ''", self.part("controls"))
+
+    def test_a_tag_from_elsewhere_with_no_list_says_so_in_one_phrase(self):
+        self.assertIn("blocked ${esc(x.from)}${x.missing ? ', but the list is not on this computer yet' : ''}</span></span></li>",
+                      self.part("controls"))
+
+    def test_a_missing_list_is_said_in_a_sentence_below_the_tags(self):
+        controls = self.part("controls")
+        self.assertIn(".map(v => `<div class=\"notice warn\" role=\"status\">${esc(listNotHere(v.name))}</div>`)", controls)
+        self.assertIn("</ul>` : ''}${notHere}${grid}${kindsNote(c)}</div>", controls)
+
+    def test_the_sentence_says_it_blocks_nothing(self):
+        self.assertIn("' is switched on, but the list is not on this computer yet, so it blocks nothing. Get it on the Blocked list page.'",
+                      self.part("listNotHere"))
+
+    def test_the_rules_carry_the_note_that_no_list_is_complete(self):
+        note = self.part("kindsNote")
+        self.assertIn("return `<p class=\"meta\">${esc(KINDS_INCOMPLETE)} ${esc(KINDS_ALLOW)}</p>`;", note)
+
+    def test_the_note_is_shown_while_the_choices_are_open_or_a_kind_is_on(self):
+        self.assertIn("always || S.svcOpen || kinds.some(v => c.services[v.id] && (c.services[v.id].on || c.services[v.id].from))",
+                      self.part("kindsNote"))
+
+    def test_the_page_knows_a_kind_of_site_by_the_pis_mark_alone(self):
+        self.assertIn("const kinds = S.services.filter(v => v.list);", self.part("kindsNote"))
+
+    # ----- schedules
+
+    def test_a_schedule_names_each_kind_whose_list_is_missing(self):
+        words = self.part("schedNotHere")
+        self.assertIn("(x.off ? [] : x.missing || []).map(n =>", words)
+        self.assertIn("${esc(n)}: on in this schedule, but the list is not on this computer yet, so it blocks nothing of it.", words)
+
+    def test_the_schedules_page_and_the_rules_both_say_it(self):
+        self.assertIn("${schedNotHere(x)}${easeControls(x, 'list')}", self.part("viewSchedules"))
+        self.assertIn("${esc(whatText(x))}</div>${schedNotHere(x)}</div>", self.part("controls"))
+
+    def test_the_schedule_form_says_a_chosen_kind_has_no_list(self):
+        form = self.part("scheduleForm")
+        self.assertIn("gone = v.list && siteListMissing(v.id)", form)
+        self.assertIn("'Chosen, but the list is not on this computer yet: get it on the Blocked list page'", form)
+
+    def test_the_schedule_form_carries_the_note_that_no_list_is_complete(self):
+        self.assertIn("(e.off ? '' : kindsNote(null, true))", self.part("scheduleForm"))
+
+    def test_an_older_pi_never_has_a_list_said_to_be_missing_on_the_form(self):
+        self.assertIn("return !!s && !s.installed;", self.part("siteListMissing"))
+
+    # ----- Allow in "Blocked in the last 10 minutes"
+
+    def test_a_row_blocked_by_a_kind_of_site_asks_first_naming_the_list_and_the_whole_house(self):
+        allow = self.part("allowBlocked")
+        self.assertIn("careful:true", allow)
+        self.assertIn("kind ? ' is on the ' + kind + ' list. Allowing it lets every device in the house reach it from now on, "
+                      "wherever \"' + kind + '\" is switched on, not only ' + who + '.", allow)
+
+    def test_allow_for_a_kind_of_site_says_so_to_the_pi(self):
+        self.assertIn("api('/api/unblock', kind ? {domain:name, kinds:true} : {domain:name})", self.part("allowBlocked"))
+
+    def test_the_reason_for_such_a_row_names_the_list(self):
+        reason = self.part("blockedReason")
+        self.assertIn("if(x.kind && x.why === 'service') return 'On the ' + String(x.kind) + ' list,", reason)
+        self.assertIn("if(x.kind && x.why === 'schedule') return 'On the ' + String(x.kind) + ' list,", reason)
+
+    def test_the_allowed_list_says_it_holds_sites_allowed_past_these_lists(self):
+        self.assertIn("or allowed though the adult sites or gambling list has them.", self.part("viewRules"))
 
 
 class DashboardWhatADeviceIs(unittest.TestCase):
@@ -4438,8 +4617,9 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     # ----- allowing a name
 
-    def test_only_a_name_blocked_now_by_the_advert_list_or_by_the_owner_can_be_allowed(self):
-        self.assertIn("function canAllow(x){ return x.b === true && (x.why === 'list' || x.why === 'you'); }", self.page)
+    def test_only_a_name_blocked_now_by_the_advert_list_the_owner_or_a_list_of_a_kind_of_site_can_be_allowed(self):
+        self.assertIn("function canAllow(x){ return x.b === true && (x.why === 'list' || x.why === 'you' || "
+                      "(!!x.kind && (x.why === 'service' || x.why === 'schedule'))); }", self.page)
 
     def test_the_allow_button_is_shown_only_where_the_name_can_be_allowed(self):
         row = self.part("drawBlockedRow")
@@ -4467,7 +4647,8 @@ class DashboardBlockedJustNow(unittest.TestCase):
         self.assertIn("Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from \"Always allowed\" on the Blocked list page.'", allow)
 
     def test_allowing_uses_the_call_that_unblock_on_a_device_page_uses(self):
-        self.assertIn("try{ done = await api('/api/unblock', {domain:name}); }catch(e){ failed = e; }", self.part("allowBlocked"))
+        self.assertIn("try{ done = await api('/api/unblock', kind ? {domain:name, kinds:true} : {domain:name}); }"
+                      "catch(e){ failed = e; }", self.part("allowBlocked"))
         self.assertIn("api('/api/unblock', {domain:d.d})", self.page)
         self.assertEqual(self.section.count("api('/api/") + self.drawing.count("api('/api/"), 2)
 

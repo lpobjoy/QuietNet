@@ -1127,6 +1127,36 @@ function renderChrome(){
   if(el.dataset.h !== strip){ el.innerHTML = strip; el.dataset.h = strip; }
 }
 
+/* ---------- Adult sites and gambling: kinds of site, blocked as services are ----------
+   Each is a made-up service the Pi always lists (marked v.list in GET /api/services), whose names
+   come from a list downloaded on the Blocked list page. A switch that reads "on" while the list is
+   not on the Pi blocks nothing, so wherever such a switch is shown it says so: the Pi marks it
+   (x.missing in GET /api/controls, x.missing on a schedule), and the words come from here, so they
+   are the same everywhere. The words never promise the list is complete. */
+const LIST_NOT_HERE = 'On, but the list is not on this computer yet: get it on the Blocked list page';
+// The sentence for a switched-on kind of site whose list is missing, as a whole sentence. Plain text: the caller escapes it.
+function listNotHere(name){
+  return name + ' is switched on, but the list is not on this computer yet, so it blocks nothing. Get it on the Blocked list page.';
+}
+const KINDS_INCOMPLETE = 'No list is complete: new sites, and anything reached through a VPN or mobile data, get through. Use it with Safer searching.';
+const KINDS_ALLOW = 'A site on a list by mistake can be let through for the whole house with Allow in "Blocked in the last 10 minutes"; '
+  + 'it is then listed under "Always allowed" on the Blocked list page, where it can be taken off again.';
+// The note under the kinds of site on the rules of the whole house, a group or a device (`c`, their
+// controls): shown while the choices are open, or while one of them is switched on or reaches here;
+// and always (`always`) under the schedule form's choices.
+function kindsNote(c, always){
+  const kinds = S.services.filter(v => v.list);
+  const shown = always || S.svcOpen || kinds.some(v => c.services[v.id] && (c.services[v.id].on || c.services[v.id].from));
+  if(!kinds.length || !shown) return '';
+  return `<p class="meta">${esc(KINDS_INCOMPLETE)} ${esc(KINDS_ALLOW)}</p>`;
+}
+// Is the list of this kind of site missing on the Pi, by the status? For the schedule form, which has
+// no controls to read. False when the Pi sends no word (an older Pi has no kinds of site).
+function siteListMissing(id){
+  const s = ((S.status || {}).site_lists || {})[id];
+  return !!s && !s.installed;
+}
+
 /* ---------- internet switch + service blocking, for a device, a group or the whole house ---------- */
 function controls(scope, what){
   const c = S.ctl[scope];
@@ -1136,18 +1166,21 @@ function controls(scope, what){
   const grid = !S.svcOpen ? '' : cats.map(cat => `<div class="cat">${esc(cat)}</div><div class="svcgrid">` +
     S.services.filter(v => v.cat === cat).map(v => {
       const x = c.services[v.id];
-      if(x.from && !x.on) return `<button class="svc on" disabled>${esc(v.name)}<small>Blocked ${esc(x.from)}</small></button>`;
+      if(x.from && !x.on) return `<button class="svc on" disabled>${esc(v.name)}<small>Blocked ${esc(x.from)}${x.missing ? ', but the list is not on this computer yet' : ''}</small></button>`;
       return `<button class="svc ${x.on ? 'on' : ''}" data-act="svc" data-scope="${esc(scope)}" data-s="${esc(v.id)}"
-        data-on="${x.on ? '' : '1'}" aria-pressed="${!!x.on}">${esc(v.name)}<small>${x.on ? 'Blocked — tap to allow' : 'Allowed'}</small></button>`;
+        data-on="${x.on ? '' : '1'}" aria-pressed="${!!x.on}">${esc(v.name)}<small>${x.on ? (x.missing ? esc(LIST_NOT_HERE) : 'Blocked — tap to allow') : 'Allowed'}</small></button>`;
     }).join('') + '</div>').join('');
   // A service blocked here can be allowed again from its tag; one blocked for a group or the whole
-  // house is shown, with where it is blocked, but is changed there.
+  // house is shown, with where it is blocked, but is changed there. A kind of site whose list is
+  // missing says so on its tag, and in a sentence below the tags.
   const tag = v => {
-    const x = c.services[v.id];
-    return x.on ? `<li class="tag">${ICON.slash}<span>${esc(v.name)}</span><button class="tag-x" data-act="svc" data-scope="${esc(scope)}"
+    const x = c.services[v.id], gone = x.missing ? ' <span class="tag-from">list not on this computer yet</span>' : '';
+    return x.on ? `<li class="tag">${ICON.slash}<span>${esc(v.name)}${gone}</span><button class="tag-x" data-act="svc" data-scope="${esc(scope)}"
         data-s="${esc(v.id)}" data-on="" aria-label="Allow ${esc(v.name)}">${ICON.x}</button></li>`
-      : `<li class="tag static">${ICON.slash}<span>${esc(v.name)} <span class="tag-from">blocked ${esc(x.from)}</span></span></li>`;
+      : `<li class="tag static">${ICON.slash}<span>${esc(v.name)} <span class="tag-from">blocked ${esc(x.from)}${x.missing ? ', but the list is not on this computer yet' : ''}</span></span></li>`;
   };
+  const notHere = blocked.filter(v => c.services[v.id].missing)
+    .map(v => `<div class="notice warn" role="status">${esc(listNotHere(v.name))}</div>`).join('');
   const isOff = c.off || c.off_from;
   const net = scope === 'all' ? '' : `<div class="part net">
     <div class="grow"><h2>Internet for ${what} is ${isOff ? 'OFF' : 'on'}</h2>
@@ -1157,14 +1190,14 @@ function controls(scope, what){
   const scheds = mine.map(x => `<div class="sched">
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
     <div class="grow"><b>${esc(x.name)}</b>${schedBadges(x)}
-      <div class="meta">${esc(daysText(x.days))}, <span class="mono">${esc(x.start)}</span> to <span class="mono">${esc(x.end)}</span>${x.start > x.end ? ' next morning' : ''} · ${esc(whatText(x))}</div></div>
+      <div class="meta">${esc(daysText(x.days))}, <span class="mono">${esc(x.start)}</span> to <span class="mono">${esc(x.end)}</span>${x.start > x.end ? ' next morning' : ''} · ${esc(whatText(x))}</div>${schedNotHere(x)}</div>
     <button class="btn" data-act="schededit" data-id="${esc(x.id)}">Change</button>${easeControls(x, 'rules')}</div>`).join('');
   return `<section class="card rules" aria-label="Rules for ${what}">${net}
     <div class="part svcs${S.svcOpen ? ' open' : ''}">
       <div class="row"><div class="grow"><h2>Block apps and services for ${what}</h2>
         <p class="meta">${blocked.length ? 'Blocked:' : 'Nothing blocked.'}</p></div>
         <button class="btn" data-act="svctoggle">${S.svcOpen ? 'Done' : 'Choose services'}</button></div>
-      ${blocked.length ? `<ul class="chips">${blocked.map(tag).join('')}</ul>` : ''}${grid}</div>
+      ${blocked.length ? `<ul class="chips">${blocked.map(tag).join('')}</ul>` : ''}${notHere}${grid}${kindsNote(c)}</div>
     ${safeSearching(scope, what, c)}
     <div class="part sched-part"><h2>Schedules</h2>${scheds}${easeReach(mine)}
       <p class="meta">Want this to happen automatically, like at bedtime?
@@ -2667,6 +2700,12 @@ function whatText(x){
   return x.off ? 'All internet off'
     : 'Blocks ' + x.services.map(id => (S.services.find(v => v.id === id) || {}).name || id).join(', ');
 }
+// Under a schedule: each kind of site it blocks whose list is not on this computer (x.missing, the
+// Pi's names for them), of which it blocks nothing. An older Pi sends no x.missing, and nothing is said.
+function schedNotHere(x){
+  return (x.off ? [] : x.missing || []).map(n => `<div class="meta"><span class="badge warn">List not here</span>
+    ${esc(n)}: on in this schedule, but the list is not on this computer yet, so it blocks nothing of it. Get it on the Blocked list page.</div>`).join('');
+}
 function viewSchedules(){
   if(S.edit) return scheduleForm();
   const rows = S.schedules.map(x => `<div class="item"><div class="top">
@@ -2674,7 +2713,7 @@ function viewSchedules(){
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
     <div class="info"><h2 class="title">${esc(x.name)}</h2>${schedBadges(x)}
       <div>${esc(scopeText(x))} · ${esc(daysText(x.days))}, <span class="mono">${esc(x.start)}</span> to <span class="mono">${esc(x.end)}</span>${x.start > x.end ? ' next morning' : ''}</div>
-      <div class="meta">${esc(whatText(x))}</div>${easeControls(x, 'list')}</div>
+      <div class="meta">${esc(whatText(x))}</div>${schedNotHere(x)}${easeControls(x, 'list')}</div>
     <div class="item-actions"><button class="btn" data-act="schededit" data-id="${esc(x.id)}">Change</button>
     <button class="btn link danger-text" data-act="scheddelete" data-id="${esc(x.id)}">Delete</button></div></div></div>`).join('');
   return `<div class="row section-head"><div class="grow"><h2>Schedules</h2>
@@ -2690,9 +2729,9 @@ function scheduleForm(){
   const cats = [...new Set(S.services.map(v => v.cat))];
   const grid = e.off ? '' : cats.map(cat => `<div class="cat">${esc(cat)}</div><div class="svcgrid">` +
     S.services.filter(v => v.cat === cat).map(v => {
-      const on = e.services.includes(v.id);
-      return `<button class="svc ${on ? 'on' : ''}" data-act="schedsvc" data-s="${esc(v.id)}" aria-pressed="${on}">${esc(v.name)}<small>${on ? 'Will be blocked' : 'Allowed'}</small></button>`;
-    }).join('') + '</div>').join('');
+      const on = e.services.includes(v.id), gone = v.list && siteListMissing(v.id);
+      return `<button class="svc ${on ? 'on' : ''}" data-act="schedsvc" data-s="${esc(v.id)}" aria-pressed="${on}">${esc(v.name)}<small>${on ? (gone ? 'Chosen, but the list is not on this computer yet: get it on the Blocked list page' : 'Will be blocked') : 'Allowed'}</small></button>`;
+    }).join('') + '</div>').join('') + (e.off ? '' : kindsNote(null, true));
   return `<button class="btn link back" data-act="schedcancel">${ICON.back}All schedules</button>
   <h1 class="page-title">${e.id ? 'Change schedule' : 'New schedule'}</h1>
   <div class="card">
@@ -2987,9 +3026,12 @@ function timesWords(x){
   return num(n) + ' times' + (when ? ', last ' + when : '');
 }
 // May this row be allowed from here? Only a name that is blocked now by the advert list or by the
-// owner's own block: those are what "Unblock" lifts. A blocked service, a schedule, an internet
-// switch and the kill switch are each set somewhere else, and the row says where.
-function canAllow(x){ return x.b === true && (x.why === 'list' || x.why === 'you'); }
+// owner's own block, which are what "Unblock" lifts, or by a list of a kind of site ("Adult sites",
+// "Gambling": x.kind, the Pi's name for the list, sent only when that list's switch or a schedule of
+// it is what refuses the name now), which may hold a site by mistake; the Pi lets such a name through
+// only when Allow says so (kinds: true). A named service, a schedule of one, an internet switch and
+// the kill switch are each set somewhere else, and the row says where.
+function canAllow(x){ return x.b === true && (x.why === 'list' || x.why === 'you' || (!!x.kind && (x.why === 'service' || x.why === 'schedule'))); }
 // What an answer asked for after Allow shows of a row: 'allowed' when the device would no longer
 // be refused the name; else what still blocks it: 'you' (the owner's block on a wider address),
 // 'www' (the advert list, for a name that starts with "www."), or 'other'.
@@ -3019,6 +3061,10 @@ function blockedReason(x){
     : 'It was blocked then, but would not be now: a schedule has ended, or a switch or a block has been changed since.';
   if(x.why === 'list') return 'Blocked automatically: it is on the advert and tracker list.';
   if(x.why === 'you') return 'Blocked by you.';
+  if(x.kind && x.why === 'service') return 'On the ' + String(x.kind) + ' list, which is switched on for this device, its group or the whole house. '
+    + 'If the list has it by mistake, Allow lets it through for the whole house.';
+  if(x.kind && x.why === 'schedule') return 'On the ' + String(x.kind) + ' list, which a schedule in force now blocks' + (what ? ' (' + what + ')' : '')
+    + '. If the list has it by mistake, Allow lets it through for the whole house.';
   if(x.why === 'service') return 'Part of a blocked service' + (what ? ' (' + what + ')' : '')
     + '. It is switched off for this device, its group or the whole house: open the device to see where, and to change it.';
   if(x.why === 'schedule') return 'Blocked by a schedule that is in force now' + (what ? ' (' + what + ')' : '')
@@ -3097,7 +3143,8 @@ function viewBlocked(){
   <h1 class="page-title" id="blockedTitle" tabindex="-1">Blocked in the last 10 minutes</h1>
   <p class="meta">What QuietNet refused, for every device in the house: one row for each device and address, the most
     recently refused first. If something has just stopped working, look for it here. Press a device's name to open its
-    page. An address that is on the advert list, or that you blocked yourself, can be allowed from here; that allows it
+    page. An address that is on the advert list, on the adult sites or gambling list, or that you blocked yourself,
+    can be allowed from here; that allows it
     for the whole house, not only for the device on the row.</p>
   <div class="controls" role="group" aria-labelledby="blockedShow"><span class="meta" id="blockedShow">Show</span>${BLOCKED_PERIODS.map(choice).join('')}</div>
   <p class="row meta blocked-news"><span id="blockedNews" role="status" tabindex="-1"></span>
@@ -3177,7 +3224,7 @@ function viewRules(){
       <button class="btn primary" data-act="add">Block</button></div></div>
   <div class="card"><h2>Blocked by you</h2>${rows(r.blocked, 'Unblock', true)}</div>
   <div class="card"><h2>Always allowed</h2>
-    <p class="meta">Addresses you unblocked even though they're on the junk list.</p>${rows(r.allowed, 'Remove', false)}</div>
+    <p class="meta">Addresses you unblocked even though they're on the junk list, or allowed though the adult sites or gambling list has them.</p>${rows(r.allowed, 'Remove', false)}</div>
   <div class="card"><h2>The full junk list</h2>
     <p class="meta">A free list of well over 100,000 known advert and tracker addresses, kept up to date by volunteers
       (the StevenBlack list). Downloading it makes automatic blocking far more thorough.</p>
@@ -3195,7 +3242,57 @@ function viewRules(){
     <div class="row"><button class="btn ${a.installed ? '' : 'primary'}" data-act="getamazon" ${a.state === 'downloading' ? 'disabled' : ''}>
       ${a.installed ? 'Update the list' : 'Download the Amazon list'}</button>
       ${a.installed ? `<button class="btn" data-act="dropamazon" ${a.state === 'downloading' ? 'disabled' : ''}>Remove the list</button>` : ''}</div></div>
+  ${siteListsCard(S.status || {})}
   <div class="card">${timeSwitch(S.status || {})}</div>`;
+}
+// The card for the lists of kinds of site on the Blocked list page: where they come from, that
+// they are not complete, and for each its count and date (of the list actually on the Pi), an
+// Update button and Remove. While a list is missing and something is switched on for it
+// (s.used_by, the Pi's words: the whole house, groups, devices, schedules), it is said here once,
+// with who; every name is escaped. An older Pi sends no site_lists, and there is no card.
+function siteListsCard(st){
+  const lists = st.site_lists;
+  if(!lists) return '';
+  const one = id => {
+    const s = lists[id];
+    if(!s) return '';
+    let info = s.installed ? `On this computer: ${num(s.count)} addresses, last updated ${esc(ago(s.updated))}.`
+      : 'Not on this computer. Nothing is blocked by it.';
+    if(s.state === 'downloading') info = 'Downloading… this takes a few seconds.';
+    if(s.state === 'error') info = 'The last download didn\'t work, and nothing was changed: ' + esc(s.error) + '. Try again later.';
+    const used = s.used_by || [];
+    const warn = !s.installed && used.length ? `<div class="notice warn" role="status"><b>${esc(s.name)} is switched on, but the list is not
+      on this computer, so nothing is blocked by it.</b> Switched on for: ${used.map(esc).join('; ')}. Download the list to start blocking.</div>` : '';
+    const busy = s.state === 'downloading' ? 'disabled' : '';
+    return `<h3>${esc(s.name)}</h3>${warn}<p class="small">${info}</p>
+      <div class="row"><button class="btn ${s.installed ? '' : 'primary'}" data-act="getsite" data-list="${esc(id)}" ${busy}>
+        ${s.installed ? 'Update the list' : 'Download the ' + esc(s.name.toLowerCase()) + ' list'}</button>
+        ${s.installed ? `<button class="btn" data-act="dropsite" data-list="${esc(id)}" ${busy}>Remove the list</button>` : ''}</div>`;
+  };
+  return `<div class="card"><h2>Adult sites and gambling</h2>
+    <p class="meta">Two lists of sites, kept by Steven Black's hosts project (the same volunteers' project the full junk list
+      comes from), and not part of QuietNet. Each is downloaded to this computer only when you press its button, and is
+      never sent anywhere. Nothing is blocked until you switch "Adult sites" or "Gambling" on for the whole house, a group
+      or a device, under "Block apps and services", or put it in a schedule.</p>
+    <p class="meta">${esc(KINDS_INCOMPLETE)} ${esc(KINDS_ALLOW)} Lists go out of date, so update them now and then.</p>
+    ${Object.keys(lists).map(one).join('')}</div>`;
+}
+// Remove a list of a kind of site. The Pi refuses (409, with used_by) while blocks or schedules
+// name it, until the person has seen which and said yes; the question is asked with askPreview(),
+// which escapes every word, with Cancel under the keyboard. Nothing is asked when nothing names it.
+async function removeSiteList(list){
+  const s = (((S.status || {}).site_lists) || {})[list] || {}, name = s.name || 'this';
+  try{ await api('/api/remove-list', {list}); return; }
+  catch(e){
+    const a = e.answer || {};
+    if(e.status !== 409 || !Array.isArray(a.used_by)) return oops(e);
+    const yes = await askPreview({title:'Remove the ' + name + ' list?', intro:a.error,
+      blocks:[{head:'Switched on for', lines:a.used_by.map(t => ({text:t})), none:''}],
+      notes:['Nothing is changed in them: they start blocking again as soon as the list is downloaded again.'],
+      buttons:[{label:'Remove the list', value:true, cls:'danger'}]});
+    if(!yes) return;
+    await api('/api/remove-list', {list, sure:true}).catch(oops);
+  }
 }
 
 /* ---------- Set up a device ---------- */
@@ -3934,16 +4031,18 @@ function showMoreBlocked(){
 async function allowBlocked(row){
   if(!row || row.busy || row.allowed || row.gone || !canAllow(row.x)) return;
   const name = String(row.x.d), card = cardOf(blockedDevKey(row.x)), who = card ? deviceName(card) : 'the device on this row';
+  const kind = row.x.why !== 'you' && row.x.why !== 'list' && row.x.kind ? String(row.x.kind) : '';
   const yes = await ask({title:'Allow this address for the whole house?', ok:'Allow for the whole house', careful:true,
     text:name + (row.x.why === 'you'
       ? ' is blocked by you. Allowing it takes your block on this address away for every device in the house, not only for ' + who + '. If your block is on a wider address that covers this one, nothing is changed and the row will say so. To undo it, block the address again on the Blocked list page.'
+      : kind ? ' is on the ' + kind + ' list. Allowing it lets every device in the house reach it from now on, wherever "' + kind + '" is switched on, not only ' + who + '. Do this only for a site the list has by mistake. To undo it, remove it from "Always allowed" on the Blocked list page.'
       : ' is on the advert and tracker list. Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from "Always allowed" on the Blocked list page.')});
   if(row.gone || !document.contains(row.el)) return;                 // forgotten, or the view left, while the question was open
   if(!yes){ row.allow.focus(); return; }
   row.busy = true; row.note = null;
   drawBlocked();
   let failed = null, done = null;
-  try{ done = await api('/api/unblock', {domain:name}); }catch(e){ failed = e; }
+  try{ done = await api('/api/unblock', kind ? {domain:name, kinds:true} : {domain:name}); }catch(e){ failed = e; }
   row.busy = false;
   if(row.gone || !document.contains(row.el)) return;                 // the same, while it was being sent
   if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};
@@ -4307,6 +4406,8 @@ const actions = {
   async dropmakers(){ await api('/api/remove-list', {list:'makers'}).catch(oops); refresh(true); },
   async getamazon(){ await api('/api/update-list', {list:'amazon'}).catch(oops); refresh(true); },
   async dropamazon(){ await api('/api/remove-list', {list:'amazon'}).catch(oops); refresh(true); },
+  async getsite(d){ await api('/api/update-list', {list:d.list}).catch(oops); refresh(true); },
+  async dropsite(d){ await removeSiteList(d.list); refresh(true); },
 };
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-act]');
