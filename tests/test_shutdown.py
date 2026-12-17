@@ -47,12 +47,23 @@ BUSY_CLIENTS = 3
 BUSY_ANSWERS = 30
 
 
+# How long the program started with a stand-in internet waits for that stand-in to answer a
+# lookup. It is far longer than the 20 seconds the program is given to end (see ended()), so a
+# lookup the stand-in never answers is still in hand whenever the stop request comes, and a
+# program that waited for such lookups before ending would be caught, not let through by luck.
+STAND_IN_WAIT = 600
+
 # Starts the program just as `python server.py` does, but with the internet's DNS servers
-# replaced by a stand-in on this computer, tried 24 times over. Each try waits two and a half
-# seconds for an answer, so a lookup the stand-in never answers stays in hand for a minute.
+# replaced by one stand-in on this computer, which is given STAND_IN_WAIT seconds to answer.
+# (The list used to be the one stand-in 24 times over, to make a lookup last a minute at two and
+# a half seconds a try. The program now asks a spare server early and remembers a server that
+# fails, by its address, so a list of one address many times over no longer means a long wait;
+# the wait is set outright instead. While a lookup waits, the stand-in is sent its question again
+# every second, so the test goes by the names asked about, not by how many questions came.)
 # Run with: the repository's folder, the stand-in's port, then the program's own arguments.
 WITH_A_STAND_IN_INTERNET = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import server; "
-                            "server.UPSTREAMS = [('127.0.0.1', int(sys.argv.pop(1)))] * 24; server.main()")
+                            "server.UPSTREAMS = [('127.0.0.1', int(sys.argv.pop(1)))]; "
+                            "server.UPSTREAM_WAIT = %d; server.main()" % STAND_IN_WAIT)
 
 
 def spare_port(kind=socket.SOCK_STREAM):
@@ -463,23 +474,26 @@ class Shutdown(unittest.TestCase):
         waits before it kills a program, and with a traceback if another lookup arrived
         meanwhile.
 
-        Here the internet is a stand-in that never answers, and each lookup would wait a minute
-        for it. Three are sent, and once the stand-in has been asked all three, so that each
-        is in hand, the program is asked to stop. It must end within the usual 20 seconds,
-        with nothing printed after its last line."""
+        Here the internet is a stand-in that never answers, and each lookup would wait ten
+        minutes for it (STAND_IN_WAIT). Three are sent, and once the stand-in has been asked
+        about all three names, so that each is in hand, the program is asked to stop. It must
+        end within the usual 20 seconds, with nothing printed after its last line."""
         internet = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(internet.close)
         internet.bind(("127.0.0.1", 0))
         internet.settimeout(30)
         proc = self.start(internet=internet.getsockname()[1])
+        names = ["lookup-%d.quietnet-test.example.com" % n for n in range(3)]
+        passed_on = set()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as device:
-            for n in range(3):
-                device.sendto(question("lookup-%d.quietnet-test.example.com" % n), ("127.0.0.1", self.dns_port))
-            for n in range(3):
+            for name in names:
+                device.sendto(question(name), ("127.0.0.1", self.dns_port))
+            while len(passed_on) < 3:
                 try:
-                    internet.recvfrom(512)
+                    asked = internet.recvfrom(512)[0]
                 except socket.timeout:
-                    self.give_up(proc, "QuietNet passed only %d of 3 lookups on within 30 seconds" % n)
+                    self.give_up(proc, "QuietNet passed only %d of 3 lookups on within 30 seconds" % len(passed_on))
+                passed_on.update(name for name in names if question(name)[12:] in asked)
             proc.send_signal(signal.SIGTERM)
             code, out = self.ended(proc, "QuietNet did not end while it had lookups in hand")
         self.assert_clean(code, out)
