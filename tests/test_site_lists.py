@@ -787,6 +787,64 @@ class TheLookupPath(SiteLists):
             self.assertEqual(server.decision(LISTED, self.kid), (True, "service", "Adult sites"))
 
 
+class NoWalking(dict):
+    """Stands in for S.dom2svc holding the same names, and fails the test if anything walks
+    through it (items, keys, values or a loop) rather than looking a name up."""
+
+    def walked(self, *args):
+        """Fail: the whole map was walked."""
+        raise AssertionError("the whole map of services was walked through")
+
+    items = keys = values = __iter__ = walked
+
+
+class NamesBeneath(SiteLists):
+    """site_listed_beneath() finds a list of a kind of site holding a name beneath the one asked
+    about with one dictionary lookup (S.site_parents), giving what a walk through the whole map
+    gave: "Blocked in the last 10 minutes" asks it for nearly every advert row."""
+
+    def test_a_name_above_a_listed_name_has_that_list_beneath_it(self):
+        self.download()
+        self.assertEqual(server.site_listed_beneath("adult-made-up.example.net"), "adult")
+
+    def test_a_name_with_nothing_listed_beneath_it_has_no_list_beneath_it(self):
+        self.download()
+        self.assertEqual(server.site_listed_beneath(ORDINARY), "")
+
+    def test_a_listed_name_with_nothing_beneath_it_is_not_beneath_itself(self):
+        self.download()
+        self.assertEqual(server.site_listed_beneath(LISTED), "")
+
+    def test_a_name_above_a_listed_name_under_a_named_service_has_no_list_beneath_it(self):
+        self.download(text=a_hosts_list([UNDER_NAMED]))
+        self.assertEqual(server.site_listed_beneath("youtube.com"), "")
+
+    def test_a_removed_list_is_no_longer_beneath_any_name(self):
+        self.download()
+        server.remove_site_list("adult")
+        self.assertEqual(server.site_listed_beneath("adult-made-up.example.net"), "")
+
+    def test_finding_a_list_beneath_a_name_does_not_walk_the_whole_map(self):
+        self.download()
+        self.addCleanup(setattr, server.S, "dom2svc", server.S.dom2svc)
+        server.S.dom2svc = NoWalking(server.S.dom2svc)
+        self.assertEqual(server.site_listed_beneath("adult-made-up.example.net"), "adult")
+
+    def test_every_name_has_the_list_a_walk_through_the_whole_map_finds(self):
+        # The lists hold names at different levels, under a named service and under each other.
+        self.download(text=a_hosts_list([LISTED, NEST, CASINO_BENEATH, UNDER_NAMED]))
+        self.download("gambling", text=a_hosts_list([BET, NEST_BENEATH, CASINO], 200, "gambling"))
+
+        def walk(domain):
+            """What site_listed_beneath() gave before: the first listed name in the map, in its own
+            order, that ends with a dot and this name."""
+            return next((svc for name, svc in server.S.dom2svc.items()
+                         if svc in server.SITE_LISTS and name.endswith("." + domain)), "")
+        asked = {".".join(name.split(".")[i:]) for name in list(server.S.dom2svc) + [ORDINARY, "nothing.example.com"]
+                 for i in range(len(name.split(".")))}
+        self.assertEqual({d: server.site_listed_beneath(d) for d in asked}, {d: walk(d) for d in asked})
+
+
 class History(SiteLists, Api):
     """The history and "Blocked in the last 10 minutes" give the kind's name, and Allow for such a
     row reaches the Pi as it should."""

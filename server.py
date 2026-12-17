@@ -633,6 +633,8 @@ class State:
                             # no entry while that list is not on this computer. Replaced whole, never changed in place
     site_state = {}         # the same keys -> "downloading" or "error" ("idle" when absent), as list_state is
     site_error = {}         # the same keys -> what went wrong with the last download ('' or absent: nothing)
+    site_parents = {}       # every name some listed name sits beneath ("example.net" for "x.example.net") -> its kind,
+                            # for site_listed_beneath(); built with S.dom2svc and replaced whole with it (use_services)
     hints = {}            # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
     own_addresses = set()   # every address this computer has on the home network, one for each connection
     kind_due = {}           # hardware address -> when its lookups are next read for what it is (kinds_from_lookups)
@@ -4473,8 +4475,15 @@ def use_services(named):
     '' beneath a named service). The named service decides everything beneath its own addresses.
     S.svc_names is set before S.dom2svc, so a lookup never finds a service it has no name for.
 
+    S.site_parents is built from the finished map at the same time: every name a listed name sits
+    beneath, down to the last part ("x.example.net" gives "example.net" and "net"), with the kind
+    of the first listed name beneath it in the map's own order. It is what site_listed_beneath()
+    reads, one dictionary lookup in place of a walk through every name on the lists, which
+    "Blocked in the last 10 minutes" would otherwise do for nearly every advert row, every ten
+    seconds while it is open. It costs some memory (docs/KNOWN_ISSUES.md, issue 120).
+
     Called holding site_lists_lock (load_lists(), update_site_list(), remove_site_list()), so that
-    the map always matches S.site_names."""
+    the maps always match S.site_names."""
     named_addresses = {d for v in named for d in v["domains"]}
     owners = {}
     for kind in reversed(list(SITE_LISTS)):
@@ -4484,10 +4493,17 @@ def use_services(named):
     for v in named:
         for d in v["domains"]:
             owners[d] = v["id"]
+    parents = {}
+    for name, svc in owners.items():
+        if svc in SITE_LISTS:
+            parts = name.split(".")
+            for i in range(1, len(parts)):
+                parents.setdefault(".".join(parts[i:]), svc)
     services = list(named) + site_services()
     S.svc_names = {v["id"]: v["name"] for v in services}
     S.services = services
     S.dom2svc = owners
+    S.site_parents = parents
 
 
 def read_download(path, what, read, nothing):
@@ -5639,11 +5655,13 @@ def site_listed_beneath(domain):
     """The kind of site (a key of SITE_LISTS) whose list holds a name beneath this one
     ("x.example.net" for "example.net"), or '' when none does. An allow on this name would let
     that one through as well (decision() looks at every name a lookup sits beneath), so unblock()
-    does not add one without being asked with `kinds`. Reads the whole of S.dom2svc, which is
-    replaced whole and never changed in place, so it is safe to read without a lock; for unblock()
-    and "Blocked in the last 10 minutes" only, never on the lookup path."""
-    tail = "." + domain
-    return next((svc for name, svc in S.dom2svc.items() if svc in SITE_LISTS and name.endswith(tail)), "")
+    does not add one without being asked with `kinds`. One dictionary lookup in S.site_parents
+    (built by use_services() with S.dom2svc, and replaced whole with it, so it is safe to read
+    without a lock), never a walk through the lists: api_blocked_recent() asks it for nearly every
+    advert row, every ten seconds while "Blocked in the last 10 minutes" is open, and a walk
+    through tens of thousands of names for each row would hold up the house's lookups. For
+    unblock() and "Blocked in the last 10 minutes" only, never on the lookup path."""
+    return S.site_parents.get(domain, "")
 
 
 def kind_that_blocks(domain, who, why, detail):
