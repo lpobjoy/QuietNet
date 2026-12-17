@@ -359,15 +359,47 @@ class Easing(Base):
         server.load_schedules()
         house = self.bedtime()                                               # the whole house, at the same number
         self.assertEqual(house["id"], sams["id"])
-        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_CHANGED, None))
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.ease_changed(house), None))
         self.assertIsNone(self.kept(house))
         self.assertTrue(server.schedule_in_force_now(server.S.schedules[0], FRIDAY_NIGHT))
+
+    def test_a_press_refused_because_another_schedule_was_made_at_its_number_names_that_schedule(self):
+        # It must not call the new one "this schedule", the one pressed on, and invite a press there.
+        sams = self.schedule(name="Sam's bedtime")
+        body = drawn({"id": sams["id"], "minutes": 15}, FRIDAY_NIGHT)
+        server.sql("DELETE FROM schedules WHERE id=?", (sams["id"],), commit=True)
+        server.load_schedules()
+        self.bedtime()
+        error, _ = server.ease_schedule(body, FRIDAY_NIGHT)
+        self.assertEqual(error, 'The schedule the page showed there has been changed or replaced since the page was '
+                                'drawn, so nothing has changed. The schedule there now is "Bedtime" for the whole '
+                                'house; check it in the list before pressing again.')
 
     def test_a_press_from_before_the_schedule_was_changed_is_refused(self):
         x = self.bedtime()
         body = drawn({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)
         self.assertIsNone(server.save_schedule(dict(x, scope="all", start="20:30")))
-        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.EASE_CHANGED, None))
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.ease_changed(server.S.schedules[0]), None))
+        self.assertIsNone(self.kept(x))
+
+    def test_a_press_from_before_the_schedule_was_switched_off_says_it_is_switched_off(self):
+        x = self.bedtime()
+        body = drawn({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)           # drawn while it was on
+        server.sql("UPDATE schedules SET enabled=0 WHERE id=?", (x["id"],), commit=True)
+        server.load_schedules()
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT),
+                         ('"Bedtime" is switched off, so it is not blocking anything and there is nothing to ease. '
+                          'Switch it on first if you want it to apply.', None))
+        self.assertIsNone(self.kept(x))
+
+    def test_a_press_from_before_a_schedule_was_switched_on_is_refused_as_changed(self):
+        x = self.bedtime()
+        server.sql("UPDATE schedules SET enabled=0 WHERE id=?", (x["id"],), commit=True)
+        server.load_schedules()
+        body = drawn({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)           # drawn while it was off
+        server.sql("UPDATE schedules SET enabled=1 WHERE id=?", (x["id"],), commit=True)
+        server.load_schedules()
+        self.assertEqual(server.ease_schedule(body, FRIDAY_NIGHT), (server.ease_changed(server.S.schedules[0]), None))
         self.assertIsNone(self.kept(x))
 
     def test_a_press_that_gives_time_off_without_a_mark_is_refused(self):
@@ -503,6 +535,31 @@ class EasingOverTheWeb(Api):
         status, out = self.post("/api/schedule-ease", {"id": self.x["id"], "minutes": 15})     # no mark
         self.assertEqual((status, out), (409, {"error": server.EASE_UNMARKED}))
         self.assertIsNone(self.kept())
+
+    def test_a_press_from_before_a_group_was_deleted_and_another_made_with_the_same_schedule_is_refused(self):
+        # Browser B draws the Little ones' bedtime; browser A deletes the group, makes the Teens and
+        # gives them the same bedtime. B's press must not lift the Teens' bedtime.
+        little = self.ok("/api/group", {"name": "Little ones"})["id"]
+        theirs = self.schedule(**in_force_now(scope="group:%d" % little))
+        body = drawn({"id": theirs["id"], "tonight": True})
+        self.ok("/api/group-delete", {"id": little})
+        teens = self.ok("/api/group", {"name": "Teens"})["id"]
+        now = self.schedule(**in_force_now(scope="group:%d" % teens))
+        self.assertEqual(now["id"], theirs["id"])                           # the schedule's number is used again
+        status, _ = self.post("/api/schedule-ease", body)
+        self.assertEqual(status, 409)
+        self.assertIsNone(next(s for s in server.S.schedules if s["id"] == now["id"])["ease"])
+
+    def test_a_group_made_after_the_highest_numbered_one_is_deleted_gets_a_new_number(self):
+        first = self.ok("/api/group", {"name": "Little ones"})["id"]
+        self.ok("/api/group-delete", {"id": first})
+        self.assertGreater(self.ok("/api/group", {"name": "Teens"})["id"], first)
+
+    def test_a_group_made_after_a_restart_never_gets_the_number_of_one_deleted_before_it(self):
+        first = self.ok("/api/group", {"name": "Little ones"})["id"]
+        self.ok("/api/group-delete", {"id": first})
+        server.init_db()
+        self.assertGreater(self.ok("/api/group", {"name": "Teens"})["id"], first)
 
     def test_the_call_takes_json_only(self):
         status, _ = self.post("/api/schedule-ease", raw=json.dumps({"id": self.x["id"], "minutes": 15}),

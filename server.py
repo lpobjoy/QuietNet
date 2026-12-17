@@ -4601,7 +4601,10 @@ def schedule_mark(x):
     schedule ("mark") and sends it back with every press that gives time off; ease_schedule()
     refuses one that differs. A schedule's number is used again once the highest-numbered one is
     deleted, so a page drawn before that could otherwise ease a different schedule, perhaps the
-    whole house's. Steady: the same for as long as the schedule is not changed."""
+    whole house's. A group is named in it by its number, which is never used again
+    (new_group_number()): otherwise a group deleted with its schedule, and another made with the
+    same schedule, would give that schedule the old one's mark. Steady: the same for as long as the
+    schedule is not changed."""
     return hashlib.sha256(json.dumps([x[k] for k in MARKED]).encode()).hexdigest()[:24]
 
 
@@ -4638,13 +4641,20 @@ class Stale(str):
 # A press that gives time off with no mark, or one that can't be read (an older page).
 EASE_UNMARKED = Stale("The page did not say which schedule it was showing, so nothing has changed and the schedule "
                       "still applies. Reload the page, then press again.")
-# A press whose mark differs from the schedule's now: changed, switched off or on, or deleted and
-# another made at its number since the page was drawn.
-EASE_CHANGED = Stale("This schedule has been changed since the page was drawn, so nothing has changed. The list now "
-                     "shows it as it is; press again if you still want the time off.")
 # A press for a window other than the one it would ease now, when nothing better can be said.
 EASE_OTHER_WINDOW = Stale("What the page showed for this schedule is out of date, so nothing has changed. The list "
                           "now shows it as it is; press again if you still want the time off.")
+
+
+def ease_changed(x):
+    """The refusal (a Stale) of a press whose mark differs from that of `x`, the schedule at its
+    number now: changed, switched on, or deleted and another made at its number since the page
+    was drawn. It names the schedule there now and never calls it the one the owner pressed on,
+    which it may not be: '...The schedule there now is "Bedtime" for the whole house; check it in
+    the list before pressing again.'"""
+    return Stale("The schedule the page showed there has been changed or replaced since the page was drawn, so "
+                 "nothing has changed. The schedule there now is %s; check it in the list before pressing again."
+                 % schedule_label(x))
 
 
 def tonight_word(x):
@@ -4673,8 +4683,9 @@ def ease_schedule(body, now=None):
     (schedule_mark()), and "Not tonight" the "opens" of the window it would ease (ease_opens());
     "minutes" may carry it too. A press with no mark, or whose mark or opening is no longer the
     schedule's, is refused and nothing changes: a schedule's number is used again after a delete,
-    and a press can arrive long after it was made. "Back on now" needs neither: it only ever puts
-    a schedule back in force."""
+    and a press can arrive long after it was made. A mark that differs only because the schedule
+    has been switched off since gets the switched-off sentence. "Back on now" needs neither: it
+    only ever puts a schedule back in force."""
     now = time.time() if now is None else now
     sid, minutes = body.get("id"), body.get("minutes")
     if not isinstance(sid, int) or isinstance(sid, bool):
@@ -4694,8 +4705,10 @@ def ease_schedule(body, now=None):
         x = next((s for s in S.schedules if s["id"] == sid), None)
         if x is None:
             return NO_SUCH_SCHEDULE, None
-        if minutes != 0 and mark != schedule_mark(x):
-            return EASE_CHANGED, None
+        # Switched off since the page was drawn, and nothing else changed: the sentence below says
+        # so, which is truer than "changed or replaced" (it has no buttons now to press again).
+        if minutes != 0 and mark not in (schedule_mark(x), schedule_mark(dict(x, enabled=True))):
+            return ease_changed(x), None
         name = '"%s"' % x["name"]
         if not x["enabled"]:
             return ("%s is switched off, so it is not blocking anything and there is nothing to ease. Switch it on "
@@ -10794,6 +10807,27 @@ def set_internet_off(scope, off):
     return True
 
 
+def new_group_number():
+    """The number for a new group: one more than the highest any group has ever had, kept in the
+    setting `last_group_id` as well as found in the table, so that a number is never used again
+    after its group is deleted (the table's own numbering would give the highest one again). A
+    page drawn before the delete names the group by that number (a schedule's scope `group:N`,
+    in its mark), and must not then reach a different group. Call holding db_lock; the number is
+    noted in the setting, and saved with the caller's commit. A setting that can't be read is
+    taken as none (as is one too big to be a number SQLite can store): the table's highest number
+    still holds."""
+    highest = db.execute("SELECT MAX(id) FROM groups").fetchone()[0] or 0
+    noted = db.execute("SELECT value FROM settings WHERE key='last_group_id'").fetchone()
+    try:
+        last = int(noted[0]) if noted else 0
+    except (TypeError, ValueError):
+        last = 0
+    if last < 2 ** 62:
+        highest = max(highest, last)
+    db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('last_group_id', ?)", (str(highest + 1),))
+    return highest + 1
+
+
 def delete_group(gid):
     """Delete a group and everything that hangs off it: its members' membership, its
     service blocks, its internet switch and its schedules. A schedule of the group's that had time
@@ -11135,7 +11169,8 @@ class Web(BaseHTTPRequestHandler):
                 if gid in S.group_names:
                     db.execute("UPDATE groups SET name=? WHERE id=?", (name, gid))
                 else:
-                    gid = db.execute("INSERT INTO groups(name) VALUES(?)", (name,)).lastrowid
+                    gid = new_group_number()
+                    db.execute("INSERT INTO groups(id, name) VALUES(?,?)", (gid, name))
                 db.commit()
                 S.group_names[gid] = name
             return self.send_json({"ok": True, "id": gid})
