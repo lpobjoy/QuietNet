@@ -2177,8 +2177,8 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
     def test_the_notice_for_a_device_that_is_not_here_says_when_it_was_seen_and_when_it_asked(self):
         notice = self.part("coverageNotice")
         self.assertIn("<b>This device is not on your network now</b>${seen ? ' (last seen ' + seen + ')' : ''}.", notice)
-        self.assertIn("${d.last ? 'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.' : "
-                      "'QuietNet has no record of it asking anything. ' + recordMayBeGone()}", notice)
+        self.assertIn("${noLookupOnRecord(d) ? 'QuietNet has no record of it asking anything. ' + recordMayBeGone() : "
+                      "'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.'}", notice)
         self.assertIn("A phone or laptop that is asleep can read as not here until it wakes.", notice)
 
     def test_no_notice_from_a_pi_that_sends_its_word_says_nothing_can_be_seen_or_blocked(self):
@@ -2198,7 +2198,7 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
         self.assertIn("const setUp = ' <button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how to set it up</button>';",
                       notice)
         self.assertEqual(notice.count("${setUp}"), 3)
-        self.assertIn("${d.last ? '' : setUp}</div>`;", notice)
+        self.assertIn("${noLookupOnRecord(d) ? setUp : ''}</div>`;", notice)
 
     def test_a_device_that_is_asking_quietnet_gets_no_notice(self):
         notice = self.part("coverageNotice")
@@ -2209,8 +2209,9 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
         self.assertIn("const seen = Number(d.seen) > 0 ? esc(longAgo(d.seen)) : '';", notice)
         for raw in re.findall(r"\$\{([^}]*)\}", notice):
             self.assertRegex(raw, r"^(?:esc\(|seen \? ' \((?:last )?seen ' \+ seen \+ '\)' : ''|here|idleReasons\(\)|noRecordReasons\(\)"
-                                  r"|setUp|d\.last \? '' : setUp"
-                                  r"|d\.last \? 'It last asked QuietNet something ' \+ esc\(longAgo\(d\.last\)\))", raw)
+                                  r"|setUp|noLookupOnRecord\(d\) \? setUp : ''"
+                                  r"|noLookupOnRecord\(d\) \? 'QuietNet has no record of it asking anything\. ' \+ recordMayBeGone\(\) "
+                                  r": 'It last asked QuietNet something ' \+ esc\(longAgo\(d\.last\)\))", raw)
 
     # ----- times in words
 
@@ -2254,10 +2255,10 @@ class DashboardGroupReach(unittest.TestCase):
     cards, and the page tried by hand (docs/TESTING.md, "A group's page")."""
 
     NEW_PARTS = ("coverageKind", "groupMembers", "namesInLine", "wordFor", "reachHeadline", "reachNever", "reachCut",
-                 "reachStopped", "reachAway", "reachBypass", "reachThroughRouter", "reachLine", "memberWords", "groupRow",
-                 "viewGroup", "drawGroup", "cardBadges")
-    SENTENCES = ("reachHeadline", "reachNever", "reachCut", "reachStopped", "reachAway", "reachBypass", "reachThroughRouter",
-                 "reachLine")
+                 "reachStopped", "reachAway", "reachAwayUnheard", "noLookupOnRecord", "reachBypass", "reachThroughRouter",
+                 "reachLine", "memberWords", "groupRow", "viewGroup", "drawGroup", "cardBadges")
+    SENTENCES = ("reachHeadline", "reachNever", "reachCut", "reachStopped", "reachAway", "reachAwayUnheard", "reachBypass",
+                 "reachThroughRouter", "reachLine")
 
     @classmethod
     def setUpClass(cls):
@@ -2364,7 +2365,8 @@ class DashboardGroupReach(unittest.TestCase):
         allowed = (r"^(?:num\(n\.\w+\)|n\.all === 2 \? 'both' : 'all ' \+ num\(n\.all\)|who|num\(all\)"
                    r"|namesInLine\(\w+\)|wordFor\(\w+, '[\w ]+', '[\w ]+'\)"
                    r"|n\.all === 1 \? 'not from this group\\'s 1 device itself'\s+: 'from none of this group\\'s ' \+ num\(n\.all\) \+ ' devices themselves'"
-                   r"|never\.length \|\| bypass\.length \? 'warn' : 'info'|say\.join\(' '\))$")
+                   r"|never\.length \|\| unheard\.length \|\| bypass\.length \? 'warn' : 'info'|say\.join\(' '\)"
+                   r"|link\s+\? ' <button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how to set it up</button>' : '')$")
         for name in self.SENTENCES:
             for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
                 self.assertRegex(raw, allowed, (name, raw))
@@ -2385,15 +2387,23 @@ class DashboardGroupReach(unittest.TestCase):
         # Not that the rules reach nothing of it: "Cut live connections" applies them to its connections.
         self.assertNotRegex(never, r"(?i)nothing of (its|theirs)|nothing for these rules")
 
-    def test_a_member_with_nothing_on_record_and_live_connections_cut_is_told_the_rules_still_cut_its_connections(self):
+    def test_a_member_with_nothing_on_record_and_live_connections_cut_is_told_when_the_rules_cut_its_connections(self):
         line = self.part("reachLine")
         self.assertIn("const cut = never.filter(d => d.enforced);", line)
         self.assertIn("if(cut.length) say.push(reachCut(cut));", line)
         self.assertLess(line.index("say.push(reachNever(never));"), line.index("say.push(reachCut(cut));"))
         self.assertIn("${namesInLine(list)} ${wordFor(list, 'has', 'have')} \"Cut live connections\" on, so where that is working, "
-                      "${wordFor(list, 'its', 'their')} connections over IPv4\n    are still cut by this group's internet switch and "
-                      "its \"All internet off\" schedules, and by this group's blocked services wherever other devices' lookups "
-                      "have shown QuietNet their addresses.`;", self.part("reachCut"))
+                      "whenever this group's internet is switched off\n    or one of its \"All internet off\" schedules is in force, "
+                      "${wordFor(list, 'its', 'their')} connections over IPv4 are cut; and ${wordFor(list, 'its', 'their')} connections\n"
+                      "    to this group's blocked services are cut wherever other devices' lookups have shown QuietNet their addresses.`;",
+                      self.part("reachCut"))
+
+    def test_the_cut_sentence_does_not_read_as_the_member_being_cut_off_now(self):
+        # With the group's internet on and no schedule in force nothing is cut, so the switch and the
+        # schedules are said to cut only while the internet is off or a schedule is in force.
+        cut = self.part("reachCut").split("{", 1)[1]
+        self.assertNotRegex(cut, r"(?i)still cut|are cut by")
+        self.assertLess(cut.index("whenever this group's internet is switched off"), cut.index("connections over IPv4 are cut"))
 
     def test_live_connections_are_told_about_by_the_field_the_cards_label_reads(self):
         self.assertIn("${d.enforced ? '<span class=\"badge accent\">Live-enforced</span>' : ''}", self.part("cardBadges"))
@@ -2422,6 +2432,40 @@ class DashboardGroupReach(unittest.TestCase):
         self.assertIn("${wordFor(list, 'is', 'are')} not on your network now; these rules apply to whatever "
                       "${wordFor(list, 'it asks', 'they ask')} QuietNet when ${wordFor(list, 'it is', 'they are')} back.`;",
                       self.part("reachAway"))
+        self.assertIn("if(heard.length) say.push(reachAway(heard));", self.part("reachLine"))
+
+    def test_a_member_that_is_not_here_is_told_apart_by_the_test_its_own_page_uses(self):
+        # The same test decides whether the device's own notice says "no record" and offers the set-up link.
+        self.assertIn("function noLookupOnRecord(d){ return !d.last; }", self.page)
+        self.assertIn("const unheard = away.filter(d => noLookupOnRecord(d)), heard = away.filter(d => !noLookupOnRecord(d));",
+                      self.part("reachLine"))
+        self.assertIn("A phone or laptop that is asleep can read as not here until it wakes.${noLookupOnRecord(d) ? setUp : ''}",
+                      self.part("coverageNotice"))
+
+    def test_a_member_that_is_not_here_with_nothing_on_record_is_told_there_is_no_record_of_it_asking(self):
+        self.assertIn("${namesInLine(list)} ${wordFor(list, 'is', 'are')} not on your network now, and QuietNet has no record of "
+                      "${wordFor(list, 'it', 'them')} asking anything:", self.part("reachAwayUnheard"))
+        self.assertIn("if(unheard.length) say.push(reachAwayUnheard(unheard, !never.length));", self.part("reachLine"))
+
+    def test_a_member_that_is_not_here_with_nothing_on_record_may_be_at_home_and_not_set_up(self):
+        # A silent device with a group drops out of the neighbour table and is not knocked on (known issue 116).
+        self.assertIn("may be out or asleep, or may be at home and not set up to use QuietNet yet (a device that sends QuietNet "
+                      "nothing can read as not here).", self.part("reachAwayUnheard"))
+
+    def test_a_member_that_is_not_here_with_nothing_on_record_is_said_to_have_no_lookups_for_the_rules_until_it_asks(self):
+        self.assertIn("Until ${wordFor(list, 'it asks', 'they ask')}, these rules have none of ${wordFor(list, 'its', 'their')} "
+                      "lookups to apply to.", self.part("reachAwayUnheard"))
+        self.assertNotIn("when ${wordFor(list, 'it is', 'they are')} back", self.part("reachAwayUnheard"))
+
+    def test_a_member_that_is_not_here_with_nothing_on_record_is_offered_the_way_to_set_it_up_once_in_the_line(self):
+        self.assertIn("${link\n      ? ' <button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how to set it up</button>' : ''}",
+                      self.part("reachAwayUnheard"))
+        self.assertIn("reachAwayUnheard(unheard, !never.length)", self.part("reachLine"))
+
+    def test_a_member_that_is_not_here_with_nothing_on_record_is_said_after_those_on_the_network(self):
+        line = self.part("reachLine")
+        self.assertIn("say.push(reachAwayUnheard(", line)
+        self.assertLess(line.index("say.push(reachCut(cut));"), line.index("say.push(reachAwayUnheard("))
 
     def test_the_bypass_sentence_says_what_the_label_means_and_keeps_the_way_to_the_fix(self):
         bypass = self.part("reachBypass")
@@ -2446,8 +2490,9 @@ class DashboardGroupReach(unittest.TestCase):
 
     def test_each_kind_has_its_sentence_only_when_a_member_is_of_that_kind(self):
         line = self.part("reachLine")
-        for start in ("if(never.length) say.push(", "if(cut.length) say.push(", "if(stopped.length) say.push(",
-                      "if(away.length) say.push(", "if(bypass.length) say.push(", "if(aside.length) say.push("):
+        for start in ("if(never.length) say.push(", "if(cut.length) say.push(", "if(unheard.length) say.push(",
+                      "if(stopped.length) say.push(", "if(heard.length) say.push(", "if(bypass.length) say.push(",
+                      "if(aside.length) say.push("):
             self.assertIn(start, line)
 
     def test_the_opening_sentence_is_in_bold_as_a_notice_opens(self):
@@ -2471,8 +2516,11 @@ class DashboardGroupReach(unittest.TestCase):
         self.assertNotRegex(text, r"(?i)router (is passing|passes every)|because your router")
 
     def test_the_line_is_a_warning_only_while_a_member_has_nothing_on_record_or_can_bypass(self):
-        self.assertIn("return `<div class=\"notice ${never.length || bypass.length ? 'warn' : 'info'} group-reach\">${say.join(' ')}</div>`;",
-                      self.part("reachLine"))
+        self.assertIn("return `<div class=\"notice ${never.length || unheard.length || bypass.length ? 'warn' : 'info'} group-reach\">"
+                      "${say.join(' ')}</div>`;", self.part("reachLine"))
+
+    def test_the_line_is_a_warning_while_a_member_that_is_not_here_has_nothing_on_record(self):
+        self.assertRegex(self.part("reachLine"), r"\bunheard\.length \|\|[^?]*\? 'warn' : 'info'")
 
     def test_nothing_in_the_line_calls_a_device_covered_protected_or_safe(self):
         for name in self.SENTENCES + ("memberWords", "namesInLine"):
