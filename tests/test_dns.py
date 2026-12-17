@@ -6,9 +6,12 @@ Run with:  python3 -m unittest discover tests
 
 Standard library only. The "real internet" is a pretend upstream on this computer.
 """
+import contextlib
+import io
 import ipaddress
 import os
 import queue
+import re
 import socket
 import struct
 import sys
@@ -3549,6 +3552,536 @@ class Limits(unittest.TestCase):
         # of the one before had been given back.
         self.assertEqual(len(tried), 3)
         printed.assert_not_called()
+
+
+class TheListenerCarriesOn(Base):
+    """The loop that takes lookups in over UDP is the house's internet. Nothing that goes wrong
+    with one lookup may end it, and a fault that spoils every lookup must not fill the log."""
+
+    def listen(self, incoming, submit=None, rest=None, **stand_ins):
+        """Run udp_server on these (question, address) pairs or errors, one after another, then
+        end it from outside. Each lookup taken in is handed to `submit` in place of the worker
+        team; left out, it is answered there and then. `rest` stands in for time.sleep, which
+        otherwise does nothing here. Returns the addresses whose lookups got as far as a worker,
+        and what was printed."""
+        sock, reached, said = mock.Mock(), [], io.StringIO()
+        sock.recvfrom.side_effect = list(incoming) + [KeyboardInterrupt()]
+
+        def run_now(fn, data, addr, source):
+            """Note the lookup, and answer it straight away as a free worker would."""
+            reached.append(addr[0])
+            (submit or fn)(data, addr, source)
+        stand_ins.setdefault("answer_query", mock.Mock(return_value=None))
+        with mock.patch.multiple(server, Workers=lambda most: mock.Mock(submit=run_now), **stand_ins), \
+                mock.patch.object(server.time, "sleep", rest or (lambda seconds: None)), contextlib.redirect_stdout(said):
+            with self.assertRaises(KeyboardInterrupt):
+                server.udp_server(sock)
+        return reached, said.getvalue()
+
+    def lookups(self, count):
+        """This many lookups, each from a different device."""
+        return [(query("n%d.example.com" % i), ("192.168.1.%d" % (23 + i), 5000)) for i in range(count)]
+
+    def test_an_unexpected_error_while_a_lookup_is_taken_in_does_not_end_the_listener(self):
+        whose = mock.Mock(side_effect=[KeyError("v6"), "192.168.1.24", "192.168.1.25"])
+        reached, _ = self.listen(self.lookups(3), share_key=whose)
+        self.assertEqual(reached, ["192.168.1.24", "192.168.1.25"])
+
+    def test_an_unexpected_error_in_the_receiving_does_not_end_the_listener(self):
+        reached, _ = self.listen([struct.error("unpack requires a buffer of 12 bytes")] + self.lookups(2))
+        self.assertEqual(reached, ["192.168.1.23", "192.168.1.24"])
+
+    def test_an_unexpected_error_handing_a_lookup_to_a_worker_does_not_end_the_listener(self):
+        def refuse(data, addr, source):
+            """The first hand-over fails in a way nobody expected."""
+            if addr[0] == "192.168.1.23":
+                raise MemoryError()
+        reached, _ = self.listen(self.lookups(3), submit=refuse)
+        self.assertEqual(reached, ["192.168.1.23", "192.168.1.24", "192.168.1.25"])
+
+    def test_a_lookup_dropped_by_an_unexpected_error_gives_back_what_it_held(self):
+        """With one slot for the whole house, a later lookup is taken up only if the slot held
+        by the one before was given back."""
+        reached, _ = self.listen(self.lookups(4), submit=mock.Mock(side_effect=MemoryError()), MAX_DNS_WAITING=1)
+        self.assertEqual(len(reached), 4)
+
+    def test_an_unexpected_error_is_said_in_plain_words_with_what_it_cost(self):
+        _, said = self.listen(self.lookups(1), share_key=mock.Mock(side_effect=KeyError("v6")))
+        self.assertEqual(said, "A lookup could not be taken in (KeyError: 'v6'). Lookups left unanswered because of it, "
+                               "which the devices ask again: 1. QuietNet carries on.\n")
+
+    def test_a_fault_that_spoils_every_lookup_is_said_once_not_once_a_lookup(self):
+        _, said = self.listen(self.lookups(50), share_key=mock.Mock(side_effect=KeyError("v6")))
+        self.assertEqual(said.count("\n"), 1)
+
+    def test_a_fault_in_answering_that_spoils_every_lookup_is_said_once_too(self):
+        _, said = self.listen(self.lookups(50), answer_query=mock.Mock(side_effect=ZeroDivisionError("division by zero")))
+        self.assertEqual(said, "A lookup could not be answered (ZeroDivisionError: division by zero). Lookups left "
+                               "unanswered because of it, which the devices ask again: 1. QuietNet carries on.\n")
+
+    def test_a_lookup_that_cannot_be_answered_does_not_stop_the_next_being_answered(self):
+        answers = mock.Mock(side_effect=[ZeroDivisionError("division by zero"), b"answer"])
+        sent = []
+        self.listen(self.lookups(2), answer_query=answers, send_answer=lambda sock, resp, addr, source: sent.append(addr[0]))
+        self.assertEqual(sent, ["192.168.1.24"])
+
+    def test_nothing_is_said_while_all_is_well(self):
+        _, said = self.listen(self.lookups(3))
+        self.assertEqual(said, "")
+
+    def test_the_listener_rests_a_moment_after_an_unexpected_error_in_the_receiving(self):
+        """A receive that fails at once, every time, would otherwise keep a processor busy for
+        nothing for as long as it lasted."""
+        rest = mock.Mock()
+        self.listen([struct.error("unpack requires a buffer of 12 bytes")] * 3 + self.lookups(1), rest=rest)
+        self.assertEqual(rest.call_args_list, [mock.call(server.RECEIVE_PAUSE)] * 3)
+
+    def test_the_rest_after_a_fault_in_the_receiving_is_short(self):
+        """Lookups are not being taken in meanwhile."""
+        self.assertTrue(0 < server.RECEIVE_PAUSE <= 0.25)
+
+    def test_the_listener_does_not_rest_between_ordinary_lookups(self):
+        rest = mock.Mock()
+        self.listen(self.lookups(3), rest=rest)
+        rest.assert_not_called()
+
+    def test_the_listener_does_not_rest_after_a_lookup_it_could_not_take_in(self):
+        """That fault waited for a lookup to arrive, so it can't spin."""
+        rest = mock.Mock()
+        self.listen(self.lookups(3), share_key=mock.Mock(side_effect=KeyError("v6")), rest=rest)
+        rest.assert_not_called()
+
+    def with_a_made_up_clock(self):
+        """Give the listener's fault lines a clock the test moves (self.now), in place of the
+        steady one. Returns the stand-in for Faults to hand to listen()."""
+        self.now = 1000.0
+        real = server.Faults
+        return lambda what, lost="": real(what, lost, clock=lambda: self.now)
+
+    def test_a_fault_that_has_stopped_is_summed_up_at_the_first_lookup_after_the_hour(self):
+        """Three lookups are spoilt, the fourth is taken in an hour later, and all is well again
+        by the fifth. The first was said at once; the two counted after it must not go unsaid."""
+        faults = self.with_a_made_up_clock()
+
+        def whose(address):
+            """The first three lookups can't be taken in. The fourth comes an hour on."""
+            whose.asked += 1
+            if whose.asked <= 3:
+                raise KeyError("v6")
+            if whose.asked == 4:
+                self.now += 3600
+            return address
+        whose.asked = 0
+        _, said = self.listen(self.lookups(5), share_key=whose, Faults=faults)
+        self.assertEqual(said.splitlines()[1:],
+                         ["A lookup could not be taken in: that happened 2 more times after it was last said. Lookups "
+                          "left unanswered because of it, which the devices ask again: 2. QuietNet carries on."])
+
+    def test_a_fault_in_answering_that_has_stopped_is_summed_up_after_the_hour_too(self):
+        faults = self.with_a_made_up_clock()
+
+        def answer(data, address, forward):
+            """The first three lookups can't be answered. The fourth comes an hour on."""
+            answer.asked += 1
+            if answer.asked <= 3:
+                raise ZeroDivisionError("division by zero")
+            if answer.asked == 4:
+                self.now += 3600
+        answer.asked = 0
+        _, said = self.listen(self.lookups(5), answer_query=answer, Faults=faults)
+        self.assertEqual(said.splitlines()[1:],
+                         ["A lookup could not be answered: that happened 2 more times after it was last said. Lookups "
+                          "left unanswered because of it, which the devices ask again: 2. QuietNet carries on."])
+
+    def test_only_an_ordinary_error_is_caught_so_the_end_of_the_program_is_never_held_up(self):
+        sock = mock.Mock()
+        sock.recvfrom.side_effect = self.lookups(1)
+        with mock.patch.object(server, "share_key", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                server.udp_server(sock)
+
+
+class LookupsOverTCPCarryOn(Base):
+    """A lookup over TCP has a thread of its own, so a fault in answering one can't end the
+    listener. But left to Python's socketserver it prints a traceback for every connection,
+    without limit. The handler says it as the UDP listener does: once, then at most once an
+    hour. Each connection here is handled on the test's own thread, over a pair of sockets
+    joined to each other inside this computer."""
+
+    PHONE = ("192.168.1.23", 5000)
+
+    def setUp(self):
+        """A TCP listener that is never started, a fault line of the tests' own with a clock
+        they move (self.now), and answers that the tests choose (self.answers)."""
+        super().setUp()
+        self.now = 1000.0
+        self.real = server.TCP_NOT_ANSWERED
+        fresh = mock.patch.object(server, "TCP_NOT_ANSWERED",
+                                  server.Faults(self.real.what, self.real.lost, clock=lambda: self.now))
+        fresh.start()
+        self.addCleanup(fresh.stop)
+        self.answers = mock.Mock(return_value=None)
+        answering = mock.patch.object(server, "answer_query", self.answers)
+        answering.start()
+        self.addCleanup(answering.stop)
+        self.srv = server.TCPServer(("127.0.0.1", 0), server.TCPHandler)
+        self.addCleanup(self.srv.server_close)
+        self.said = io.StringIO()               # everything printed, by QuietNet or by Python
+
+    def connection(self, sends=None):
+        """A connection as the listener would have accepted it, with these bytes already sent
+        down it: a whole lookup unless told otherwise. Returns the listener's end and the
+        device's end."""
+        here, there = socket.socketpair()
+        self.addCleanup(here.close)
+        self.addCleanup(there.close)
+        data = query("www.bbc.co.uk")
+        there.sendall(len(data).to_bytes(2, "big") + data if sends is None else sends)
+        return here, there
+
+    def ask(self, sends=None, hang_up=False):
+        """One connection from the phone, taken up and handled just as the listener does it
+        (take_slot, then process_request_thread). `hang_up` closes the device's end before it
+        is handled. Returns the reply the device got, without its two-byte length, or b""."""
+        here, there = self.connection(sends)
+        if hang_up:
+            there.close()
+        self.assertTrue(self.srv.take_slot(self.PHONE))
+        with contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
+            self.srv.process_request_thread(here, self.PHONE)
+        if hang_up:
+            return b""
+        there.settimeout(5)                     # never waited for: the listener's end is closed by now
+        reply = b""
+        while True:
+            more = there.recv(4096)
+            if not more:
+                return reply[2:]
+            reply += more
+
+    def broken(self, times):
+        """Have the answering fail this many times in a way nobody expected, then work."""
+        self.answers.side_effect = [ZeroDivisionError("division by zero")] * times + [None] * 100
+
+    def test_an_unexpected_error_in_answering_a_lookup_over_tcp_does_not_escape_the_handler(self):
+        self.broken(1)
+        here, _ = self.connection()
+        with contextlib.redirect_stdout(self.said):
+            server.TCPHandler(here, self.PHONE, self.srv)       # handles the connection, and raises nothing
+        self.assertEqual(self.answers.call_count, 1)
+
+    def test_an_unexpected_error_over_tcp_is_said_in_plain_words_with_what_it_cost(self):
+        self.broken(1)
+        self.ask()
+        self.assertEqual(self.said.getvalue(),
+                         "A lookup over TCP could not be answered (ZeroDivisionError: division by zero). Lookups left "
+                         "unanswered because of it, which the devices ask again: 1. QuietNet carries on.\n")
+
+    def test_a_fault_that_spoils_every_lookup_over_tcp_is_said_once_not_once_a_connection(self):
+        self.broken(50)
+        for _ in range(50):
+            self.ask()
+        self.assertEqual(self.said.getvalue().count("\n"), 1)
+
+    def test_no_traceback_is_printed_for_a_lookup_over_tcp_that_could_not_be_answered(self):
+        """Python's socketserver prints one for every connection whose handler raises."""
+        self.broken(3)
+        for _ in range(3):
+            self.ask()
+        self.assertNotIn("Traceback", self.said.getvalue())
+
+    def test_the_next_lookup_over_tcp_is_still_answered(self):
+        self.answers.side_effect = [ZeroDivisionError("division by zero"), b"the answer"]
+        self.assertEqual((self.ask(), self.ask()), (b"", b"the answer"))
+
+    def test_a_connection_whose_lookup_could_not_be_answered_gives_back_its_slot_and_its_devices_share(self):
+        self.broken(1)
+        self.ask()
+        self.assertEqual((self.srv.shares.count, self.srv.holders), ({}, {}))
+
+    def test_the_house_gets_its_tcp_slot_back_when_a_lookup_could_not_be_answered(self):
+        """With one connection for the whole house, the second is taken up only if the slot
+        held by the first was given back (ask() checks that each is taken up)."""
+        self.srv.slots = threading.BoundedSemaphore(1)
+        self.broken(2)
+        self.ask()
+        self.ask()
+        self.assertEqual(self.answers.call_count, 2)
+
+    def test_a_fault_over_tcp_that_has_stopped_is_summed_up_at_the_first_connection_after_the_hour(self):
+        """Three lookups are spoilt and the fourth comes an hour later, when all is well again.
+        The first was said at once; the two counted after it must not go unsaid."""
+        self.broken(3)
+        for _ in range(3):
+            self.ask()
+        self.now += 3600
+        self.ask()
+        self.assertEqual(self.said.getvalue().splitlines()[1:],
+                         ["A lookup over TCP could not be answered: that happened 2 more times after it was last said. "
+                          "Lookups left unanswered because of it, which the devices ask again: 2. QuietNet carries on."])
+
+    def test_a_connection_that_closes_before_its_question_has_come_is_dropped_without_a_word(self):
+        """Not a fault in QuietNet: devices and port scanners do this all day."""
+        self.ask(sends=b"\x00", hang_up=True)
+        self.assertEqual((self.said.getvalue(), self.answers.call_count), ("", 0))
+
+    def test_a_device_that_hangs_up_before_its_answer_is_sent_is_dropped_without_a_word(self):
+        """Its whole question had arrived, so the lookup is answered and the sending fails."""
+        self.answers.return_value = b"the answer"
+        self.ask(hang_up=True)
+        self.assertEqual((self.said.getvalue(), self.answers.call_count), ("", 1))
+
+    def test_nothing_is_said_over_tcp_while_all_is_well(self):
+        self.answers.return_value = b"the answer"
+        self.ask()
+        self.assertEqual(self.said.getvalue(), "")
+
+    def test_only_an_ordinary_error_is_caught_over_tcp_so_the_end_of_the_program_is_never_held_up(self):
+        self.answers.side_effect = SystemExit()
+        here, _ = self.connection()
+        with self.assertRaises(SystemExit):
+            server.TCPHandler(here, self.PHONE, self.srv)
+
+    def test_the_fault_line_for_tcp_is_quiet_for_an_hour_by_the_steady_clock(self):
+        self.assertEqual((self.real.quiet, self.real.__dict__["_clock"]), (server.FAULT_QUIET, time.monotonic))
+
+
+class SayingAFaultOnce(unittest.TestCase):
+    """Faults: what a loop that must carry on uses to say what went wrong without filling the
+    log, which on a Pi is kept by Docker on the SD card."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.said = io.StringIO()
+        self.faults = server.Faults("Could not save the history", "Lookups lost: %d", quiet=3600, clock=lambda: self.now)
+
+    def note(self, error=None, count=1):
+        """Note one fault, keeping what is printed."""
+        with contextlib.redirect_stdout(self.said):
+            return self.faults.note(error, count)
+
+    def test_the_first_fault_is_said_at_once(self):
+        self.assertTrue(self.note(KeyError("device")))
+        self.assertEqual(self.said.getvalue(), "Could not save the history (KeyError: 'device'). Lookups lost: 1. "
+                                               "QuietNet carries on.\n")
+
+    def test_the_same_fault_a_moment_later_says_nothing(self):
+        self.note(KeyError("device"))
+        self.now += 1
+        self.assertFalse(self.note(KeyError("device")))
+        self.assertEqual(self.said.getvalue().count("\n"), 1)
+
+    def test_a_different_fault_a_moment_later_says_nothing_either(self):
+        """A fault whose words differ each time (they name the address, say) would otherwise
+        get through once a lookup."""
+        self.note(KeyError("192.168.1.23"))
+        self.now += 1
+        self.assertFalse(self.note(KeyError("192.168.1.24")))
+
+    def test_a_thousand_faults_in_an_hour_make_one_line(self):
+        for _ in range(1000):
+            self.note(KeyError("device"))
+            self.now += 3
+        self.assertEqual(self.said.getvalue().count("\n"), 1)
+
+    def test_a_fault_still_happening_an_hour_on_is_said_again_with_how_often_and_what_it_cost(self):
+        for _ in range(4):
+            self.note(KeyError("device"), count=10)
+        self.now += 3600
+        self.note(OSError(28, "No space left on device"), count=5)
+        self.assertEqual(self.said.getvalue().splitlines()[1],
+                         "Could not save the history (OSError: [Errno 28] No space left on device), and this has gone "
+                         "wrong 4 times since it was last said. Lookups lost: 35. QuietNet carries on.")
+
+    def test_the_line_is_kept_in_the_log_the_dashboard_can_read(self):
+        self.note(KeyError("device"))
+        self.assertIn("Could not save the history", server.LOG.since(None, 1)[0][0][3])
+
+    def test_a_fault_with_no_error_to_show_is_said_without_one(self):
+        self.note(None, count=3)
+        self.assertEqual(self.said.getvalue(), "Could not save the history. Lookups lost: 3. QuietNet carries on.\n")
+
+    def test_a_fault_that_cost_nothing_does_not_say_what_it_cost(self):
+        self.note(KeyError("device"), count=0)
+        self.assertEqual(self.said.getvalue(), "Could not save the history (KeyError: 'device'). QuietNet carries on.\n")
+
+    def test_a_fault_in_the_saying_itself_is_not_raised(self):
+        with mock.patch.object(server, "say", side_effect=OSError("the output is closed")):
+            self.assertFalse(self.faults.note(KeyError("device")))
+
+    def flush(self):
+        """Say what has been counted and not said, if it is due, keeping what is printed."""
+        with contextlib.redirect_stdout(self.said):
+            return self.faults.flush()
+
+    def a_fault_for_ten_minutes(self):
+        """A fault once a second for ten minutes, costing forty lookups each time, which then
+        stops by itself. Only the first is said as it happens."""
+        for _ in range(600):
+            self.note(None, count=40)
+            self.now += 1
+
+    def test_a_fault_that_stops_within_the_hour_is_summed_up_when_the_hour_is_over(self):
+        """With no new fault to bring a line: the 599 counted after the first would otherwise
+        never be said, or be said days later in the line for some other fault."""
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.assertTrue(self.flush())
+        self.assertEqual(self.said.getvalue().splitlines()[1],
+                         "Could not save the history: that happened 599 more times after it was last said. Lookups "
+                         "lost: 23960. QuietNet carries on.")
+
+    def test_the_lines_together_say_everything_that_was_lost(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.assertEqual(sum(int(n) for n in re.findall(r"Lookups lost: (\d+)", self.said.getvalue())), 600 * 40)
+
+    def test_what_was_counted_is_not_summed_up_before_the_hour_is_over(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 2999                    # a second short of the hour since the first line
+        self.assertFalse(self.flush())
+        self.assertEqual(self.said.getvalue().count("\n"), 1)
+
+    def test_what_was_summed_up_is_not_said_a_second_time(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.now += 7200
+        self.assertFalse(self.flush())
+        self.assertEqual(self.said.getvalue().count("\n"), 2)
+
+    def test_a_later_fault_does_not_claim_what_an_earlier_one_cost(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.now += 86400
+        self.note(KeyError("device"), count=5)
+        self.assertEqual(self.said.getvalue().splitlines()[2],
+                         "Could not save the history (KeyError: 'device'). Lookups lost: 5. QuietNet carries on.")
+
+    def test_a_fault_soon_after_a_summing_up_waits_its_hour_like_any_other(self):
+        """The summing up is a line too: at most one an hour, whichever kind."""
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        self.flush()
+        self.now += 60
+        self.assertFalse(self.note(KeyError("device")))
+
+    def test_one_fault_counted_and_not_said_is_summed_up_in_the_singular(self):
+        self.note(KeyError("device"))
+        self.note(KeyError("device"), count=0)
+        self.now += 3600
+        self.flush()
+        self.assertEqual(self.said.getvalue().splitlines()[1],
+                         "Could not save the history: that happened 1 more time after it was last said. "
+                         "QuietNet carries on.")
+
+    def test_there_is_nothing_to_sum_up_when_every_fault_was_said(self):
+        self.note(KeyError("device"))
+        self.now += 7200
+        self.assertFalse(self.flush())
+
+    def test_there_is_nothing_to_sum_up_when_nothing_went_wrong(self):
+        self.assertFalse(self.flush())
+        self.assertEqual(self.said.getvalue(), "")
+
+    def test_looking_for_something_to_sum_up_takes_no_lock_while_there_is_nothing(self):
+        """It is called for every lookup taken in, so it must cost next to nothing."""
+        self.faults._lock = None            # anything that tried to take it would fail
+        with mock.patch.object(server, "say") as said:
+            self.assertFalse(self.faults.flush())
+        said.assert_not_called()
+
+    def test_a_fault_in_the_summing_up_itself_is_not_raised(self):
+        self.a_fault_for_ten_minutes()
+        self.now += 3000
+        with mock.patch.object(server, "say", side_effect=OSError("the output is closed")):
+            self.assertFalse(self.faults.flush())
+
+    def test_the_time_of_day_changing_does_not_bring_a_line_forward(self):
+        """It goes by the steady clock: a Pi's time of day jumps when it first hears the time."""
+        self.assertIs(server.Faults("x").__dict__["_clock"], time.monotonic)
+
+    def test_an_hour_is_the_gap_unless_another_is_asked_for(self):
+        self.assertEqual((server.Faults("x").quiet, server.FAULT_QUIET), (3600, 3600))
+
+
+class TheHistoryQueue(Base):
+    """The queue of lookups waiting to be saved has an upper limit, and a lookup never waits
+    for room in it."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server.S, "history_dropped", 0)
+        server.S.history_dropped = 0
+
+    def a_queue_of(self, most):
+        """Put a queue with room for `most` lookups in place of the real one for this test. It
+        fails the test, where the real one would wait for ever, if anything asks it to wait for
+        room."""
+        test = self
+
+        class NeverWaitedOn(queue.Queue):
+            """A queue that refuses to be waited on for room."""
+
+            def put(self, item, block=True, timeout=None):
+                """Put the item if there is room; never wait for any."""
+                test.assertFalse(block, "a lookup was about to wait for room in the history queue")
+                super().put(item, block, timeout)
+        swap = mock.patch.object(server, "log_q", NeverWaitedOn(most))
+        swap.start()
+        self.addCleanup(swap.stop)
+        return server.log_q
+
+    def test_the_queue_has_an_upper_limit(self):
+        self.assertEqual(server.log_q.maxsize, server.MAX_HISTORY_WAITING)
+        self.assertGreater(server.MAX_HISTORY_WAITING, 0)
+
+    def test_the_limit_leaves_room_for_the_minutes_a_move_holds_up_the_saving(self):
+        """Ten minutes of a house making fifty lookups a second."""
+        self.assertGreaterEqual(server.MAX_HISTORY_WAITING, 10 * 60 * 50)
+
+    def test_the_queue_cannot_grow_beyond_its_limit(self):
+        waiting = self.a_queue_of(3)
+        for i in range(10):
+            server.note_lookup(KID, "n%d.example.com" % i, 0)
+        self.assertEqual(waiting.qsize(), 3)
+
+    def test_a_lookup_that_finds_the_queue_full_is_counted(self):
+        self.a_queue_of(3)
+        for i in range(10):
+            server.note_lookup(KID, "n%d.example.com" % i, 0)
+        self.assertEqual(server.S.history_dropped, 7)
+
+    def test_a_full_queue_never_makes_a_lookup_wait(self):
+        """The stand-in queue fails the test if it is asked to wait; the real one would hang."""
+        self.a_queue_of(1)
+        server.note_lookup(KID, "first.example.com", 0)
+        server.note_lookup(KID, "second.example.com", 0)        # returns at once
+        self.assertEqual(server.S.history_dropped, 1)
+
+    def test_a_lookup_is_never_asked_to_wait_even_when_there_is_room(self):
+        waiting = self.a_queue_of(5)
+        server.note_lookup(KID, "first.example.com", 0)
+        self.assertEqual(waiting.qsize(), 1)
+
+    def test_a_lookup_is_still_answered_while_the_queue_is_full(self):
+        self.a_queue_of(1)
+        server.note_lookup(KID, "first.example.com", 0)
+        resp = server.answer_query(query("www.bbc.co.uk"), KID, fake_answer)
+        self.assertEqual(resp[-4:], bytes([93, 184, 216, 34]))
+
+    def test_a_blocked_lookup_is_still_blocked_while_the_queue_is_full(self):
+        self.a_queue_of(1)
+        server.note_lookup(KID, "first.example.com", 0)
+        self.assertTrue(is_blocked("stats.g.doubleclick.net", KID))
+
+    def test_the_lookups_kept_are_the_ones_that_were_waiting_first(self):
+        waiting = self.a_queue_of(2)
+        for i in range(4):
+            server.note_lookup(KID, "n%d.example.com" % i, 0)
+        self.assertEqual([waiting.get_nowait()[2] for _ in range(2)], ["n0.example.com", "n1.example.com"])
 
 
 class WorkerTeam(unittest.TestCase):

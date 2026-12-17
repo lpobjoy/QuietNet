@@ -85,7 +85,7 @@ def is_blocked(name, client):
 _open_the_database = server.init_db
 
 
-def init_db_closing_the_old_connection():
+def init_db_closing_the_old_connection(*args, **kwargs):
     """server.init_db(), followed by closing the database connection it replaced.
 
     QuietNet opens its database once, at start-up. The tests open it again and again: Base.setUp
@@ -99,7 +99,7 @@ def init_db_closing_the_old_connection():
     The old connection is closed while holding db_lock, so no other thread is part-way through
     using it. Only a real connection is closed: a test may have put a stand-in in its place."""
     old = server.db
-    _open_the_database()
+    _open_the_database(*args, **kwargs)
     if isinstance(old, sqlite3.Connection) and old is not server.db:
         with server.db_lock:
             old.close()
