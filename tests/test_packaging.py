@@ -2365,7 +2365,7 @@ class DashboardGroupReach(unittest.TestCase):
         allowed = (r"^(?:num\(n\.\w+\)|n\.all === 2 \? 'both' : 'all ' \+ num\(n\.all\)|who|num\(all\)"
                    r"|namesInLine\(\w+\)|wordFor\(\w+, '[\w ]+', '[\w ]+'\)"
                    r"|n\.all === 1 \? 'not from this group\\'s 1 device itself'\s+: 'from none of this group\\'s ' \+ num\(n\.all\) \+ ' devices themselves'"
-                   r"|never\.length \|\| unheard\.length \|\| bypass\.length \? 'warn' : 'info'|say\.join\(' '\)"
+                   r"|never\.length \|\| unheard\.length \|\| bypass\.length \? 'warn' : 'info'|say\.map\(s => '<p>' \+ s \+ '</p>'\)\.join\(''\)"
                    r"|link\s+\? ' <button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how to set it up</button>' : '')$")
         for name in self.SENTENCES:
             for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
@@ -2516,8 +2516,18 @@ class DashboardGroupReach(unittest.TestCase):
         self.assertNotRegex(text, r"(?i)router (is passing|passes every)|because your router")
 
     def test_the_line_is_a_warning_only_while_a_member_has_nothing_on_record_or_can_bypass(self):
-        self.assertIn("return `<div class=\"notice ${never.length || unheard.length || bypass.length ? 'warn' : 'info'} group-reach\">"
-                      "${say.join(' ')}</div>`;", self.part("reachLine"))
+        self.assertIn("return `<div class=\"notice ${never.length || unheard.length || bypass.length ? 'warn' : 'info'} group-reach\">",
+                      self.part("reachLine"))
+
+    def test_each_sentence_of_the_line_is_a_paragraph_of_its_own_so_a_phone_does_not_show_one_block(self):
+        self.assertIn("${say.map(s => '<p>' + s + '</p>').join('')}</div>`;", self.part("reachLine"))
+        self.assertNotIn("say.join(' ')", self.part("reachLine"))
+        self.assertIn(".group-reach p{margin:0 0 8px}.group-reach p:last-child{margin:0}", self.css)
+
+    def test_the_devices_card_does_not_promise_that_everything_above_applies_to_every_member(self):
+        frame = self.part("viewGroup")
+        self.assertNotIn("Everything above applies", frame)
+        self.assertIn('<p class="meta">The rules above are for these devices.</p>', frame)
 
     def test_the_line_is_a_warning_while_a_member_that_is_not_here_has_nothing_on_record(self):
         self.assertRegex(self.part("reachLine"), r"\bunheard\.length \|\|[^?]*\? 'warn' : 'info'")

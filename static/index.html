@@ -239,6 +239,7 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
    is on the network chooses and which may be one long run with no space in it: they may break
    anywhere, so that they wrap on a phone and never push the page wider than its screen. */
 .group-reach,.members .item .info{overflow-wrap:anywhere}
+.group-reach p{margin:0 0 8px}.group-reach p:last-child{margin:0}
 /* What was typed, shown back when nothing matches. It may be one long run with no space in it (a
    whole IPv6 address); without this it would push the page wider than a phone's screen. */
 .looked-for{overflow-wrap:anywhere}
@@ -2478,7 +2479,7 @@ function reachLine(members){
   if(heard.length) say.push(reachAway(heard));
   if(bypass.length) say.push(reachBypass(bypass, n.all));
   if(aside.length) say.push(`${namesInLine(aside)} ${wordFor(aside, 'is', 'are')} not counted here: this computer and your router never are.`);
-  return `<div class="notice ${never.length || unheard.length || bypass.length ? 'warn' : 'info'} group-reach">${say.join(' ')}</div>`;
+  return `<div class="notice ${never.length || unheard.length || bypass.length ? 'warn' : 'info'} group-reach">${say.map(s => '<p>' + s + '</p>').join('')}</div>`;
 }
 // What a member's row says after its address: the words its card has where its figures would go
 // (coverageWords: not on the network, on it with nothing on record, last asked some days ago, or,
@@ -2518,7 +2519,7 @@ function viewGroup(){
     ${controls('group:' + g.id, 'this group')}
     <section class="card members" aria-labelledby="membersTitle">
       <h2 id="membersTitle">Devices in this group</h2>
-      <p class="meta">Everything above applies to these devices.</p>
+      <p class="meta">The rules above are for these devices.</p>
       <ul class="list" id="groupInside"></ul>
       <h3>Add a device to ${esc(g.name)}</h3>
       <ul class="list others" id="groupOthers"></ul>
