@@ -1185,12 +1185,10 @@ def init_db(in_memory=False):
             db.commit()
         except sqlite3.OperationalError:
             pass                                                   # already there
-    try:
-        # A schedule's time off for tonight ("15 more minutes", "Not tonight"): see ease_of().
-        db.execute("ALTER TABLE schedules ADD COLUMN ease TEXT")  # added in December 2026; older databases lack it
-        db.commit()
-    except sqlite3.OperationalError:
-        pass                                                       # already there
+    # A schedule's time off for tonight ("15 more minutes", "Not tonight"): see ease_of(). Added in
+    # December 2026; older databases lack it. If it can't be added now (a full disk, or another
+    # program holding the database), the schedules are still read, with no time off (ease_column()).
+    ease_column(add=True)
     S.shared_macs ={mac for (mac,) in sql("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
     S.other_dns_all = get_setting("other_dns_all", "0") == "1"
     S.no_ipv6_all = get_setting("no_ipv6_all", "0") == "1"
@@ -4346,14 +4344,38 @@ def is_junk(domain):
     return any(s in S.junk_builtin or s in S.junk_community or s in S.junk_amazon for s in names)
 
 
+def ease_column(add=False):
+    """Does the schedules table have its `ease` column (a schedule's time off for tonight)? With
+    `add`, one that is missing is added first, if it can be.
+
+    An older database gains the column at the first start of this version (init_db()). That
+    needs a write, and a write can fail where a read does not: a full SD card, or another program
+    holding the database. The schedules must still be read then, or the start would fall back on
+    running the whole house with no rules at all (run_without_saved_data()): load_schedules()
+    reads them with no time off, which leaves every schedule in force, and whatever would save
+    or clear an ease asks for the column again first (add=True), so it is added as soon as a
+    write works. Never raises for a write that fails; reads only the table's description."""
+    if "ease" in {r[1] for r in sql("PRAGMA table_info(schedules)")}:
+        return True
+    if not add:
+        return False
+    try:
+        sql("ALTER TABLE schedules ADD COLUMN ease TEXT", commit=True)
+    except sqlite3.OperationalError:
+        return False                       # can't be written now; tried again at the next change
+    return True
+
+
 def load_schedules():
     """Reload every schedule from the database into S.schedules, and clear the short-lived
     cache of which ones are in force. A schedule's time off for tonight, if it has one, is read
-    with it ("ease", see ease_of(); None for none)."""
+    with it ("ease", see ease_of(); None for none). On a database that has not yet gained the
+    column for it (ease_column()) every schedule is read with none, so each is in force as saved."""
+    ease = "ease" if ease_column() else "NULL"
     S.schedules = [
         {"id": r[0], "name": r[1], "scope": r[2], "days": [int(c) for c in r[3]], "start": r[4], "end": r[5],
          "off": bool(r[6]), "services": json.loads(r[7]), "enabled": bool(r[8]), "ease": ease_of(r[9])}
-        for r in sql("SELECT id,name,scope,days,t_from,t_to,off,services,enabled,ease FROM schedules ORDER BY id")]
+        for r in sql("SELECT id,name,scope,days,t_from,t_to,off,services,enabled,%s FROM schedules ORDER BY id" % ease)]
     S.sched_cache = (0.0, [])
     rules_changed()
 
@@ -4475,6 +4497,16 @@ def window_now(x, now):
     return clock_moment(now, -1, start), clock_moment(now, 0, end)  # the morning part: it opened yesterday
 
 
+def morning_end(x, now):
+    """Is `now` in the morning end of this schedule's window: the part after midnight of a window
+    that opened the evening before (02:00 or 06:30 in a bedtime from 21:00 to 07:00)? Goes by the
+    window alone. "Not tonight" then means the rest of that night, which ends that morning; the
+    page words its button and its time off by the window's end instead ("Off until 07:00"), so
+    that nobody takes it for tonight's bedtime, which still applies."""
+    window = window_now(x, now)
+    return bool(window) and window[0] < clock_moment(now, 0, "00:00")
+
+
 def window_later_today(x, now):
     """(opens, closes) of this schedule's window that opens later on the day `now` falls on (by
     this computer's clock), or None. "Not tonight" pressed before bedtime eases that window; one
@@ -4550,6 +4582,10 @@ EASE_WORDS = {15: "another 15 minutes", 30: "another half an hour", 60: "another
 NO_SUCH_SCHEDULE = ("QuietNet has no such schedule: it may have been deleted from another browser. "
                     "The list of schedules now shows what there is.")
 EASE_CHOICES = "Please choose 15, 30 or 60 more minutes, Not tonight, or Back on now."
+# An older database that could not yet be given the column an ease is kept in (ease_column()).
+EASE_UNSAVED = ("QuietNet could not save the time off, because it cannot write to its saved data just now (the "
+                "disk may be full). Nothing has changed and the schedule still applies. Try again in a minute; "
+                "if it goes on, restart QuietNet.")
 
 
 def tonight_word(x):
@@ -4592,6 +4628,8 @@ def ease_schedule(body, now=None):
                     "first if you want it to apply." % name), None
         if minutes == 0:
             answer, line = end_ease(x, now)
+        elif not ease_column(add=True):
+            return EASE_UNSAVED, None
         else:
             error, answer, line = give_ease(x, minutes, now)
             if error:
@@ -4608,12 +4646,13 @@ def give_ease(x, minutes, now):
     name, tonight = '"%s"' % x["name"], tonight_word(x)
     window = window_now(x, now)
     if minutes is None:
+        morning = morning_end(x, now)       # the rest of a night that opened yesterday, not tonight's
         window = window or window_later_today(x, now)
         if window is None:
             coming = next_opening(x, now)
             return ("%s is not on now and does not come on again today, so there is nothing to ease %s.%s"
                     % (name, tonight, " It next comes on at %s." % clock_words(coming, now) if coming else "")), None, ""
-        until, capped, words = window[1], False, "for " + tonight
+        until, capped, words = window[1], False, "for the rest of the night" if morning else "for " + tonight
     else:
         if window is None:
             later = (" To keep it off when it comes on later today, choose Not %s." % tonight
@@ -4627,7 +4666,10 @@ def give_ease(x, minutes, now):
     load_schedules()                        # S and the cache follow the database; the enforcer's plan is made afresh
     back = next_opening(x, until)
     again = " It comes on again by itself at %s." % clock_words(back, now) if back else ""
-    if minutes is None:
+    if minutes is None and morning:
+        said = ("%s is off for the rest of the night, until %s.%s To keep it off tonight as well, choose Not "
+                "tonight after %s." % (name, clock_words(until, now), again, clock_words(until, now)))
+    elif minutes is None:
         said = ("%s is off for the rest of %s, until %s.%s" % (name, tonight, clock_words(until, now), again)
                 if window[0] <= now else "%s will not come on %s.%s" % (name, tonight, again))
     elif capped:
@@ -4662,12 +4704,14 @@ def end_ease(x, now):
             "The schedule %s is back on: its time off was ended from the dashboard." % schedule_label(x))
 
 
-def ease_ended(x, why):
+def ease_ended(x, why, label=None):
     """Say in the log that a schedule's time off ended because of something done to the
-    schedule itself (`why`: "it was changed", "it was switched off", "it was deleted"). Says
-    nothing for a schedule that had none, or whose time off had already run out."""
+    schedule itself (`why`: "it was changed", "it was switched off", "it was deleted", "its
+    group was deleted"). Says nothing for a schedule that had none, or whose time off had already
+    run out. `label` is the schedule in words (schedule_label()) when it must be worked out
+    before whatever it names is gone, as a deleted group's name is."""
     if x is not None and eased(x, time.time()):
-        say("The time off given to the schedule %s ended because %s." % (schedule_label(x), why))
+        say("The time off given to the schedule %s ended because %s." % (label or schedule_label(x), why))
 
 
 def tidy_eases(now=None):
@@ -10543,13 +10587,16 @@ def api_schedules():
     not "On right now"). A schedule for one device carries the device's number in "device"
     (null otherwise), and its "scope" is given as the dashboard understands it (see
     shown_scope). "eased" is its time off for tonight as the page shows it (eased_view(), null
-    for none) and "offer" what the page may offer for it now (ease_offer())."""
+    for none), "offer" what the page may offer for it now (ease_offer()), and "morning" whether
+    its window is in its morning end now (morning_end()), when "Not tonight" and "Off tonight"
+    would not be true and the page words them by the window's end instead."""
     now, out = time.time(), []
     for x in S.schedules:
         who = scope_device(x["scope"])
         shown = {k: v for k, v in x.items() if k != "ease"}       # the ease is given as the page reads it
         out.append(dict(shown, scope=shown_scope(x["scope"]), device=who if isinstance(who, int) else None,
-                        active=schedule_in_force_now(x, now), eased=eased_view(x, now), offer=ease_offer(x, now)))
+                        active=schedule_in_force_now(x, now), eased=eased_view(x, now), offer=ease_offer(x, now),
+                        morning=morning_end(x, now)))
     return out
 
 
@@ -10583,8 +10630,9 @@ def save_schedule(body):
         if changed is not None:
             # Saving a schedule ends its time off for tonight: what was eased was the schedule as it
             # was, and a changed window or a changed "who" should start out as it was saved.
-            db.execute("UPDATE schedules SET name=?,scope=?,days=?,t_from=?,t_to=?,off=?,services=?,ease=NULL "
-                       "WHERE id=?", row + (body["id"],))
+            # (On a database that could not yet be given the column, there is no ease to end.)
+            db.execute("UPDATE schedules SET name=?,scope=?,days=?,t_from=?,t_to=?,off=?,services=?%s WHERE id=?"
+                       % (",ease=NULL" if ease_column(add=True) else ""), row + (body["id"],))
         else:
             db.execute("INSERT INTO schedules(name,scope,days,t_from,t_to,off,services,enabled) VALUES(?,?,?,?,?,?,?,1)", row)
         db.commit()
@@ -10633,9 +10681,11 @@ def set_internet_off(scope, off):
 
 def delete_group(gid):
     """Delete a group and everything that hangs off it: its members' membership, its
-    service blocks, its internet switch and its schedules."""
+    service blocks, its internet switch and its schedules. A schedule of the group's that had time
+    off for tonight is said in the log, as one deleted on its own is (ease_ended())."""
     scope = "group:%d" % gid
     with db_lock:
+        going = [(x, schedule_label(x)) for x in S.schedules if x["scope"] == scope]   # named while the group is
         S.group_names.pop(gid, None)
         S.dev_group = {who: g for who, g in S.dev_group.items() if g != gid}
         S.svc_blocks.pop(scope, None)
@@ -10653,6 +10703,8 @@ def delete_group(gid):
             db.execute("DELETE FROM settings WHERE key='new_device_group'")
         db.commit()
         load_schedules()
+    for x, label in going:
+        ease_ended(x, "its group was deleted", label)
 
 
 # ------------------------------------------------------------------ dashboard web server
@@ -10946,7 +10998,8 @@ class Web(BaseHTTPRequestHandler):
                 else:
                     # The switch ends any time off for tonight, either way: switched off, there is
                     # nothing to ease; switched back on, the schedule applies as saved.
-                    db.execute("UPDATE schedules SET enabled=?, ease=NULL WHERE id=?",
+                    clear = ", ease=NULL" if ease_column(add=True) else ""     # none to end without the column
+                    db.execute("UPDATE schedules SET enabled=?%s WHERE id=?" % clear,
                                (int(bool(body.get("on"))), body.get("id")))
                 db.commit()
                 load_schedules()

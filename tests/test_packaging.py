@@ -3426,7 +3426,7 @@ class DashboardBedtimeEase(unittest.TestCase):
     120)."""
 
     PARTS = ("schedBadges", "easeControls", "easeReach", "forWhom", "bedtimeNotice", "fillEaseSaid", "easeRefocus",
-             "tonightWord")
+             "tonightWord", "offTonight", "easeFailed")
 
     @classmethod
     def setUpClass(cls):
@@ -3461,7 +3461,7 @@ class DashboardBedtimeEase(unittest.TestCase):
                       self.part("easeControls"))
 
     def test_not_tonight_is_worded_not_today_for_a_daytime_schedule(self):
-        self.assertIn("not = 'Not ' + tonightWord(x)", self.part("easeControls"))
+        self.assertIn(": 'Not ' + tonightWord(x);", self.part("easeControls"))
         self.assertIn("String(x.start) > String(x.end) || String(x.start) >= '17:00' ? 'tonight' : 'today'",
                       self.part("tonightWord"))
 
@@ -3470,14 +3470,31 @@ class DashboardBedtimeEase(unittest.TestCase):
                                  ("23:30", "00:30", "tonight"), ("06:00", "08:00", "today")):
             self.assertEqual(server.tonight_word({"start": start, "end": end}), word, (start, end))
 
+    def test_in_the_morning_end_of_a_window_not_tonight_is_worded_by_the_windows_end(self):
+        # At 06:30 in a bedtime from 21:00 to 07:00 the button eases only the rest of that night.
+        self.assertIn("not = x.morning ? 'Off until ' + x.end : ", self.part("easeControls"))
+
     # ----- the badge, by the Pi's clock
 
     def test_an_eased_schedule_reads_off_until_the_time_the_pi_gave(self):
-        self.assertIn(": `<span class=\"badge warn\">Off until ${esc(e.back_at)}</span>`;", self.part("schedBadges"))
+        self.assertIn(": `<span class=\"badge warn\">Off until ${esc(e.back_at)}", self.part("schedBadges"))
 
     def test_a_schedule_eased_for_the_night_says_when_it_comes_back(self):
-        self.assertIn("`<span class=\"badge warn\">Off ${tonightWord(x)}${e.next ? ', back at ' + esc(e.next) : ''}</span>`",
+        self.assertIn("offTonight(x) ? `<span class=\"badge warn\">Off ${tonightWord(x)}${e.next ? ', back at ' + esc(e.next) : ''}</span>`",
                       self.part("schedBadges"))
+
+    def test_off_tonight_is_never_said_in_the_morning_end_of_a_window(self):
+        self.assertIn("return !!(x.eased && x.eased.whole && !x.morning);", self.part("offTonight"))
+
+    def test_time_off_to_the_end_of_a_morning_says_when_the_schedule_comes_on_again(self):
+        self.assertIn("${e.whole && e.next ? ', on again at ' + esc(e.next) : ''}</span>`;", self.part("schedBadges"))
+
+    def test_the_home_notice_says_off_tonight_only_as_the_badge_does(self):
+        notice = self.part("bedtimeNotice")
+        self.assertIn("const line = x => x.eased ? (offTonight(x)", notice)
+        self.assertNotIn("x.eased.whole\n      ? `<b>${esc(x.name)}</b> is off ${tonightWord(x)}", notice)
+        self.assertIn("is off for ${esc(forWhom(x))} until ${esc(x.eased.back_at)}${x.eased.next ? ', and comes on again at '",
+                      notice)
 
     def test_the_browsers_clock_is_never_used_for_the_time(self):
         for name in self.PARTS:
@@ -3516,14 +3533,35 @@ class DashboardBedtimeEase(unittest.TestCase):
         answer = server.blocked_reply(question, 1, len(question))
         self.assertEqual(int.from_bytes(answer[-10:-6], "big"), 60)             # how long a blocked answer is kept
 
+    def test_how_long_it_takes_never_promises_that_something_already_playing_is_stopped(self):
+        # Blocking a name stops new lookups only: a film already playing carries on unless the
+        # device's live connections are cut (known issue 118 says the same).
+        reach = self.page[self.page.index("const EASE_REACH"):]
+        reach = reach[:reach.index("\n")]
+        self.assertIn('something already playing, such as a film, carries on unless "Cut live connections" is on', reach)
+        self.assertNotIn("to be stopped again", reach)
+
     # ----- the home page
 
-    def test_the_home_page_shows_schedules_in_force_or_eased_in_its_top_part(self):
-        self.assertIn("${bedtimeNotice()}", self.part("homeTop"))
+    def test_the_home_page_shows_schedules_in_force_or_eased_in_a_part_of_their_own(self):
+        self.assertIn("drawPart('homeSchedules', bedtimeNotice());", self.part("drawHome"))
         self.assertIn("const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased));", self.part("bedtimeNotice"))
 
+    def test_the_home_notice_is_not_in_the_top_part_whose_figures_change_at_every_refresh(self):
+        self.assertNotIn("bedtimeNotice", self.part("homeTop"))
+        self.assertIn("${num(today.total)}", self.part("homeTop"))
+
+    def test_the_home_notices_part_comes_first_on_the_home_page(self):
+        frame = self.part("viewHome")
+        self.assertLess(frame.index('<div id="homeSchedules"></div>'), frame.index('<div id="homeTop"></div>'))
+
     def test_nothing_of_it_is_put_in_the_home_pages_frame(self):
-        self.assertNotRegex(self.part("viewHome"), r"bedtime|ease|schedul")
+        frame = self.part("viewHome").replace('<div id="homeSchedules"></div>', '')
+        self.assertNotRegex(frame, r"(?i)bedtime|ease|schedul")
+
+    def test_in_the_calm_look_the_top_parts_first_card_keeps_its_line_below_the_notice(self):
+        self.assertIn('[data-theme="calm"] #homeSchedules:not(:empty)+#homeTop .card:first-child{border-top:1px solid '
+                      'var(--line-2);padding-top:16px}', self.page)
 
     def test_the_home_notice_carries_the_same_buttons(self):
         self.assertIn("${easeControls(x, 'home')}", self.part("bedtimeNotice"))
@@ -3548,9 +3586,15 @@ class DashboardBedtimeEase(unittest.TestCase):
 
     def test_a_failed_press_is_said_in_its_place_without_a_pop_up(self):
         action = self.action()
-        self.assertIn("catch(e){ S.easeSaid = {row:d.row, text:e.message, bad:true, mark:null}; }", action)
+        self.assertIn("catch(e){ S.easeSaid = {row:d.row, text:easeFailed(e), bad:true, mark:null}; }", action)
         self.assertNotRegex(action, r"oops|ask\(|alert\(")
         self.assertIn("line.classList.toggle('err-text', !!(shown && said.bad));", self.part("fillEaseSaid"))
+
+    def test_a_press_that_got_no_answer_says_so_in_words_and_not_the_browsers(self):
+        failed = self.part("easeFailed")
+        self.assertIn("return e && e.status ? whyNotSaved(e) : 'QuietNet did not answer, so nothing has changed. "
+                      "Check that it is running, then press again.';", failed)
+        self.assertNotIn("e.message", self.action())
 
     def test_what_was_said_is_set_as_text(self):
         fill = self.part("fillEaseSaid")

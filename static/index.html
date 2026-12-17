@@ -450,6 +450,8 @@ details li{margin:4px 0}
 [data-theme="calm"] #view .card:first-child{border-top:0;padding-top:0}
 /* The home page's list and its foot are parts of their own, so a card that opens one is not the first on the page. */
 [data-theme="calm"] #homeTiles .card:first-child,[data-theme="calm"] #homeFoot .card:first-child{border-top:1px solid var(--line-2);padding-top:16px}
+/* So is the schedules' notice above the top part: while it is shown, the top part's first card is not the first either. */
+[data-theme="calm"] #homeSchedules:not(:empty)+#homeTop .card:first-child{border-top:1px solid var(--line-2);padding-top:16px}
 [data-theme="calm"] #view .card.list,[data-theme="calm"] .members .list,[data-theme="calm"] .rows{border:1px solid var(--line);border-radius:8px;padding:0;margin:0 0 12px;overflow:hidden}
 [data-theme="calm"] .tiles{background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:0 0 12px}
 [data-theme="calm"] .tile{display:grid;grid-template-columns:36px minmax(0,1fr) auto 16px;gap:4px 14px;align-items:center;min-height:64px;padding:12px 16px;
@@ -1488,10 +1490,16 @@ function nothingMatches(){
    the frame: it reads nothing from S, so its text never changes and render() puts it on the page
    once and then leaves it alone. In it are the search box, the four filter buttons and the count,
    which are never drawn again while the home page is open: only their marks and numbers are set
-   (drawTiles). Around them are three parts that drawHome() fills and replaces whenever their text
-   changes, on every refresh as before: the notices, switches and heading above (homeTop), the list
-   of cards (homeTiles) and the makers' card below (homeFoot). Typing and the filters redraw the
-   list and the count alone.
+   (drawTiles). Around them are four parts that drawHome() fills and replaces whenever their text
+   changes, on every refresh as before: the notice of schedules on now, with its buttons
+   (homeSchedules, bedtimeNotice()), the notices, switches and heading above the box (homeTop), the
+   list of cards (homeTiles) and the makers' card below (homeFoot). Typing and the filters redraw
+   the list and the count alone.
+
+   The schedules' notice has a part of its own because the top part holds the day's figures,
+   which change at nearly every refresh in a lived-in house: inside it, "15 more minutes" and the
+   line saying what a press did would be drawn again every four seconds, taking the keyboard off
+   the buttons and reading the line out again.
 
    The line that counts which devices are asking QuietNet (coverageLine) opens the list part
    (homeTiles), not the top part and never the frame. It is worked out from the same cards as the
@@ -1500,7 +1508,8 @@ function nothingMatches(){
    buttons replaced, and the keyboard taken off them, each time a device came or went. */
 function viewHome(){
   const chip = f => `<button class="chip" data-act="homeonly" data-f="${esc(f[0])}" aria-pressed="false">${esc(f[1])} <span class="chip-n"></span></button>`;
-  return `<div id="homeTop"></div>
+  return `<div id="homeSchedules"></div>
+  <div id="homeTop"></div>
   <div class="finder" id="finder" hidden>
     <div class="controls" role="search">
       <label for="findBox">Search your devices</label>
@@ -1562,7 +1571,6 @@ function homeTop(){
   const pct = today.total ? Math.round(100 * today.blocked / today.total) : 0;
   const scanning = st.scan && st.scan.state === 'scanning';
   return `
-  ${bedtimeNotice()}
   ${v6Warning(true)}
   ${v6NeighbourNotice()}
   ${firewallNotice()}
@@ -2645,8 +2653,9 @@ function overnightHint(e){
 
    The buttons are on each schedule's row (Schedules), on each schedule line beside a device's,
    a group's or the whole house's rules (controls()), and in a notice at the top of the home page
-   while any schedule is in force or eased (bedtimeNotice(), in the top part, homeTop(), never the
-   frame), so that a parent on a phone is one press from it. Each set of buttons is known by a
+   while any schedule is in force or eased (bedtimeNotice(), in a part of its own, homeSchedules,
+   never the frame or the top part, whose figures change at every refresh), so that a parent on a
+   phone is one press from it. Each set of buttons is known by a
    key, its place and the schedule's number ('home-3', 'list-3', 'rules-3'). What a press did is
    said in the line under them (S.easeSaid), set as text after the page is drawn
    (fillEaseSaid()), so that it is read out as it arrives and does not count as a change of the
@@ -2657,17 +2666,22 @@ function overnightHint(e){
 // answer for 60 seconds (blocked_reply() in server.py) and an allowed one for up to two minutes
 // (MAX_TTL); the Pi works out which schedules are in force every 5 seconds and the enforcer acts
 // every 2. So time off starts within about a minute, and when the schedule comes back on a device
-// can go on reaching what it had already looked up for up to two minutes, unless its live
-// connections are being cut.
-const EASE_REACH = 'Time off reaches a device within about a minute. When a schedule comes back on, a device can take up to two minutes to be stopped again (a few seconds with "Cut live connections").';
+// can go on reaching what it had already looked up for up to two minutes. Blocking a name stops
+// only new lookups: a connection already open, such as a film already playing, carries on until it
+// ends, unless the device's live connections are being cut, which stops it within a few seconds.
+const EASE_REACH = 'Time off reaches a device within about a minute. When a schedule comes back on, a device can go on reaching what it had already looked up for up to two minutes, and something already playing, such as a film, carries on unless "Cut live connections" is on for the device (that stops it within a few seconds).';
 // "tonight" for a window that runs overnight or starts in the evening, else "today": the same test
 // as the Pi's tonight_word(), so the buttons and the Pi's sentences use the same word.
 function tonightWord(x){ return String(x.start) > String(x.end) || String(x.start) >= '17:00' ? 'tonight' : 'today'; }
+// Is the time off for the night ahead ("Off tonight")? Only while the ease runs to the end of the
+// window and the window is not in its morning end (x.morning, from the Pi): after midnight the time
+// off ends that morning, and tonight's bedtime still applies, so it is worded by its end instead.
+function offTonight(x){ return !!(x.eased && x.eased.whole && !x.morning); }
 // The labels beside a schedule's name: on right now, its time off, or not in use. Every value is escaped.
 function schedBadges(x){
   const e = x.eased;
-  const off = !e ? '' : e.whole ? `<span class="badge warn">Off ${tonightWord(x)}${e.next ? ', back at ' + esc(e.next) : ''}</span>`
-    : `<span class="badge warn">Off until ${esc(e.back_at)}</span>`;
+  const off = !e ? '' : offTonight(x) ? `<span class="badge warn">Off ${tonightWord(x)}${e.next ? ', back at ' + esc(e.next) : ''}</span>`
+    : `<span class="badge warn">Off until ${esc(e.back_at)}${e.whole && e.next ? ', on again at ' + esc(e.next) : ''}</span>`;
   return `${x.active ? '<span class="badge danger">On right now</span>' : ''}${off}${x.enabled ? '' : '<span class="badge">Not in use</span>'}`;
 }
 // The buttons for one schedule in one place (`where`: 'list', 'rules' or 'home') and the line for
@@ -2676,11 +2690,14 @@ function schedBadges(x){
 // the schedule is in force: "15 more minutes", "An hour more" and "Not tonight"; before its window
 // opens later today: "Not tonight" alone, since there are no minutes to add yet but a sleepover
 // can be planned in the afternoon; while eased: "Back on now", and "Not tonight" as well when the
-// time off ends before the window does. Every value is escaped; the schedule's number and the
-// key are read back by the script, so they go through esc() too.
+// time off ends before the window does. In the morning end of a window that opened the evening
+// before (x.morning), "Not tonight" would ease only the rest of that night, so it reads "Off until
+// 07:00" (the window's end) instead: tonight's bedtime is offered "Not tonight" once the morning
+// end is over. Every value is escaped; the schedule's number and the key are read back by the
+// script, so they go through esc() too.
 function easeControls(x, where){
   if(!x || !('offer' in x)) return '';               // an older Pi: nothing to offer
-  const key = where + '-' + x.id, not = 'Not ' + tonightWord(x);
+  const key = where + '-' + x.id, not = x.morning ? 'Off until ' + x.end : 'Not ' + tonightWord(x);
   const b = (label, what, cls) => `<button class="btn${cls}" data-act="ease" data-row="${esc(key)}" data-id="${esc(x.id)}"
     data-ease="${esc(what)}" aria-label="${esc(label + ', ' + x.name)}">${esc(label)}</button>`;
   const e = x.eased;
@@ -2701,23 +2718,32 @@ function forWhom(x){
   return x.scope === 'all' ? 'the whole house' : String(x.scope).startsWith('group:') ? 'the ' + words : words;
 }
 // The notice at the top of the home page while any schedule is in force or eased, carrying the
-// same buttons as its row, so that "15 more minutes" is one press from the first screen. It goes
-// in the top part (homeTop()), which is replaced only when its text changes: the text here changes
-// only when a schedule comes on, goes off or is eased, never from one refresh to the next. Every
-// value is escaped.
+// same buttons as its row, so that "15 more minutes" is one press from the first screen. It is the
+// home page's first part (homeSchedules, drawn by drawHome()), replaced only when its own text
+// changes: that is only when a schedule comes on, goes off or is eased, never from one refresh to
+// the next, so its buttons keep the keyboard. Not in the top part (homeTop()), whose day's figures
+// change at nearly every refresh. Every value is escaped.
 function bedtimeNotice(){
   const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased));
   if(!on.length) return '';
-  const line = x => x.eased ? (x.eased.whole
+  const line = x => x.eased ? (offTonight(x)
       ? `<b>${esc(x.name)}</b> is off ${tonightWord(x)} for ${esc(forWhom(x))}${x.eased.next ? ', and comes on again at ' + esc(x.eased.next) : ''}.`
+      : x.eased.whole
+      ? `<b>${esc(x.name)}</b> is off for ${esc(forWhom(x))} until ${esc(x.eased.back_at)}${x.eased.next ? ', and comes on again at ' + esc(x.eased.next) : ''}.`
       : `<b>${esc(x.name)}</b> is off for ${esc(forWhom(x))} until ${esc(x.eased.back_at)}, then comes back on by itself.`)
     : `<b>${esc(x.name)}</b> is on for ${esc(forWhom(x))} until <span class="mono">${esc(x.end)}</span>.`;
   return `<section class="card bedtime" aria-label="Schedules on now">${on.map(x => `<div class="sched">
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
     <p class="grow">${line(x)}</p>${easeControls(x, 'home')}</div>`).join('')}${easeReach(on)}</section>`;
 }
+// What the line under the buttons says when a press failed: the Pi's own sentence when it refused
+// (api() sets e.status), else that no answer came, which the browser words as "Failed to fetch" or
+// "Load failed" and so tells a person nothing (whyNotSaved()).
+function easeFailed(e){
+  return e && e.status ? whyNotSaved(e) : 'QuietNet did not answer, so nothing has changed. Check that it is running, then press again.';
+}
 // What a schedule's time off looks like now, to tell whether what the last press said still holds.
-const easeMark = x => x ? JSON.stringify([x.active, x.eased, x.offer, x.enabled]) : '';
+const easeMark = x => x ? JSON.stringify([x.active, x.eased, x.offer, x.enabled, x.morning]) : '';
 // Put what the last press did into the line under its buttons, as text, and nothing into any
 // other. Said only while the schedule is as it was just after the press: once its time off runs
 // out, or it is changed from another browser, the line is empty again. Run after every drawing.
@@ -3278,6 +3304,7 @@ function drawTiles(){
 // the foot. Every part is still brought up to date on every refresh; only the box and the buttons
 // themselves are left as they are.
 function drawHome(){
+  drawPart('homeSchedules', bedtimeNotice());
   drawPart('homeTop', homeTop());
   drawTiles();
   drawPart('homeFoot', homeFoot());
@@ -3910,7 +3937,7 @@ const actions = {
     const body = d.ease === 'tonight' ? {id, tonight:true} : {id, minutes:+d.ease};
     S.easeBusy = d.row;
     try{ const a = await api('/api/schedule-ease', body); S.easeSaid = {row:d.row, text:String(a.said || 'Done.'), bad:false, mark:null}; }
-    catch(e){ S.easeSaid = {row:d.row, text:e.message, bad:true, mark:null}; }
+    catch(e){ S.easeSaid = {row:d.row, text:easeFailed(e), bad:true, mark:null}; }
     finally{ S.easeBusy = ''; }
     await refresh(true);
     if(S.easeSaid && S.easeSaid.row === d.row && S.easeSaid.mark === null){

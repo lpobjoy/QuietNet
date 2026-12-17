@@ -9,15 +9,18 @@ here depends on the time of day or on a sleep. A schedule that must be in force 
 moment (for a call over HTTP) is made with in_force_now(). Standard library only; throwaway data
 folder; nothing leaves this machine.
 """
+import contextlib
 import inspect
 import json
 import os
+import sqlite3
 import sys
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_quietnet import KID, Base, at, in_force_now, is_blocked, not_in_force_now, server
 from test_dashboard_api import Api
+from test_start_stop import SavedData
 
 # A Friday evening, the bedtime used throughout: 21:00 to 07:00, every day.
 FRIDAY_NIGHT = at(4, "21:30")
@@ -90,6 +93,25 @@ class Easing(Base):
         self.ease(x, at(5, "02:00"), tonight=True)
         self.assertEqual(self.kept(x)["until"], at(5, "07:00"))
 
+    def test_not_tonight_in_the_small_hours_says_it_is_the_rest_of_the_night_and_how_to_keep_tonight_off(self):
+        x = self.bedtime()
+        _, answer = self.ease(x, at(5, "06:30"), tonight=True)
+        self.assertEqual(answer["said"], '"Bedtime" is off for the rest of the night, until 07:00. It comes on again '
+                                         'by itself at 21:00. To keep it off tonight as well, choose Not tonight '
+                                         'after 07:00.')
+
+    def test_not_tonight_in_the_small_hours_is_logged_as_the_rest_of_the_night(self):
+        x = self.bedtime()
+        self.ease(x, at(5, "02:00"), tonight=True)
+        self.assertEqual(self.said, ['The schedule "Bedtime" for the whole house was eased from the dashboard: off '
+                                     'until 07:00 (for the rest of the night).'])
+
+    def test_not_today_for_a_daytime_schedule_says_today(self):
+        x = self.bedtime(name="Homework", start="16:00", end="18:00")
+        _, answer = self.ease(x, at(4, "16:30"), tonight=True)
+        self.assertEqual(answer["said"], '"Homework" is off for the rest of today, until 18:00. It comes on again by '
+                                         'itself at 16:00 tomorrow.')
+
     def test_not_tonight_before_bedtime_eases_the_window_that_opens_later_today(self):
         x = self.bedtime()
         _, answer = self.ease(x, at(4, "16:00"), tonight=True)
@@ -115,6 +137,40 @@ class Easing(Base):
         _, answer = self.ease(x, FRIDAY_NIGHT + 60, minutes=0)
         self.assertIsNone(self.kept(x))
         self.assertEqual(answer["said"], '"Bedtime" is back on now.')
+
+    def test_back_on_now_clears_the_ease_saved_in_the_database(self):
+        x = self.bedtime()
+        self.ease(x, FRIDAY_NIGHT, minutes=60)
+        self.ease(x, FRIDAY_NIGHT + 60, minutes=0)
+        self.assertIsNone(server.sql("SELECT ease FROM schedules WHERE id=?", (x["id"],))[0][0])
+
+    def test_back_on_now_is_not_undone_by_a_restart(self):
+        x = self.bedtime()
+        self.ease(x, FRIDAY_NIGHT, tonight=True)
+        self.ease(x, FRIDAY_NIGHT + 60, minutes=0)
+        server.init_db()                                                    # as the program's own start-up does
+        self.assertIsNone(self.kept(x))
+
+    def test_back_on_now_clears_the_remembered_schedules_in_force(self):
+        x = self.bedtime()
+        self.ease(x, FRIDAY_NIGHT, minutes=60)
+        self.assertEqual(server.active_schedules(FRIDAY_NIGHT + 30), [])     # remembered: eased, none in force
+        self.ease(x, FRIDAY_NIGHT + 60, minutes=0)
+        self.assertEqual(server.S.sched_cache, (0.0, []))
+
+    def test_back_on_now_counts_as_a_change_of_rules(self):
+        x = self.bedtime()
+        self.ease(x, FRIDAY_NIGHT, minutes=60)
+        before = server.S.rules_version
+        self.ease(x, FRIDAY_NIGHT + 60, minutes=0)
+        self.assertGreater(server.S.rules_version, before)
+
+    def test_back_on_now_blocks_the_next_lookup_at_once(self):
+        x = self.schedule(**in_force_now())
+        self.assertIsNone(server.ease_schedule({"id": x["id"], "minutes": 15})[0])
+        self.assertFalse(is_blocked("www.bbc.co.uk", KID))                   # remembered: eased, none in force
+        self.assertIsNone(server.ease_schedule({"id": x["id"], "minutes": 0})[0])
+        self.assertTrue(is_blocked("www.bbc.co.uk", KID))
 
     def test_back_on_now_without_an_ease_changes_nothing(self):
         x = self.bedtime()
@@ -219,6 +275,26 @@ class Easing(Base):
         self.assertIsNone(self.kept(x))
         self.assertIsNone(server.sql("SELECT ease FROM schedules WHERE id=?", (x["id"],))[0][0])
 
+    def test_saving_an_eased_schedule_is_said_in_the_log(self):
+        x = self.schedule(**in_force_now(scope="all"))
+        server.ease_schedule({"id": x["id"], "minutes": 15})
+        self.said.clear()
+        server.save_schedule(dict(x, name="Lights out"))
+        self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the whole house ended because '
+                                     'it was changed.'])
+
+    def test_deleting_a_group_with_an_eased_schedule_is_said_in_the_log(self):
+        with server.db_lock:
+            gid = server.db.execute("INSERT INTO groups(name) VALUES('Kids')").lastrowid
+            server.db.commit()
+        server.init_db()
+        x = self.schedule(**in_force_now(scope="group:%d" % gid))
+        server.ease_schedule({"id": x["id"], "minutes": 15})
+        self.said.clear()
+        server.delete_group(gid)
+        self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the Kids group ended because '
+                                     'its group was deleted.'])
+
     def test_saving_a_schedule_without_an_ease_still_saves(self):
         x = self.bedtime()
         self.assertIsNone(server.save_schedule(dict(x, name="Lights out")))
@@ -283,6 +359,20 @@ class EasingOverTheWeb(Api):
         self.ok("/api/schedule-enable", {"id": self.x["id"], "on": False})
         self.assertIn('The time off given to the schedule "Bedtime" for the whole house ended because it was '
                       'switched off.', self.said)
+
+    def test_switching_an_eased_schedule_on_again_is_said_in_the_log(self):
+        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.said.clear()
+        self.ok("/api/schedule-enable", {"id": self.x["id"], "on": True})
+        self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the whole house ended because '
+                                     'it was switched on.'])
+
+    def test_deleting_an_eased_schedule_is_said_in_the_log(self):
+        self.ok("/api/schedule-ease", {"id": self.x["id"], "tonight": True})
+        self.said.clear()
+        self.ok("/api/schedule-delete", {"id": self.x["id"]})
+        self.assertEqual(self.said, ['The time off given to the schedule "Bedtime" for the whole house ended because '
+                                     'it was deleted.'])
 
     def test_the_list_says_an_eased_schedule_is_not_on_right_now(self):
         self.ok("/api/schedule-ease", {"id": self.x["id"], "minutes": 15})
@@ -384,6 +474,27 @@ class TheOneTestOfInForce(Base):
         server.load_schedules()
         with clock_at(FRIDAY_NIGHT):
             self.assertEqual(server.api_schedules()[0]["offer"], "")
+
+    def test_the_page_is_told_a_window_is_in_its_morning_end_after_midnight(self):
+        with clock_at(at(5, "06:30")):
+            self.assertTrue(server.api_schedules()[0]["morning"])
+
+    def test_the_page_is_told_a_window_is_not_in_its_morning_end_in_the_evening(self):
+        with clock_at(FRIDAY_NIGHT):
+            self.assertFalse(server.api_schedules()[0]["morning"])
+
+    def test_a_daytime_window_has_no_morning_end(self):
+        self.schedule(name="Homework", scope="all", start="00:30", end="08:00")
+        with clock_at(at(5, "06:30")):
+            self.assertFalse(server.api_schedules()[1]["morning"])
+
+    def test_time_off_to_the_end_of_a_morning_is_told_with_the_morning_end(self):
+        # The page then words it "Off until 07:00", never "Off tonight": tonight's bedtime applies.
+        server.ease_schedule({"id": self.x["id"], "minutes": 60}, at(5, "06:30"))
+        with clock_at(at(5, "06:31")):
+            x = server.api_schedules()[0]
+        self.assertEqual((x["morning"], x["eased"]["whole"], x["eased"]["back_at"], x["eased"]["next"]),
+                         (True, True, "07:00", "21:00"))
 
     def test_the_page_is_offered_nothing_new_while_a_schedule_is_eased(self):
         server.ease_schedule({"id": self.x["id"], "minutes": 15}, FRIDAY_NIGHT)
@@ -554,7 +665,7 @@ class DecisionUnchanged(Base):
         self.addCleanup(quiet.stop)
         x = self.schedule(scope="all")
         server.ease_schedule({"id": x["id"], "minutes": 15}, FRIDAY_NIGHT)
-        server.active_schedules(FRIDAY_NIGHT + 60)
+        server.S.sched_cache = (0.0, [])        # nothing remembered: the lookup works the schedules out, ease and all
         no_database = mock.patch.multiple(server, sql=mock.Mock(side_effect=AssertionError("database")),
                                           read_sql=mock.Mock(side_effect=AssertionError("database")),
                                           db=mock.Mock(execute=mock.Mock(side_effect=AssertionError("database"))))
@@ -584,3 +695,68 @@ class OlderDatabase(Base):
     def test_a_schedule_out_of_its_hours_is_still_not_in_force(self):
         x = self.schedule(**not_in_force_now(scope="all"))
         self.assertFalse(server.schedule_in_force_now(x, server.time.time()))
+
+
+class ColumnNotYetAdded(SavedData):
+    """The first start after the upgrade adds the `ease` column to an older database. That is a
+    write, and a write can fail where a read does not (a full SD card, or another program holding
+    the database). The household's rules must still be read, with every schedule in force."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.a_household()                    # a blocked address, the kill switch on, a group
+        older = sqlite3.connect(self.path)
+        older.execute("DROP TABLE schedules")
+        older.execute("CREATE TABLE schedules(id INTEGER PRIMARY KEY, name TEXT, scope TEXT, days TEXT, "
+                      "t_from TEXT, t_to TEXT, off INTEGER, services TEXT, enabled INTEGER)")   # as before
+        older.execute("INSERT INTO schedules VALUES(1, 'Bedtime', 'all', '0123456', '21:00', '07:00', 1, '[]', 1)")
+        older.commit()
+        older.close()
+
+    def held_for_writing(self):
+        """Have another program hold the database for writing, so that it can be read but not
+        changed, for as long as the returned context lasts; refused at once, not after five seconds."""
+        holder = sqlite3.connect(self.path)
+        holder.execute("BEGIN IMMEDIATE")
+        connect = sqlite3.connect
+        at_once = mock.patch.object(server.sqlite3, "connect", lambda *a, **how: connect(*a, **dict(how, timeout=0)))
+        stack = contextlib.ExitStack()
+        stack.callback(holder.close)
+        stack.enter_context(at_once)
+        return stack
+
+    def test_the_households_rules_are_read_when_the_column_cannot_be_added(self):
+        with self.held_for_writing():
+            self.restart()
+        self.assertEqual((server.S.start_fault, server.S.off, server.S.blocked),
+                         (None, {"all"}, {"blocked.example.com"}))
+
+    def test_every_schedule_is_in_force_without_time_off_when_the_column_cannot_be_added(self):
+        with self.held_for_writing():
+            self.restart()
+        self.assertEqual([(x["name"], x["ease"]) for x in server.S.schedules], [("Bedtime", None)])
+        self.assertTrue(server.schedule_in_force_now(server.S.schedules[0], FRIDAY_NIGHT))
+
+    def test_time_off_is_refused_with_a_sentence_while_the_column_cannot_be_added(self):
+        with self.held_for_writing():
+            self.restart()
+            self.assertEqual(server.ease_schedule({"id": 1, "minutes": 15}, FRIDAY_NIGHT), (server.EASE_UNSAVED, None))
+
+    def test_the_column_is_added_as_soon_as_a_write_works(self):
+        with self.held_for_writing():
+            self.restart()
+        self.assertEqual(server.ease_schedule({"id": 1, "minutes": 15}, FRIDAY_NIGHT)[0], None)
+        self.assertIsNotNone(server.sql("SELECT ease FROM schedules WHERE id=1")[0][0])
+
+    def test_a_schedule_can_be_saved_while_the_column_cannot_be_added(self):
+        with self.held_for_writing():
+            self.restart()
+        still = mock.patch.object(server, "ease_column", return_value=False)   # as if the write still could not be done
+        still.start()
+        self.addCleanup(still.stop)
+        x = dict(server.S.schedules[0], days=[0, 1, 2, 3, 4, 5, 6], start="20:30")
+        self.assertIsNone(server.save_schedule(x))
+        self.assertEqual(server.S.schedules[0]["start"], "20:30")
