@@ -221,6 +221,65 @@ TIME_SOURCE = "time.cloudflare.com"
 TIME_TYPES = (1, 28)            # the questions that are answered this way: IPv4 and IPv6 addresses
 TIME_TTL = 60                   # seconds a device may remember the answer, so the switch takes effect within a minute
 TIME_MOST = 4                   # at most this many addresses are handed over
+# "Safer searching" (POST /api/safe-mode), off unless the owner switches it on for the whole house,
+# a group or a device: two things switched separately. 'search' is safe search on Google, Bing and
+# DuckDuckGo (all three are search, so one switch: a child would otherwise just change engine);
+# 'youtube' is YouTube's Restricted Mode. Each maker publishes a name of its own whose addresses
+# always give the safe version, whatever the device or the browser asks for: answering a lookup of
+# the ordinary name with that name's addresses is the makers' own way of locking it for a network,
+# and the device cannot switch it back. See safe_name_for() and safe_answer().
+SAFE_GOOGLE = "forcesafesearch.google.com"
+SAFE_YOUTUBE = "restrict.youtube.com"
+SAFE_BING = "strict.bing.com"
+SAFE_DUCKDUCKGO = "safe.duckduckgo.com"
+SAFE_KINDS = ("search", "youtube")
+SAFE_SWITCH_WORDS = {"search": "Safe search on Google, Bing and DuckDuckGo", "youtube": "YouTube Restricted Mode"}
+SAFE_ADDRESS_TYPES = (1, 28)    # the questions given the safe name's addresses: IPv4 and IPv6
+SAFE_TTL = 60                   # seconds a device may keep the safe answer: switching off reaches it in a minute
+SAFE_MOST = 8                   # at most this many of the safe name's addresses are handed over
+# The endings of Google's search sites in other countries, each served as www.google.<ending> and
+# google.<ending>. Taken from Google's own published list of its search domains
+# (www.google.com/supported_domains), as it stood when this was written; it was not fetched again
+# here (QuietNet's tests never use the network). It must be kept: Google adds a country now and
+# then, and a name missing here is answered with Google's ordinary, unfiltered addresses. A test
+# holds the main ones (tests/test_safe_search.py).
+GOOGLE_ENDINGS = (
+    "com", "ad", "ae", "com.af", "com.ag", "al", "am", "co.ao", "com.ar", "as", "at", "com.au", "az", "ba",
+    "com.bd", "be", "bf", "bg", "com.bh", "bi", "bj", "com.bn", "com.bo", "com.br", "bs", "bt", "co.bw", "by",
+    "com.bz", "ca", "cd", "cf", "cg", "ch", "ci", "co.ck", "cl", "cm", "cn", "com.co", "co.cr", "com.cu", "cv",
+    "com.cy", "cz", "de", "dj", "dk", "dm", "com.do", "dz", "com.ec", "ee", "com.eg", "es", "com.et", "fi",
+    "com.fj", "fm", "fr", "ga", "ge", "gg", "com.gh", "com.gi", "gl", "gm", "gr", "com.gt", "gy", "com.hk", "hn",
+    "hr", "ht", "hu", "co.id", "ie", "co.il", "im", "co.in", "iq", "is", "it", "je", "com.jm", "jo", "co.jp",
+    "co.ke", "com.kh", "ki", "kg", "co.kr", "com.kw", "kz", "la", "com.lb", "li", "lk", "co.ls", "lt", "lu", "lv",
+    "com.ly", "co.ma", "md", "me", "mg", "mk", "ml", "com.mm", "mn", "com.mt", "mu", "mv", "mw", "com.mx",
+    "com.my", "co.mz", "com.na", "com.ng", "com.ni", "ne", "nl", "no", "com.np", "nr", "nu", "co.nz", "com.om",
+    "com.pa", "com.pe", "com.pg", "com.ph", "com.pk", "pl", "pn", "com.pr", "ps", "pt", "com.py", "com.qa", "ro",
+    "ru", "rw", "com.sa", "com.sb", "sc", "se", "com.sg", "sh", "si", "sk", "com.sl", "sn", "so", "sm", "sr", "st",
+    "com.sv", "td", "tg", "co.th", "com.tj", "tl", "tm", "tn", "to", "com.tr", "tt", "com.tw", "co.tz", "com.ua",
+    "co.ug", "co.uk", "com.uy", "co.uz", "com.vc", "co.ve", "co.vi", "com.vn", "vu", "ws", "rs", "co.za", "co.zm",
+    "co.zw", "cat")
+
+
+def safe_names_table():
+    """The built-in table behind "Safer searching": each name a device asks for that the makers
+    lock with a name of their own -> (which switch covers it, the safe name). Only the whole name
+    counts, never a name beneath it: these are the names the makers themselves list for this.
+    Built once, at import; nothing is downloaded."""
+    table = {}
+    for ending in GOOGLE_ENDINGS:
+        for name in ("www.google." + ending, "google." + ending):
+            table[name] = ("search", SAFE_GOOGLE)
+    for name in ("www.bing.com", "bing.com"):
+        table[name] = ("search", SAFE_BING)
+    for name in ("duckduckgo.com", "www.duckduckgo.com"):
+        table[name] = ("search", SAFE_DUCKDUCKGO)
+    for name in ("www.youtube.com", "m.youtube.com", "youtubei.googleapis.com", "youtube.googleapis.com",
+                 "www.youtube-nocookie.com"):
+        table[name] = ("youtube", SAFE_YOUTUBE)
+    return table
+
+
+SAFE_NAMES = safe_names_table()
 # The internet's DNS servers that allowed lookups are passed to: the first is asked, and the second
 # is the spare. How they are asked is in forward_udp(); which is asked first when one of them is in
 # trouble is in ServerNotes.
@@ -544,6 +603,8 @@ class State:
     dom2svc = {}            # address -> service id
     svc_blocks = {}         # scope -> set of blocked service ids
     off = set()             # scopes whose internet is switched off
+    safe = {}               # scope -> frozenset of "search" and "youtube": "Safer searching" switched on there
+                            # (see set_safe_mode). Replaced whole, never changed in place, as a lookup reads it
     # A "device key" below is how a device is known to the rules: its device number once the device
     # tables are in use (S.devices_ready), and its IPv4 address on an older database not moved yet.
     given = {}              # device key -> the name someone gave it
@@ -1190,6 +1251,10 @@ def init_db(in_memory=False):
     # December 2026; older databases lack it. If it can't be added now (a full disk, or another
     # program holding the database), the schedules are still read, with no time off (ease_column()).
     ease_column(add=True)
+    # "Safer searching" (safe search, YouTube Restricted Mode): its own small table, added in
+    # December 2026 in the same careful way. If it can't be made now, every other rule is still
+    # read, with safer searching off, and it is made as soon as a write works (safe_table()).
+    safe_table(add=True)
     S.shared_macs = {mac for (mac,) in sql("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
     S.other_dns_all = get_setting("other_dns_all", "0") == "1"
     S.no_ipv6_all = get_setting("no_ipv6_all", "0") == "1"
@@ -1533,8 +1598,8 @@ def run_without_saved_data(error, aside=""):
 
 
 def load_rules():
-    """Load every name, group, internet switch, blocked service and "cut live connections" switch
-    into S, from wherever this database keeps them: against the device (the device tables, with
+    """Load every name, group, internet switch, blocked service, "Safer searching" switch and "cut
+    live connections" switch into S, from wherever this database keeps them: against the device (the device tables, with
     "dev:<number>" scopes) once those are in use, and under addresses (the old tables, with
     "device:<address>" scopes) on an older database not moved over yet. The schedules are loaded by
     load_schedules. Called by load_devices, which has just worked out which it is (S.devices_ready).
@@ -1549,6 +1614,7 @@ def load_rules():
         for scope, service in db.execute("SELECT scope, service FROM service_blocks"):
             blocks.setdefault(scope, set()).add(service)
         S.svc_blocks = blocks
+        S.safe = read_safe_modes()
         S.dev_mac, S.paused_ips, S.provisional, S.not_same = {}, set(), {}, set()
         S.device_warnings, S.device_notices = {}, []
         S.rule_conflicts, S.move_report, S.old_rules, S.set_aside = [], [], 0, frozenset()
@@ -3046,10 +3112,12 @@ def ipv6_rules(table):
 
 def devices_with_rules():
     """The numbers of the devices that carry anything of their own: a name, a group, an internet
-    switch, a blocked service, a schedule or "cut live connections". Reads S only."""
+    switch, a blocked service, "Safer searching", a schedule or "cut live connections". Reads S
+    only."""
     out = set(k for k in S.given if isinstance(k, int)) | set(k for k in S.dev_group if isinstance(k, int))
     out.update(k for k in S.enforced if isinstance(k, int))
     scopes = list(S.off) + [scope for scope, ids in list(S.svc_blocks.items()) if ids]
+    scopes += [scope for scope, whats in list(S.safe.items()) if whats]
     scopes += [x["scope"] for x in list(S.schedules)]
     for scope in scopes:
         if scope.startswith("dev:") and scope[4:].isdigit():
@@ -3391,6 +3459,15 @@ KEPT_DEVICES_SQL = """
     UNION SELECT CAST(SUBSTR(scope, 5) AS INTEGER) FROM internet_off WHERE scope LIKE 'dev:%'
     UNION SELECT CAST(SUBSTR(scope, 5) AS INTEGER) FROM service_blocks WHERE scope LIKE 'dev:%'
     UNION SELECT CAST(SUBSTR(scope, 5) AS INTEGER) FROM schedules WHERE scope LIKE 'dev:%'"""
+# ... and "Safer searching" of its own, while the database has the table for it (safe_table()).
+KEPT_SAFE_SQL = " UNION SELECT CAST(SUBSTR(scope, 5) AS INTEGER) FROM safe_mode WHERE scope LIKE 'dev:%'"
+
+
+def kept_devices_sql():
+    """The question that lists the devices never forgotten (KEPT_DEVICES_SQL), with those that
+    have "Safer searching" of their own added when the database has the table that holds it: an
+    older database that could not yet be given it holds none, and must not be asked about it."""
+    return KEPT_DEVICES_SQL + (KEPT_SAFE_SQL if safe_table() else "")
 
 
 def forget_old_devices(now=None):
@@ -3411,10 +3488,11 @@ def forget_old_devices(now=None):
         db.execute("DELETE FROM address_use WHERE last<?", (cutoff,))
         db.execute("DELETE FROM address_use WHERE rowid IN "
                    "(SELECT rowid FROM address_use ORDER BY last DESC LIMIT -1 OFFSET ?)", (MAX_ADDRESS_USE,))
+        kept = kept_devices_sql()
         db.execute("DELETE FROM device WHERE kind IN ('hw', 'addr') AND name='' AND last<? AND id NOT IN (%s)"
-                   % KEPT_DEVICES_SQL, (cutoff,))
+                   % kept, (cutoff,))
         db.execute("DELETE FROM device WHERE id IN (SELECT id FROM device WHERE kind IN ('hw', 'addr') AND name='' "
-                   "AND id NOT IN (%s) ORDER BY last DESC LIMIT -1 OFFSET ?)" % KEPT_DEVICES_SQL, (MAX_DEVICES,))
+                   "AND id NOT IN (%s) ORDER BY last DESC LIMIT -1 OFFSET ?)" % kept, (MAX_DEVICES,))
         for table in ("device_hw", "address_use", "moved_address", "group_member", "behind_extender"):
             db.execute("DELETE FROM %s WHERE device NOT IN (SELECT id FROM device)" % table)
         db.execute("DELETE FROM device_follow WHERE device NOT IN (SELECT id FROM device) "
@@ -3707,6 +3785,9 @@ def rules_in_words(things, groups, schedules):
     if things["services"]:
         labels = sorted(S.svc_names.get(s, s) for s in things["services"])
         parts.append("%d blocked service%s (%s)" % (len(labels), "" if len(labels) == 1 else "s", ", ".join(labels[:6])))
+    for what in SAFE_KINDS:
+        if what in things.get("safe", ()):
+            parts.append(SAFE_SWITCH_WORDS[what][:1].lower() + SAFE_SWITCH_WORDS[what][1:])
     for sid in things["schedules"]:
         parts.append('the "%s" schedule' % schedules.get(sid, "unnamed"))
     if things["cut"] is not None:
@@ -3799,7 +3880,7 @@ def move_rules_to_devices(now):
     def at(addr):
         """The entry for what one address carries, made empty the first time."""
         return carried.setdefault(addr, {"addr": addr, "name": "", "gid": None, "off": False, "services": set(),
-                                         "schedules": [], "cut": None})
+                                         "schedules": [], "cut": None, "safe": set()})
 
     for ip, name in db.execute("SELECT ip, name FROM devices"):
         if ip and name:
@@ -3813,6 +3894,13 @@ def move_rules_to_devices(now):
         at(scope[7:])["services"].add(service)
     for sid, scope in db.execute("SELECT id, scope FROM schedules WHERE scope LIKE 'device:%' ORDER BY id"):
         at(scope[7:])["schedules"].append(sid)
+    # "Safer searching" switched on for a device while the database was waiting to be moved. Only
+    # this version writes it, and only once the table has been made (safe_table()).
+    has_safe = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_mode'").fetchone())
+    safe_rows = db.execute("SELECT scope, what FROM safe_mode WHERE scope LIKE 'device:%'") if has_safe else ()
+    for scope, what in safe_rows:
+        if what in SAFE_KINDS:
+            at(scope[7:])["safe"].add(what)
     owner, guests = {}, []
     for ip, mac in db.execute("SELECT ip, mac FROM enforced"):
         if ip:
@@ -3829,7 +3917,7 @@ def move_rules_to_devices(now):
     def has_rules(things):
         """Does this address carry more than a name?"""
         return bool(things["gid"] is not None or things["off"] or things["services"] or things["schedules"]
-                    or things["cut"] is not None)
+                    or things["cut"] is not None or things["safe"])
 
     def recent(addr, number):
         """When the device was last recorded at this address (0 if never)."""
@@ -3848,6 +3936,8 @@ def move_rules_to_devices(now):
             db.execute("INSERT OR IGNORE INTO service_blocks VALUES(?,?)", (scope, service))
         for sid in things["schedules"]:
             db.execute("UPDATE schedules SET scope=? WHERE id=?", (scope, sid))
+        for what in sorted(things["safe"]):
+            db.execute("INSERT OR IGNORE INTO safe_mode(scope, what) VALUES(?,?)", (scope, what))
         if things["cut"] is not None:
             db.execute("INSERT OR REPLACE INTO live_cut(device, mac) VALUES(?,?)",
                        (number, things["cut"] if kinds.get(number) == "addr" else ""))
@@ -3911,6 +4001,7 @@ def move_rules_to_devices(now):
             for things, certain in ruled[1:]:
                 same = (things["gid"] in (None, first["gid"]) and (first["off"] or not things["off"])
                         and things["services"] <= first["services"] and not things["schedules"]
+                        and things["safe"] <= first["safe"]
                         and (things["cut"] is None or first["cut"] is not None))
                 if kinds[number] != "hw" or same:
                     # This computer's or the router's two addresses, or nothing the first set lacks.
@@ -3948,7 +4039,7 @@ def move_rules_to_devices(now):
     for mac, gid in guests:
         if mac not in shared and mac not in hub_macs:
             db.execute("INSERT OR IGNORE INTO group_member(device, gid, auto) VALUES(?,?,1)", (by_hardware(mac), gid))
-    for table in ("internet_off", "service_blocks"):
+    for table in ("internet_off", "service_blocks") + (("safe_mode",) if has_safe else ()):
         db.execute("DELETE FROM %s WHERE scope LIKE 'device:%%'" % table)
     for table in ("devices", "device_group", "enforced", "device_mac"):
         db.execute("DELETE FROM %s" % table)
@@ -4365,6 +4456,44 @@ def ease_column(add=False):
     except sqlite3.OperationalError:
         return False                       # can't be written now; tried again at the next change
     return True
+
+
+SAFE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS safe_mode(scope TEXT, what TEXT, PRIMARY KEY(scope, what))"
+
+
+def safe_table(add=False):
+    """Does the database have the `safe_mode` table ("Safer searching": which scopes have safe
+    search or YouTube Restricted Mode on)? With `add`, one that is missing is made first, if it
+    can be.
+
+    The same care as ease_column(): an older database gains the table at the first start of this
+    version (init_db()), and making it is a write, which can fail where a read does not (a full SD
+    card, or another program holding the database). Every other rule must still be read then, or
+    the start would fall back on running the whole house with no rules at all
+    (run_without_saved_data()): read_safe_modes() reads nothing while it is missing, so safer
+    searching is off, and set_safe_mode() asks for it again first, so it is made as soon as a
+    write works. Never raises for a write that fails."""
+    if sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_mode'"):
+        return True
+    if not add:
+        return False
+    try:
+        sql(SAFE_TABLE_SQL, commit=True)
+    except sqlite3.OperationalError:
+        return False                       # can't be written now; tried again at the next change
+    return True
+
+
+def read_safe_modes():
+    """{scope: frozenset of "search" and "youtube"} as the database keeps them, for S.safe. Nothing
+    when the table is not there yet (safe_table()), and nothing but those two words is read."""
+    if not safe_table():
+        return {}
+    out = {}
+    for scope, what in sql("SELECT scope, what FROM safe_mode"):
+        if what in SAFE_KINDS:
+            out.setdefault(scope, set()).add(what)
+    return {scope: frozenset(whats) for scope, whats in out.items()}
 
 
 def load_schedules():
@@ -4919,7 +5048,8 @@ def other_dns_blocked_for(who):
     """Is this device kept away from other DNS services (OTHER_DNS_SERVICES)? Yes when the owner
     chose that for every device (S.other_dns_all), and otherwise only for devices the owner
     controls: "cut live connections" is on, it is in a group, or it has an internet switch, a
-    blocked service or a schedule of its own. Devices with none of these are left alone, because
+    blocked service, "Safer searching" or a schedule of its own (safe search is no use to a device
+    whose searches are looked up elsewhere). Devices with none of these are left alone, because
     a device set to use one of these services strictly (Android's Private DNS set to a name, an
     encrypted DNS profile on an iPhone or a Mac) does not fall back: it would lose all names.
     `who` is a device key. Reads S only, so it is cheap enough for a lookup."""
@@ -4928,7 +5058,7 @@ def other_dns_blocked_for(who):
     scopes = scopes_for(who)[1:]
     if any(sc.startswith("group:") for sc in scopes):
         return True
-    return (any(sc in S.off or S.svc_blocks.get(sc) for sc in scopes)
+    return (any(sc in S.off or S.svc_blocks.get(sc) or S.safe.get(sc) for sc in scopes)
             or any(x["scope"] in scopes for x in S.schedules))
 
 
@@ -5334,16 +5464,15 @@ def addresses_reply(data, qend, qtype, addresses, ttl):
     return head + data[12:qend] + records
 
 
-def time_from_elsewhere(data, qtype, qend, forwarder):
-    """The answer to a lookup of a clock address while "Give Amazon devices the time from somewhere
-    else" is on: the addresses of TIME_SOURCE, under the name the device asked about. Returns None
-    when those addresses cannot be had (the internet did not answer, or gave none of the kind
-    asked for); the caller then answers as if the switch were off, with Amazon's own addresses,
-    so the switch can never be what stops a clock.
-
-    TIME_SOURCE's addresses are asked for like any other name's and remembered the same way, so a
-    burst of clock lookups costs one trip to the internet."""
-    ask = question_packet(TIME_SOURCE, qtype)
+def answer_from_elsewhere(other, qtype, forwarder):
+    """The internet's answer to a question of QuietNet's own about another name, `other`, of record
+    type `qtype` (question_packet()), for answering a device's lookup with that name's addresses:
+    the clock addresses' time service (time_from_elsewhere()) and the makers' safe names
+    (safe_answer()). Taken from the remembered answers if it is there, else asked of `forwarder`
+    and remembered, both under `other`'s own name, never under the name the device asked about:
+    `other`'s addresses are the same for every device, so one trip to the internet serves a burst
+    of lookups. Returns the reply as it came (lifetimes cut to MAX_TTL), or None when none came."""
+    ask = question_packet(other, qtype)
     q = parse_question(ask)
     key = cache_key(ask, q)
     found = cached_answer(ask, key, q[2], over_tcp=True)
@@ -5352,14 +5481,102 @@ def time_from_elsewhere(data, qtype, qend, forwarder):
         if found:
             found = cap_ttls(found)
             remember_answer(key, found)
+    return found
+
+
+def addresses_of_kind(found, qtype, most):
+    """Up to `most` of the addresses in the reply `found` (None for none) of the kind `qtype`
+    asks for: IPv4 for 1, IPv6 for 28, never the other kind, in the order the reply gives them."""
+    return [ip for ip in answer_ips(found or b"") if (":" in ip) == (qtype == 28)][:most]
+
+
+def time_from_elsewhere(data, qtype, qend, forwarder):
+    """The answer to a lookup of a clock address while "Give Amazon devices the time from somewhere
+    else" is on: the addresses of TIME_SOURCE, under the name the device asked about. Returns None
+    when those addresses cannot be had (the internet did not answer, or gave none of the kind
+    asked for); the caller then answers as if the switch were off, with Amazon's own addresses,
+    so the switch can never be what stops a clock.
+
+    TIME_SOURCE's addresses are asked for like any other name's and remembered the same way, so a
+    burst of clock lookups costs one trip to the internet (answer_from_elsewhere)."""
+    found = answer_from_elsewhere(TIME_SOURCE, qtype, forwarder)
     family = socket.AF_INET if qtype == 1 else socket.AF_INET6
-    wanted = [ip for ip in answer_ips(found or b"") if (":" in ip) == (qtype == 28)][:TIME_MOST]
+    wanted = addresses_of_kind(found, qtype, TIME_MOST)
     if not wanted:
         S.time_missed += 1
         return None
     S.time_given += 1
     S.time_last = time.time()
     return addresses_reply(data, qend, qtype, [socket.inet_pton(family, ip) for ip in wanted], TIME_TTL)
+
+
+SAFE_WORDS = {"search": "safe search", "youtube": "YouTube Restricted Mode"}
+
+
+def safe_name_for(name, who):
+    """Is "Safer searching" on for this lookup? (which switch, the maker's safe name) when the
+    whole name asked for is in the built-in table (SAFE_NAMES) and the switch that covers it is on
+    for any of the device's scopes (the whole house, its group, itself, or a device it may be:
+    scopes_for()); None otherwise. `who` is the device key the lookup is judged under. Reads S
+    only: one dictionary lookup of the name, then one of each scope. No database, nothing slow,
+    so it may sit on the lookup path; it is asked only after decision() has allowed the name."""
+    entry = SAFE_NAMES.get(name)
+    if entry is None:
+        return None
+    modes = S.safe
+    if not modes:
+        return None
+    for scope in scopes_for(who):
+        if entry[0] in modes.get(scope, ()):
+            return entry
+    return None
+
+
+def safe_answer(data, qtype, qend, forwarder, name, safe):
+    """The answer to a lookup of `name` while "Safer searching" is on for the device that asked:
+    `safe` is (which switch, the maker's safe name), from safe_name_for(). The device asked about
+    `name`; it is given the safe name's addresses under `name` (addresses_reply), as the clock
+    addresses are given the time service's, so the maker's servers give it the safe version and
+    the device cannot switch it back.
+
+      - IPv4 and IPv6 address questions (SAFE_ADDRESS_TYPES) get up to SAFE_MOST of the safe
+        name's addresses of the kind asked for, to be remembered for SAFE_TTL seconds. The safe
+        names have IPv6 addresses too, and handing them over keeps a device with IPv6 on the safe
+        servers; when the safe name's answer holds none of that kind, the answer is "no records",
+        never the ordinary name's.
+      - Every other question about these names (HTTPS and SVCB records, which can carry address
+        hints a browser such as Safari connects to directly, and anything else) gets "no
+        records": nothing that could lead the device to the ordinary servers.
+      - It FAILS CLOSED. When the safe name's addresses cannot be had (no answer, a refusal, a
+        "server failure", "no such name", or a reply cut short), the device is told "server
+        failure" and asks again; it is never given the ordinary, unfiltered answer.
+
+    Every answer is made fresh for this lookup and never remembered under `name`: the answer
+    cache is filed by name and question alone, with no device in it (cache_key()), so a safe
+    answer remembered there would be handed to the adults' devices, and an ordinary one taken
+    from it would reach the child's. (The safe name's own answer is remembered under the safe
+    name, which is the same for everyone: answer_from_elsewhere().) The addresses handed over are
+    noted against `name` (record_resolved()), as the clock branch does, so the enforcer's rule
+    for shared addresses sees them: Google's safe-search address is also YouTube's restricted
+    one, and a bedtime that blocks YouTube must not cut a steered device's Google search."""
+    what, other = safe
+    if qtype not in SAFE_ADDRESS_TYPES:
+        why("%s is on for it: answered with no records, so it goes by the addresses alone" % SAFE_WORDS[what])
+        return reply(data, qend, 0)
+    found = answer_from_elsewhere(other, qtype, forwarder)
+    if not found or len(found) < 12 or found[2] & 0x02 or found[3] & 0x0F:
+        why("%s is on for it, and the addresses of %s could not be had, so the lookup failed rather than "
+            "giving the ordinary answer" % (SAFE_WORDS[what], other))
+        return reply(data, qend, 2)
+    wanted = addresses_of_kind(found, qtype, SAFE_MOST)
+    if not wanted:
+        why("%s is on for it, and %s has no addresses of this kind: answered with none" % (SAFE_WORDS[what], other))
+        return reply(data, qend, 0)
+    family = socket.AF_INET if qtype == 1 else socket.AF_INET6
+    resp = addresses_reply(data, qend, qtype, [socket.inet_pton(family, ip) for ip in wanted], SAFE_TTL)
+    why("%s is on for it: answered with the addresses of %s" % (SAFE_WORDS[what], other))
+    record_resolved(name, resp)
+    return resp
 
 
 def answer_ips(resp):
@@ -6693,6 +6910,13 @@ def answer_lookup(data, client, forwarder, over_tcp=False):
         # device (see no_ipv6_for_everyone).
         why("given no IPv6 addresses, so that it connects over IPv4")
         return reply(data, qend, 0)
+    safe = safe_name_for(name, who)
+    if safe:
+        # "Safer searching" (safe search, YouTube Restricted Mode), on for this device: only now,
+        # after decision() has allowed the name (a blocked name stays blocked), and before the
+        # remembered answers are looked at. The answer is made fresh and never remembered under
+        # this name, and fails closed: see safe_answer().
+        return safe_answer(data, qtype, qend, forwarder, name, safe)
     if S.time_elsewhere and qtype in TIME_TYPES and is_clock_address(name):
         # The optional switch: a device asking where to set its clock is sent to TIME_SOURCE. Made
         # fresh each time and never remembered under this name, so switching it off takes effect
@@ -7210,7 +7434,8 @@ def v6_source_allowed(host):
 
 def device_rules_exist():
     """Is any device treated differently from the whole house: an internet switch, a blocked
-    service or an enabled schedule for a device or a group, "Cut live connections" on for a device
+    service, "Safer searching" or an enabled schedule for a device or a group, "Cut live
+    connections" on for a device
     (S.enforced), or a device in a group, even a group with no rules yet? Used to decide whether an
     IPv6 lookup that can't be matched to a device must be refused (see answer_query).
 
@@ -7221,6 +7446,7 @@ def device_rules_exist():
     return bool(S.enforced or S.dev_group
                 or any(sc != "all" for sc in S.off)
                 or any(sc != "all" and ids for sc, ids in S.svc_blocks.items())
+                or any(sc != "all" and whats for sc, whats in S.safe.items())
                 or any(x["scope"] != "all" for x in S.schedules if x["enabled"]))
 
 
@@ -7500,17 +7726,18 @@ def scope_device(scope):
 
 def own_rules(who, count_name=True, count_group=True):
     """Does this device carry anything of its own: a name (unless count_name is False), a group
-    (unless count_group is False), an internet switch, a blocked service, a schedule, or "cut live
-    connections"? `who` is a device key. Reads S only."""
+    (unless count_group is False), an internet switch, a blocked service, "Safer searching", a
+    schedule, or "cut live connections"? `who` is a device key. Reads S only."""
     scope = scope_of(who)
     return bool((count_name and who in S.given) or (count_group and who in S.dev_group) or scope in S.off
-                or S.svc_blocks.get(scope) or who in S.enforced
+                or S.svc_blocks.get(scope) or S.safe.get(scope) or who in S.enforced
                 or any(x["scope"] == scope for x in S.schedules))
 
 
 def holds_rules(who):
-    """Does this device carry real rules: an internet switch, a blocked service, a schedule or
-    "cut live connections"? A name and a group alone don't count. Reads S only."""
+    """Does this device carry real rules: an internet switch, a blocked service, "Safer
+    searching", a schedule or "cut live connections"? A name and a group alone don't count. Reads
+    S only."""
     return own_rules(who, count_name=False, count_group=False)
 
 
@@ -7889,12 +8116,13 @@ def set_live_cut(who, on, mac=""):
 
 def clear_device_rules(number):
     """Remove everything a device carries but its name: its group, its internet switch, its
-    blocked services, its schedules and "cut live connections". Changes S and the database; call
-    holding db_lock (the caller commits and reloads the schedules)."""
+    blocked services, "Safer searching", its schedules and "cut live connections". Changes S and
+    the database; call holding db_lock (the caller commits and reloads the schedules)."""
     scope = "dev:%d" % number
     S.dev_group.pop(number, None)
     S.off.discard(scope)
     S.svc_blocks.pop(scope, None)
+    forget_safe_modes(scope)
     S.enforced.discard(number)
     S.enforced_mac.pop(number, None)
     db.execute("DELETE FROM group_member WHERE device=?", (number,))
@@ -7906,8 +8134,8 @@ def clear_device_rules(number):
 def merge_devices(keep, gone, note="", prefer=None, prefer_name=None):
     """The owner says two entries are one device: join `gone` into `keep`. Everything `gone` has
     goes to `keep`: its hardware addresses, its addresses and the record of them, and its history.
-    `keep` ends with every internet switch, blocked service, schedule and "cut live connections"
-    that either had. A device has one name and is in one group, so where both had one, one gives
+    `keep` ends with every internet switch, blocked service, "Safer searching" switch, schedule and
+    "cut live connections" that either had. A device has one name and is in one group, so where both had one, one gives
     way, and the owner is told which in the recent changes, every time: the name kept is that of
     `prefer_name` (one of the two; `keep` when not given), else the other's; the group kept is
     that of `prefer` (one of the two; `keep` when not given), else the other's. A group that
@@ -7952,6 +8180,8 @@ def merge_devices(keep, gone, note="", prefer=None, prefer_name=None):
             S.svc_blocks.setdefault(ks, set()).add(service)
             db.execute("INSERT OR IGNORE INTO service_blocks VALUES(?,?)", (ks, service))
         db.execute("DELETE FROM service_blocks WHERE scope=?", (gs,))
+        give_safe_modes(ks, S.safe.get(gs, ()))      # safer searching either had stays on
+        forget_safe_modes(gs)
         db.execute("UPDATE schedules SET scope=? WHERE scope=?", (ks, gs))
         if gone in S.enforced:
             mac = S.enforced_mac.pop(gone, "")
@@ -8135,7 +8365,8 @@ def schedule_words(x):
 
 def rule_items(own, groups, cut):
     """What a device's rules come to, as an ordered {key: plain words}: the groups it is in, the
-    internet switches, the blocked services, the schedules and "cut live connections". `own` is the
+    internet switches, the blocked services, "Safer searching", the schedules and "cut live
+    connections". `own` is the
     device scopes whose rules count as the device's own ("dev:12"; several when two devices are
     about to become one), `groups` the ids of the groups whose rules reach it, `cut` whether "cut
     live connections" is on. What is set for the whole house is left out: it applies to every
@@ -8154,6 +8385,10 @@ def rule_items(own, groups, cut):
     for scope, tail, key in scopes:
         for service in sorted(S.svc_blocks.get(scope, ()), key=lambda s: S.svc_names.get(s, s).lower()):
             items[("service", service, key)] = "%s blocked%s" % (S.svc_names.get(service, service), tail)
+    for scope, tail, key in scopes:
+        for what in SAFE_KINDS:
+            if what in S.safe.get(scope, ()):
+                items[("safe", what, key)] = SAFE_SWITCH_WORDS[what] + tail
     for scope, tail, key in scopes:
         for x in list(S.schedules):
             if x["scope"] == scope:
@@ -8379,9 +8614,10 @@ def separate_preview(number, mac):
 
     The preview is {"device", "mac", "label", "stays" (the hardware addresses that stay with the
     device), "rules" (what the device carries now, in plain words: its group, its own internet
-    switch, blocked services, schedules and "cut live connections"; with "rules": "copy" the
-    separated device is given the same, with "none" it gets none of them), "follows" and "held",
-    "notes", "marker"}.
+    switch, blocked services, "Safer searching", schedules and "cut live connections"; with
+    "rules": "copy" the separated device is given the same, with "none" it gets none of them but
+    "Safer searching", which goes with it either way, failing towards safe, and a note says so),
+    "follows" and "held", "notes", "marker"}.
 
     "follows" is the number of the device this one is being held to the rules of while the owner
     has not answered "same device?" (S.provisional), or null; "held" is what reaches it that way,
@@ -8394,6 +8630,7 @@ def separate_preview(number, mac):
     if problem:
         return problem, None
     own = rule_items(["dev:%d" % number], [S.dev_group.get(number)], number in S.enforced)
+    safe = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS if what in S.safe.get("dev:%d" % number, ())]
     followed = S.provisional.get(number)
     held = [] if followed is None else [text for key, text in rules_now(number).items() if key not in own]
     several = len(hardware_of(number)) != 2
@@ -8408,6 +8645,10 @@ def separate_preview(number, mac):
                  % (me, "es" if several else ""),
                  "QuietNet will not ask whether the two are the same device again. You can merge them again from "
                  "either one's page."]
+        if safe:
+            notes.append("%s stay%s on for the separated hardware address whichever you choose, so that a "
+                         "child's device is never left without it by mistake. Switch it off on that device's page "
+                         "afterwards if it should not have it." % (" and ".join(safe), "s" if len(safe) == 1 else ""))
         if followed is not None:
             whose = label(followed)
             notes.append("%s may be the same device as %s, and you have not answered that yet. Until you do, the "
@@ -8426,8 +8667,10 @@ def separate_by_hand(number, mac, rules, seen, table=None):
     """The owner's "Separate", after reading the preview: the hardware address `mac` is not the
     device `number` after all, and becomes a device of its own. `rules` is the owner's answer to
     "do the rules go with it?": "copy" gives the new device the same group, internet switch,
-    blocked services, schedules and "cut live connections" (each a copy of its own from then on),
-    "none" gives it nothing but what is set for the whole house. There is no default: the owner
+    blocked services, "Safer searching", schedules and "cut live connections" (each a copy of its
+    own from then on), "none" gives it nothing but what is set for the whole house and "Safer
+    searching", which goes with it either way (failing towards safe; the preview says so). There
+    is no default: the owner
     must say. `seen` is the marker of the preview the owner was shown; if the preview would read
     differently now, nothing is done. Returns (an error message, None), or (None, the new
     device's number).
@@ -8500,6 +8743,10 @@ def separate_by_hand(number, mac, rules, seen, table=None):
                        (new, followed, "asked", now))
         if rules == "copy":
             copy_device_rules(number, new)
+        else:
+            # "Safer searching" goes with it whatever the answer, failing towards safe: the
+            # preview says so (separate_preview), and it is switched off on the new device's page.
+            give_safe_modes("dev:%d" % new, S.safe.get("dev:%d" % number, ()))
         # What its lookups were taken to say it is was read from history that stays behind.
         forget_kinds_of([mac], save=False)
         add_event((device_addresses(number) + [""])[0],
@@ -8519,9 +8766,9 @@ def separate_by_hand(number, mac, rules, seen, table=None):
 
 def copy_device_rules(number, new):
     """Give the device `new` a copy of everything the device `number` carries but its name: its
-    group (as the owner's own choice), its internet switch, its blocked services, its schedules
-    and "cut live connections". Changes S and the database; call holding db_lock (the caller
-    commits and reloads the schedules)."""
+    group (as the owner's own choice), its internet switch, its blocked services, "Safer
+    searching", its schedules and "cut live connections". Changes S and the database; call holding
+    db_lock (the caller commits and reloads the schedules)."""
     old_scope, scope = "dev:%d" % number, "dev:%d" % new
     if number in S.dev_group:
         S.dev_group[new] = S.dev_group[number]
@@ -8532,6 +8779,7 @@ def copy_device_rules(number, new):
     for service in sorted(S.svc_blocks.get(old_scope, ())):
         S.svc_blocks.setdefault(scope, set()).add(service)
         db.execute("INSERT OR IGNORE INTO service_blocks VALUES(?,?)", (scope, service))
+    give_safe_modes(scope, S.safe.get(old_scope, ()))
     db.execute("INSERT INTO schedules(name, scope, days, t_from, t_to, off, services, enabled) "
                "SELECT name, ?, days, t_from, t_to, off, services, enabled FROM schedules WHERE scope=? ORDER BY id",
                (scope, old_scope))
@@ -10666,7 +10914,9 @@ def api_controls(scope):
     """What is switched off / blocked for one device, one group, or the whole house, and why.
     `scope` is a kept scope (see stored_scope). A device also shows what reaches it from the whole
     house, from its group and, while it may be another device with a new hardware address
-    (S.provisional), from that device and its group."""
+    (S.provisional), from that device and its group. "safe" says, for "search" and "youtube"
+    ("Safer searching"), whether it is on for this scope itself ("on") and, if it reaches it from
+    elsewhere, from where ("from", worded as for a blocked service: "for the whole house")."""
     inherited = []
     if scope != "all":
         inherited.append("all")
@@ -10693,7 +10943,11 @@ def api_controls(scope):
         off_from = via_words(off_via)
     elif sch:
         off_from = 'by the "%s" schedule' % sch["name"]
-    return {"off": scope in S.off and scope != "all", "off_from": off_from, "services": services}
+    safe = {}
+    for what in SAFE_KINDS:
+        via = next((sc for sc in inherited if what in S.safe.get(sc, ())), None)
+        safe[what] = {"on": what in S.safe.get(scope, ()), "from": via_words(via) if via else ""}
+    return {"off": scope in S.off and scope != "all", "off_from": off_from, "services": services, "safe": safe}
 
 
 def via_words(scope):
@@ -10788,6 +11042,106 @@ def set_service_block(scope, service, on):
     return True
 
 
+SAFE_UNSAVED = ("QuietNet could not save that, because it cannot write to its saved data just now (the "
+                "memory card may be full, or another program may be using it). Nothing has changed. Try again "
+                "in a minute.")
+SAFE_WHAT = "Please choose safe search or YouTube Restricted Mode."
+SAFE_ON = "Please say whether to switch it on or off."
+
+
+SAFE_WHO = "Please choose who this is for: the whole house, a group or a device."
+SAFE_NO_GROUP = "QuietNet has no such group: it may have been deleted from another browser. Reload the page."
+
+
+def safe_mode_request(body):
+    """Check a POST /api/safe-mode body, {"scope", "what", "on"}, strictly: (a sentence saying what
+    is wrong, None), or (None, the scope to keep it under: stored_scope(), so a device is kept by
+    its number). "scope" is text in the form the other rule calls take ("all", "group:<id>" of a
+    group QuietNet has, "dev:<number>" or "device:<address>"); "what" is exactly "search" or
+    "youtube"; "on" is exactly true or false (not 1, 0, "true" or null: a JSON true is not a
+    number here). Changes nothing, except that, as for a blocked service, naming an address no
+    device is known for gives it a device known by that address."""
+    scope, what, on = body.get("scope"), body.get("what"), body.get("on")
+    if not isinstance(scope, str) or not SCOPE.fullmatch(scope):
+        return SAFE_WHO, None
+    if not isinstance(what, str) or what not in SAFE_KINDS:
+        return SAFE_WHAT, None
+    if not isinstance(on, bool):
+        return SAFE_ON, None
+    if scope.startswith("group:") and int(scope[6:]) not in S.group_names:
+        return SAFE_NO_GROUP, None
+    kept = stored_scope(scope, make=True)
+    if kept is None:
+        return UNKNOWN_DEVICE, None
+    return None, kept
+
+
+def give_safe_modes(scope, whats):
+    """Switch on, for `scope`, each of `whats` ("search", "youtube") that is not on there already,
+    in S and the database. For carrying "Safer searching" from one device to another (a merge, a
+    separation): it writes no line in the log, and does nothing when `whats` is empty. The table
+    is there whenever anything is on (set_safe_mode() makes it first). Call holding db_lock; the
+    caller commits."""
+    whats = frozenset(w for w in whats if w in SAFE_KINDS)
+    if not whats:
+        return
+    for what in sorted(whats):
+        db.execute("INSERT OR IGNORE INTO safe_mode(scope, what) VALUES(?,?)", (scope, what))
+    modes = dict(S.safe)
+    modes[scope] = modes.get(scope, frozenset()) | whats
+    S.safe = modes
+
+
+def forget_safe_modes(scope):
+    """Switch "Safer searching" off altogether for `scope`, in S and the database, for a group
+    that is deleted or a device that goes (merged into another) or has its rules removed. Writes
+    no line in the log. Call holding db_lock; the caller commits."""
+    if scope not in S.safe:
+        return
+    db.execute("DELETE FROM safe_mode WHERE scope=?", (scope,))
+    S.safe = {sc: whats for sc, whats in S.safe.items() if sc != scope}
+
+
+def safe_scope_words(scope):
+    """Who a "Safer searching" switch is for, in a line of the log: "the whole house", "the Kids
+    group", or the device's name (else the address it has or last had)."""
+    who = scope_device(scope)
+    if who is None:
+        return "the " + scope_label(scope)
+    return device_label(who)
+
+
+def set_safe_mode(scope, what, on):
+    """Switch safe search ("search") or YouTube Restricted Mode ("youtube") on or off for one
+    scope, a kept one (stored_scope()), in memory and in the database together, holding db_lock,
+    as block() does; S.safe is replaced whole, so a lookup reading it never sees it half changed.
+    Returns None when done, or a sentence saying why nothing was changed: the table could not be
+    made yet (safe_table()), which a full memory card or another program holding the database
+    can cause. One line in the log when it is switched on or off, none when it was already so.
+    Every remembered answer is forgotten (rules_changed()), as for any rule."""
+    with db_lock:
+        if not safe_table(add=True):
+            return SAFE_UNSAVED
+        was = what in S.safe.get(scope, ())
+        if on:
+            db.execute("INSERT OR IGNORE INTO safe_mode(scope, what) VALUES(?,?)", (scope, what))
+        else:
+            db.execute("DELETE FROM safe_mode WHERE scope=? AND what=?", (scope, what))
+        db.commit()
+        modes = dict(S.safe)
+        whats = (modes.get(scope, frozenset()) | {what}) if on else (modes.get(scope, frozenset()) - {what})
+        if whats:
+            modes[scope] = frozenset(whats)
+        else:
+            modes.pop(scope, None)
+        S.safe = modes
+        rules_changed()
+        words = safe_scope_words(scope)
+    if was != on:
+        say("%s is now %s for %s." % (SAFE_SWITCH_WORDS[what], "on" if on else "off", words), flush=True)
+    return None
+
+
 def set_internet_off(scope, off):
     """Switch all internet off or on for one scope. The scope 'all' is the kill switch. A device
     may be named by its number or, as before the device tables, by its address (see
@@ -10830,15 +11184,20 @@ def new_group_number():
 
 def delete_group(gid):
     """Delete a group and everything that hangs off it: its members' membership, its
-    service blocks, its internet switch and its schedules. A schedule of the group's that had time
-    off for tonight is said in the log, as one deleted on its own is (ease_ended())."""
+    service blocks, its internet switch, "Safer searching" and its schedules. A schedule of the
+    group's that had time off for tonight is said in the log, as one deleted on its own is
+    (ease_ended()), and so is each "Safer searching" switch that goes with it."""
     scope = "group:%d" % gid
     with db_lock:
         going = [(x, schedule_label(x)) for x in S.schedules if x["scope"] == scope]   # named while the group is
+        safe_going = None                  # "Safer searching" that goes with it, named while the group is
+        if scope in S.safe:
+            safe_going = (sorted(S.safe[scope]), "the %s group" % S.group_names.get(gid, ""))
         S.group_names.pop(gid, None)
         S.dev_group = {who: g for who, g in S.dev_group.items() if g != gid}
         S.svc_blocks.pop(scope, None)
         S.off.discard(scope)
+        forget_safe_modes(scope)
         db.execute("DELETE FROM groups WHERE id=?", (gid,))
         db.execute("DELETE FROM device_group WHERE gid=?", (gid,))
         if S.devices_ready:
@@ -10854,6 +11213,9 @@ def delete_group(gid):
         load_schedules()
     for x, label in going:
         ease_ended(x, "its group was deleted", label)
+    if safe_going:
+        for what in safe_going[0]:
+            say("%s is now off for %s: the group was deleted." % (SAFE_SWITCH_WORDS[what], safe_going[1]), flush=True)
 
 
 # ------------------------------------------------------------------ dashboard web server
@@ -11081,6 +11443,14 @@ class Web(BaseHTTPRequestHandler):
                 set_internet_off(scope, bool(body.get("off")))
             else:
                 set_service_block(scope, body["service"], bool(body.get("on")))
+            return self.send_json({"ok": True})
+        if path == "/api/safe-mode":        # "Safer searching": safe search or YouTube Restricted Mode
+            error, scope = safe_mode_request(body)
+            if error:
+                return self.send_json({"error": error}, 400)
+            error = set_safe_mode(scope, body["what"], body["on"])
+            if error:                       # the table could not be made yet: nothing changed
+                return self.send_json({"error": error}, 503)
             return self.send_json({"ok": True})
         if path == "/api/cloud":
             if not CA:
