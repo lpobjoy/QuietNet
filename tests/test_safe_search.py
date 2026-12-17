@@ -39,6 +39,7 @@ BING_SAFE = ["204.79.197.220"]              # ... strict.bing.com's
 DUCK_SAFE = ["52.142.124.215"]              # ... safe.duckduckgo.com's
 ORDINARY = ["93.184.216.34"]                # what every other name has (fake_answer)
 ORDINARY_V6 = ["2001:db8::34"]
+NOT_THE_SAFE_ADDRESS = ["192.0.2.99"]       # what a question that did not ask for a full lookup is given
 
 
 def answer_giving(data, addresses, ttl=300, rcode=0):
@@ -1197,15 +1198,6 @@ def another_name_answer(data, target="forcesafesearch.l.google.com", addresses=(
             + data[12:] + records)
 
 
-def referral(data, ttl=3600):
-    """A reply to `data` such as a server gives a question that did not ask for the name to be
-    looked up fully: no answer, and the name of a server to ask instead (an NS record), which has
-    a lifetime, so it would be remembered."""
-    server_name = name_bytes("ns1.google.com")
-    return (data[:2] + b"\x80\x00\x00\x01\x00\x00\x00\x01\x00\x00" + data[12:]
-            + b"\x00" + struct.pack(">HHIH", 2, 1, ttl, len(server_name)) + server_name)
-
-
 class StandInConnection:
     """A stand-in for a TCP connection to one of the internet's DNS servers: it takes the question
     sent, and gives back what `answer(question)` returns, each with its length in front as DNS
@@ -1316,10 +1308,13 @@ class AQuestionThatDidNotAskForAFullLookup(SafeSearch):
     handed to every device, QuietNet's own question about a safe name among them."""
 
     def internet(self, data):
-        """The stand-in, giving a referral to a question that did not ask for a full lookup."""
+        """The stand-in, giving a question that did not ask for a full lookup an address that is
+        not the safe name's (an old one, from a server's own memory): one that the check of the
+        safe name's answer (safe_reply_usable()) would take, so only the rule that such an answer
+        is never remembered keeps it from the children."""
         if not data[2] & 0x01:
             self.asked.append(server.parse_question(data)[:2])
-            return referral(data)
+            return answer_giving(data, NOT_THE_SAFE_ADDRESS, ttl=3600)
         return super().internet(data)
 
     def test_a_devices_question_without_a_full_lookup_cannot_stop_the_childrens_search(self):
@@ -1444,7 +1439,76 @@ class SeparatedFromADeviceInAGroup(TwoDevices):
     def test_the_separate_preview_lists_a_switch_from_the_group_among_those_that_stay_on(self):
         self.assertEqual(self.split_preview(self.keep, WIFI)["safe"], ["Safe search on Google, Bing and DuckDuckGo"])
 
+    def group_note(self):
+        """The preview's note about the switches that come from the group."""
+        notes = [n for n in self.split_preview(self.keep, WIFI)["notes"] if "from the Kids group" in n]
+        self.assertEqual(len(notes), 1, notes)
+        return notes[0]
+
     def test_the_separate_preview_says_a_switch_from_the_group_becomes_the_separated_devices_own(self):
-        self.assertIn("Safe search on Google, Bing and DuckDuckGo comes from the Kids group. With no rules, the "
-                      "separated device is not in that group, so it gets it as a switch of its own instead.",
-                      self.split_preview(self.keep, WIFI)["notes"])
+        self.assertIn("With no rules, the separated device is not in that group, so it gets it as a switch of its own "
+                      "instead, which is switched off on that device's page.", self.group_note())
+
+    def test_the_separate_preview_says_with_the_same_rules_a_switch_from_the_group_is_changed_through_the_group(self):
+        self.assertIn("Safe search on Google, Bing and DuckDuckGo comes from the Kids group. With the same rules, the "
+                      "separated device is put in that group too and has it from there: it is changed on the group's "
+                      "page, or by taking that device out of the group.", self.group_note())
+
+    def test_the_separate_preview_never_says_a_switch_from_the_group_is_switched_off_on_the_devices_page_afterwards(self):
+        # With the same rules it reaches the separated device through the group, and the device's
+        # page shows it greyed, "On for the Kids group, so it is changed there".
+        self.assertFalse([n for n in self.split_preview(self.keep, WIFI)["notes"] if "off on that device's page afterwards" in n])
+
+    def test_the_separate_preview_says_only_the_devices_own_switch_is_switched_off_on_its_page_afterwards(self):
+        self.assertIsNone(server.set_safe_mode("dev:%d" % self.keep, "youtube", True))
+        self.assertIn("Safe search on Google, Bing and DuckDuckGo and YouTube Restricted Mode stay on for the separated "
+                      "hardware address whichever you choose, so that a child's device is never left without it by "
+                      "mistake. Switch YouTube Restricted Mode off on that device's page afterwards if it should not "
+                      "have it.", self.split_preview(self.keep, WIFI)["notes"])
+
+    def test_the_separate_preview_says_a_switch_on_for_the_device_and_its_group_is_copied_with_the_same_rules(self):
+        self.assertIsNone(server.set_safe_mode("dev:%d" % self.keep, "search", True))
+        self.assertTrue(self.group_note().endswith(
+            "Safe search on Google, Bing and DuckDuckGo is also on for %s itself, so with the same rules the "
+            "separated device gets it as a switch of its own as well." % server.device_label(self.keep)))
+
+    def test_separated_with_its_rules_a_switch_on_for_the_device_and_its_group_is_the_new_devices_own_as_well(self):
+        self.assertIsNone(server.set_safe_mode("dev:%d" % self.keep, "search", True))
+        new = self.split(self.keep, WIFI, "copy")
+        self.assertEqual((server.S.dev_group.get(new), server.S.safe.get("dev:%d" % new)), (7, frozenset({"search"})))
+
+    def test_separated_without_its_rules_the_history_says_it_keeps_safer_searching(self):
+        new = self.split(self.keep, WIFI, "none")
+        self.assertIn("You separated the hardware address %s from %s. It is a device of its own again, with no rules "
+                      "of its own but Safer searching. Its history so far stays with %s."
+                      % (WIFI, server.device_label(self.keep), server.device_label(self.keep)),
+                      [t for (t,) in server.sql("SELECT text FROM events")], new)
+
+
+class SwitchedOnJustBeforeTheMove(OlderHousehold):
+    """On an older database, a request to POST /api/safe-mode checked before the move to the device
+    tables (so kept as "device:<address>") and carried out after it, the move having held the lock
+    in between: it reaches the device listed under that address, as the move took every other
+    rule there, and nothing is left under the address."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        error, self.scope = server.safe_mode_request({"scope": "device:" + OLD_PHONE_AT, "what": "search", "on": True})
+        self.assertEqual((error, self.scope), (None, "device:" + OLD_PHONE_AT))
+        self.assertEqual(server.move_to_devices(), "ready")
+
+    def test_a_switch_checked_before_the_move_reaches_the_device_after_it(self):
+        self.assertIsNone(server.set_safe_mode(self.scope, "search", True))
+        phone = server.S.hw_device[OLD_PHONE]
+        self.assertEqual(server.safe_name_for("www.google.com", phone), ("search", server.SAFE_GOOGLE))
+
+    def test_a_switch_checked_before_the_move_keeps_nothing_under_the_address(self):
+        self.assertIsNone(server.set_safe_mode(self.scope, "search", True))
+        self.assertEqual(server.sql("SELECT scope FROM safe_mode WHERE scope LIKE 'device:%'"), [])
+
+    def test_a_switch_checked_before_the_move_for_an_address_no_device_is_listed_at_is_refused(self):
+        self.assertEqual(server.set_safe_mode("device:192.0.2.77", "search", True), server.UNKNOWN_DEVICE)
+        self.assertEqual((server.S.safe, server.sql("SELECT * FROM safe_mode")), ({}, []))

@@ -8686,9 +8686,11 @@ def separate_preview(number, mac):
     "safe" (the words of each "Safer searching" switch that stays on for the separated hardware
     address whichever the owner chooses: those on for the device itself and those reaching it
     from its group, safe_kept_on_separate(); so that the page's own closing note can say so too;
-    a note says which came from the group, and that with "none" they become the separated
-    device's own switches, since it is not put in the group), "follows" and "held", "notes",
-    "marker"}.
+    a note says which came from the group: with "copy" they reach the separated device through
+    the group it is put in, and are changed there or by taking it out of the group, and with
+    "none" they become its own switches, since it is not put in the group; only a switch that is
+    the separated device's own after either choice is said to be switched off on its page),
+    "follows" and "held", "notes", "marker"}.
 
     "follows" is the number of the device this one is being held to the rules of while the owner
     has not answered "same device?" (S.provisional), or null; "held" is what reaches it that way,
@@ -8704,8 +8706,12 @@ def separate_preview(number, mac):
     kept = safe_kept_on_separate(number)
     safe = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS if what in kept]
     gid = S.dev_group.get(number)
-    from_group = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS
-                  if what in kept and what not in S.safe.get("dev:%d" % number, ())]
+    # A switch on for the group reaches the separated device through the group with "the same
+    # rules" (it is put in the group), so it can't be switched off on that device's page then;
+    # only one on for the device alone is its own whichever the owner chooses.
+    in_group = set(S.safe.get("group:%d" % gid, ())) if gid is not None else set()
+    from_group = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS if what in kept and what in in_group]
+    own_only = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS if what in kept and what not in in_group]
     followed = S.provisional.get(number)
     held = [] if followed is None else [text for key, text in rules_now(number).items() if key not in own]
     several = len(hardware_of(number)) != 2
@@ -8721,15 +8727,36 @@ def separate_preview(number, mac):
                  "QuietNet will not ask whether the two are the same device again. You can merge them again from "
                  "either one's page."]
         if safe:
-            notes.append("%s stay%s on for the separated hardware address whichever you choose, so that a "
-                         "child's device is never left without it by mistake. Switch it off on that device's page "
-                         "afterwards if it should not have it." % (" and ".join(safe), "s" if len(safe) == 1 else ""))
+            stays = ("%s stay%s on for the separated hardware address whichever you choose, so that a child's "
+                     "device is never left without it by mistake." % (" and ".join(safe), "s" if len(safe) == 1 else ""))
+            # Only a switch that is the separated device's own after either choice is promised to
+            # be switched off on its page (one from the group is not, with the same rules).
+            if own_only and not from_group:
+                stays += (" Switch it off on that device's page afterwards if it should not have it."
+                          if len(own_only) == 1 else
+                          " Switch them off on that device's page afterwards if it should not have them.")
+            elif own_only:
+                stays += " Switch %s off on that device's page afterwards if it should not have it." % own_only[0]
+            notes.append(stays)
         if from_group:
-            notes.append("%s come%s from the %s group. With no rules, the separated device is not in that group, "
-                         "so it gets %s as %s of its own instead."
-                         % (" and ".join(from_group), "s" if len(from_group) == 1 else "", S.group_names.get(gid, ""),
-                            "it" if len(from_group) == 1 else "them",
-                            "a switch" if len(from_group) == 1 else "switches"))
+            one = len(from_group) == 1
+            note = ("%s come%s from the %s group. With the same rules, the separated device is put in that group "
+                    "too and has %s from there: %s changed on the group's page, or by taking that device out of the "
+                    "group. With no rules, the separated device is not in that group, so it gets %s as %s of its "
+                    "own instead, which %s switched off on that device's page."
+                    % (" and ".join(from_group), "s" if one else "", S.group_names.get(gid, ""),
+                       "it" if one else "them", "it is" if one else "they are", "it" if one else "them",
+                       "a switch" if one else "switches", "is" if one else "are"))
+            also_own = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS
+                        if what in kept and what in in_group and what in S.safe.get("dev:%d" % number, ())]
+            if also_own:
+                # With the same rules the device's own switch is copied as well, so taking the
+                # separated device out of the group would still leave it on.
+                note += (" %s %s also on for %s itself, so with the same rules the separated device gets %s as %s "
+                         "of its own as well." % (" and ".join(also_own), "is" if len(also_own) == 1 else "are", me,
+                                                  "it" if len(also_own) == 1 else "them",
+                                                  "a switch" if len(also_own) == 1 else "switches"))
+            notes.append(note)
         if followed is not None:
             whose = label(followed)
             notes.append("%s may be the same device as %s, and you have not answered that yet. Until you do, the "
@@ -8835,7 +8862,11 @@ def separate_by_hand(number, mac, rules, seen, table=None):
         add_event((device_addresses(number) + [""])[0],
                   "You separated the hardware address %s from %s. It is a device of its own again, %s. Its history "
                   "so far stays with %s.%s"
-                  % (mac, preview["label"], "with the same rules" if rules == "copy" else "with no rules of its own",
+                  % (mac, preview["label"],
+                     # With no rules it still keeps Safer searching as its own (see above), and the
+                     # history must not say otherwise.
+                     "with the same rules" if rules == "copy" else
+                     "with no rules of its own but Safer searching" if preview["safe"] else "with no rules of its own",
                      preview["label"],
                      "" if followed is None else " It may still be the same device as %s, so the rules for %s apply "
                      "to it until you say." % (device_label(followed), device_label(followed))), now)
@@ -11231,8 +11262,19 @@ def set_safe_mode(scope, what, on):
     and logged for a scope that reaches nobody, and never taken away), or the table could not be
     made yet (SAFE_UNSAVED: safe_table()), which a full memory card or another program holding
     the database can cause. One line in the log when it is switched on or off, none when it was
-    already so. Every remembered answer is forgotten (rules_changed()), as for any rule."""
+    already so. Every remembered answer is forgotten (rules_changed()), as for any rule.
+
+    A "device:<address>" scope, kept so on a database not yet moved to the device tables, may
+    arrive after the move has run (it holds db_lock, and the request was checked before it):
+    it is then turned into the device listed under that address now (stored_scope(), without
+    making a device, so no tool is run while the lock is held), as the move did with every rule
+    under an address; kept as it came, it would be said to be on and logged while reaching no
+    device, and never moved or removed. UNKNOWN_DEVICE when no device is listed there."""
     with db_lock:
+        if scope.startswith("device:") and S.devices_ready:
+            scope = stored_scope(scope)
+            if scope is None:
+                return UNKNOWN_DEVICE
         if scope.startswith("group:") and int(scope[6:]) not in S.group_names:
             return SAFE_NO_GROUP
         if scope.startswith("dev:") and int(scope[4:]) not in S.device_kind:
