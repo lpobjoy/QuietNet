@@ -3753,6 +3753,23 @@ class DashboardSaferSearching(unittest.TestCase):
         for engine in ("brave", "startpage", "ecosia"):
             self.assertNotIn(engine, names)
 
+    def separate_dialog(self):
+        """The script of "Separate" beside one of a device's hardware addresses."""
+        start = self.page.index("  async separate(d){")
+        return self.page[start:self.page.index("\n  },\n", start)]
+
+    def test_the_separate_dialog_says_safer_searching_stays_with_no_rules(self):
+        self.assertIn("? 'With no rules, it keeps Safer searching (see above), and otherwise only what is set for the "
+                      "whole house applies to it.'", self.separate_dialog())
+
+    def test_the_separate_dialog_says_safer_searching_stays_with_no_rules_when_rules_are_held_to_it(self):
+        self.assertIn("With no rules, it gets none of that'\n            + ((p.safe || []).length ? ' but Safer searching "
+                      "(see above)' : '') + '.", self.separate_dialog())
+
+    def test_the_separate_dialog_says_only_the_whole_house_when_safer_searching_is_not_on(self):
+        self.assertIn("(p.safe || []).length ? 'With no rules, it keeps Safer searching", self.separate_dialog())
+        self.assertIn(": 'With no rules, only what is set for the whole house applies to it.')", self.separate_dialog())
+
     # ----- the switches
 
     def test_each_switch_carries_its_scope_and_kind(self):

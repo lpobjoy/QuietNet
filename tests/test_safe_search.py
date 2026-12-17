@@ -797,6 +797,14 @@ class TheCall(Api):
     def test_a_group_quietnet_does_not_have_is_refused_with_a_sentence(self):
         self.refused({"scope": "group:99", "what": "search", "on": True}, server.SAFE_NO_GROUP)
 
+    def test_a_group_written_with_a_leading_nought_is_kept_under_the_groups_own_number(self):
+        # Kept as "group:007", it would be said to be on and reach no device, and no delete would end it.
+        self.ok("/api/safe-mode", {"scope": "group:007", "what": "search", "on": True})
+        self.assertEqual(server.S.safe, {"group:7": frozenset({"search"})})
+
+    def test_a_group_written_in_another_scripts_digits_is_refused_with_a_sentence(self):
+        self.refused({"scope": "group:\u0667", "what": "search", "on": True}, server.SAFE_WHO)
+
     def test_a_device_number_quietnet_does_not_know_is_refused_with_a_sentence(self):
         self.refused({"scope": "dev:999999", "what": "search", "on": True}, server.UNKNOWN_DEVICE)
 
@@ -951,6 +959,14 @@ class CarriedOnMergeAndSeparate(TwoDevices):
                       "off on that device's page afterwards if it should not have it.",
                       self.split_preview(keep, WIFI)["notes"])
 
+    def test_the_separate_preview_lists_the_switches_that_stay_on_whichever_is_chosen(self):
+        keep = self.merged_with_safe_search()
+        self.assertEqual(self.split_preview(keep, WIFI)["safe"], ["Safe search on Google, Bing and DuckDuckGo"])
+
+    def test_without_it_the_separate_preview_lists_no_switch_that_stays_on(self):
+        keep = self.merge(self.cable, self.wifi)
+        self.assertEqual(self.split_preview(keep, WIFI)["safe"], [])
+
     def test_without_it_the_separate_preview_says_nothing_of_it(self):
         keep = self.merge(self.cable, self.wifi)
         self.assertFalse([n for n in self.split_preview(keep, WIFI)["notes"] if "on for the separated hardware address" in n])
@@ -993,6 +1009,90 @@ class OnAnOlderDatabase(OlderHousehold):
     def test_the_moves_report_names_it(self):
         self.assertEqual(server.move_to_devices(), "ready")
         self.assertTrue(any("safe search on Google, Bing and DuckDuckGo" in line for line in server.S.move_report), server.S.move_report)
+
+
+class RestrictedModeOnAnOlderDatabase(OlderHousehold):
+    """The move's report names YouTube Restricted Mode as YouTube writes it."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.assertIsNone(server.set_safe_mode("device:" + OLD_PHONE_AT, "youtube", True))
+        self.assertEqual(server.move_to_devices(), "ready")
+
+    def test_the_moves_report_writes_youtube_with_a_capital_y(self):
+        lines = [line for line in server.S.move_report if "Restricted Mode" in line]
+        self.assertTrue(lines and all("YouTube Restricted Mode" in line and "youTube" not in line for line in lines),
+                        server.S.move_report)
+
+
+class SafeSearchAloneOnAnOlderDatabase(OlderHousehold):
+    """A device whose only rule under its address is "Safer searching" (no blocked service, no
+    group): the move must still take it to the device, never drop it."""
+
+    def household(self, old):
+        super().household(old)
+        old.execute("DELETE FROM service_blocks")     # the phone's YouTube block: nothing else but the switch
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.assertIsNone(server.set_safe_mode("device:" + OLD_PHONE_AT, "search", True))
+
+    def test_the_move_keeps_a_switch_that_is_the_addresss_only_rule_on_the_device(self):
+        self.assertEqual(server.move_to_devices(), "ready")
+        self.assertEqual(server.S.safe, {"dev:%d" % server.S.hw_device[OLD_PHONE]: frozenset({"search"})})
+
+
+class SafeSearchUnderTheNumberThatWasNotApplying(OlderHousehold):
+    """One phone with rules under two numbers. The older QuietNet applied the set under the number
+    it was NOT at (YouTube blocked); the set under the number it was at also has safe search. That
+    switch was not applying, so the move must set it aside for the owner, never switch it on."""
+
+    P_OTHER, P_HERE = "192.168.1.111", "192.168.1.112"      # the phone, last at P_HERE
+
+    def household(self, old):
+        now = self.now
+        old.execute("INSERT INTO known_macs VALUES(?,?,?,?)", (OLD_PHONE, self.P_HERE, now - 5 * 86400, now - 60))
+        for address in (self.P_OTHER, self.P_HERE):
+            old.execute("INSERT INTO device_mac(ip, mac, paused) VALUES(?,?,0)", (address, OLD_PHONE))
+            old.execute("INSERT INTO service_blocks VALUES(?,?)", ("device:" + address, "youtube"))
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        server.load_lists()
+        self.assertIsNone(server.set_safe_mode("device:" + self.P_HERE, "search", True))
+        self.assertEqual(server.move_to_devices(), "ready")
+
+    def test_a_switch_that_was_not_applying_is_not_switched_on_by_the_move(self):
+        self.assertNotIn("dev:%d" % server.S.hw_device[OLD_PHONE], server.S.safe)
+
+    def test_a_switch_that_was_not_applying_is_set_aside_for_the_owner(self):
+        held = server.S.addr_only[self.P_HERE]
+        self.assertEqual(server.S.safe.get("dev:%d" % held), frozenset({"search"}))
+        self.assertEqual([(c["device"], c["held"]) for c in server.S.rule_conflicts if c["addr"] == self.P_HERE],
+                         [(server.S.hw_device[OLD_PHONE], held)])
+
+
+class TheMoveWithoutTheTable(OlderHousehold):
+    """An older database whose `safe_mode` table could not be made at start-up (safe_table()):
+    the move must still be done, with every other rule moved."""
+
+    def setUp(self):
+        super().setUp()
+        server.db.execute("DROP TABLE safe_mode")     # as if making it had failed
+        server.db.commit()
+
+    def test_the_move_is_done_without_the_table(self):
+        self.assertEqual(server.move_to_devices(), "ready")
+        self.assertEqual(server.S.svc_blocks.get("dev:%d" % server.S.hw_device[OLD_PHONE]), {"youtube"})
 
 
 class AnOlderDatabase(Base):

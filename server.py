@@ -234,6 +234,9 @@ SAFE_BING = "strict.bing.com"
 SAFE_DUCKDUCKGO = "safe.duckduckgo.com"
 SAFE_KINDS = ("search", "youtube")
 SAFE_SWITCH_WORDS = {"search": "Safe search on Google, Bing and DuckDuckGo", "youtube": "YouTube Restricted Mode"}
+# The same, as they read inside a sentence ("...; safe search on Google, Bing and DuckDuckGo; ...").
+# Kept as words of their own: lower-casing the first letter would make "youTube".
+SAFE_SWITCH_WORDS_INSIDE = {"search": "safe search on Google, Bing and DuckDuckGo", "youtube": "YouTube Restricted Mode"}
 SAFE_ADDRESS_TYPES = (1, 28)    # the questions given the safe name's addresses: IPv4 and IPv6
 SAFE_TTL = 60                   # seconds a device may keep the safe answer: switching off reaches it in a minute
 SAFE_MOST = 8                   # at most this many of the safe name's addresses are handed over
@@ -3787,7 +3790,7 @@ def rules_in_words(things, groups, schedules):
         parts.append("%d blocked service%s (%s)" % (len(labels), "" if len(labels) == 1 else "s", ", ".join(labels[:6])))
     for what in SAFE_KINDS:
         if what in things.get("safe", ()):
-            parts.append(SAFE_SWITCH_WORDS[what][:1].lower() + SAFE_SWITCH_WORDS[what][1:])
+            parts.append(SAFE_SWITCH_WORDS_INSIDE[what])
     for sid in things["schedules"]:
         parts.append('the "%s" schedule' % schedules.get(sid, "unnamed"))
     if things["cut"] is not None:
@@ -8617,6 +8620,8 @@ def separate_preview(number, mac):
     switch, blocked services, "Safer searching", schedules and "cut live connections"; with
     "rules": "copy" the separated device is given the same, with "none" it gets none of them but
     "Safer searching", which goes with it either way, failing towards safe, and a note says so),
+    "safe" (the words of each "Safer searching" switch that stays on for the separated hardware
+    address whichever the owner chooses, so that the page's own closing note can say so too),
     "follows" and "held", "notes", "marker"}.
 
     "follows" is the number of the device this one is being held to the rules of while the owner
@@ -8656,7 +8661,7 @@ def separate_preview(number, mac):
                          "whichever you choose here. QuietNet will ask about each of them."
                          % (me, whose, whose, me))
         return {"device": number, "mac": mac, "label": me, "stays": [m for m in hardware_of(number) if m != mac],
-                "rules": list(own.values()), "held": held, "follows": followed, "notes": notes}
+                "rules": list(own.values()), "safe": safe, "held": held, "follows": followed, "notes": notes}
 
     preview = build(device_label)
     preview["marker"] = preview_marker(build(steady_label))
@@ -11059,11 +11064,19 @@ def safe_mode_request(body):
     its number). "scope" is text in the form the other rule calls take ("all", "group:<id>" of a
     group QuietNet has, "dev:<number>" or "device:<address>"); "what" is exactly "search" or
     "youtube"; "on" is exactly true or false (not 1, 0, "true" or null: a JSON true is not a
-    number here). Changes nothing, except that, as for a blocked service, naming an address no
-    device is known for gives it a device known by that address."""
+    number here). A group's number must be written in the digits 0 to 9 (SCOPE's \\d also takes
+    other scripts' digits, which int() reads) and is kept as the group's own scope, "group:7" for
+    "group:007": kept as written, it would be said to be on, and logged, while reaching no device,
+    and no delete would ever take it away. Changes nothing, except that, as for a blocked service,
+    naming an address no device is known for gives it a device known by that address."""
     scope, what, on = body.get("scope"), body.get("what"), body.get("on")
     if not isinstance(scope, str) or not SCOPE.fullmatch(scope):
         return SAFE_WHO, None
+    if scope.startswith("group:"):
+        digits = scope[6:]
+        if not (digits.isascii() and digits.isdigit()):
+            return SAFE_WHO, None
+        scope = "group:%d" % int(digits)
     if not isinstance(what, str) or what not in SAFE_KINDS:
         return SAFE_WHAT, None
     if not isinstance(on, bool):

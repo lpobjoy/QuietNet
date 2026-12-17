@@ -4133,9 +4133,14 @@ const actions = {
         intro:'It becomes a device of its own again. Do the rules go with it?',
         blocks:[{head:'What ' + p.label + ' carries now', none:'Nothing of its own: only what is set for the whole house.',
                  lines:(p.rules || []).map(t => ({text:t}))}].concat(separateHeld(p)),
+        // "Safer searching" stays on for the separated hardware address whichever is chosen (the
+        // Pi says so in its own note, and lists it in p.safe), so "no rules" must not read as none.
         notes:(p.notes || []).concat([(p.held || []).length
-          ? 'With the same rules, the separated device gets a copy of what ' + p.label + ' carries. With no rules, it gets none of that. Either way, what applies for now goes on applying to both until you answer "Same device?".'
-          : 'With the same rules, the separated device gets a copy of everything listed above. With no rules, only what is set for the whole house applies to it.']),
+          ? 'With the same rules, the separated device gets a copy of what ' + p.label + ' carries. With no rules, it gets none of that'
+            + ((p.safe || []).length ? ' but Safer searching (see above)' : '') + '. Either way, what applies for now goes on applying to both until you answer "Same device?".'
+          : 'With the same rules, the separated device gets a copy of everything listed above. '
+            + ((p.safe || []).length ? 'With no rules, it keeps Safer searching (see above), and otherwise only what is set for the whole house applies to it.'
+                                     : 'With no rules, only what is set for the whole house applies to it.')]),
         buttons:[{label:'Separate, with the same rules', value:'copy'}, {label:'Separate, with no rules', value:'none'}]});
       if(!rules) return;
       try{ await api('/api/separate', {device:id, mac:d.mac, rules, seen:p.marker}); return refresh(true); }
