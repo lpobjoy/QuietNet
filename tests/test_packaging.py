@@ -3691,7 +3691,7 @@ class DashboardSaferSearching(unittest.TestCase):
     reach. These checks read the page's text; the page was also tried by hand (docs/TESTING.md,
     step 121)."""
 
-    PARTS = ("safeSearching", "safeOn", "safeCovers", "safeReach", "drawHouseRules")
+    PARTS = ("safeSearching", "safeOn", "safeCovers", "safeReach", "drawHouseRules", "drawDeviceRules")
 
     @classmethod
     def setUpClass(cls):
@@ -3758,13 +3758,13 @@ class DashboardSaferSearching(unittest.TestCase):
         start = self.page.index("  async separate(d){")
         return self.page[start:self.page.index("\n  },\n", start)]
 
-    def test_the_separate_dialog_says_safer_searching_stays_with_no_rules(self):
-        self.assertIn("? 'With no rules, it keeps Safer searching (see above), and otherwise only what is set for the "
-                      "whole house applies to it.'", self.separate_dialog())
+    def test_the_separate_dialog_says_safer_searching_stays_as_a_switch_of_its_own_with_no_rules(self):
+        self.assertIn("? 'With no rules, it keeps Safer searching (see above) as a switch of its own, and otherwise only "
+                      "what is set for the whole house applies to it.'", self.separate_dialog())
 
-    def test_the_separate_dialog_says_safer_searching_stays_with_no_rules_when_rules_are_held_to_it(self):
+    def test_the_separate_dialog_says_safer_searching_stays_as_a_switch_of_its_own_when_rules_are_held_to_it(self):
         self.assertIn("With no rules, it gets none of that'\n            + ((p.safe || []).length ? ' but Safer searching "
-                      "(see above)' : '') + '.", self.separate_dialog())
+                      "(see above), as a switch of its own' : '') + '.", self.separate_dialog())
 
     def test_the_separate_dialog_says_only_the_whole_house_when_safer_searching_is_not_on(self):
         self.assertIn("(p.safe || []).length ? 'With no rules, it keeps Safer searching", self.separate_dialog())
@@ -3857,15 +3857,30 @@ class DashboardSaferSearching(unittest.TestCase):
         self.assertIn("if(S.tab === 'home' || S.tab === 'groups' || S.tab === 'schedules' || S.tab === 'rules'){", self.page)
 
     def test_on_a_groups_page_the_devices_are_named_in_a_part_of_their_own(self):
-        self.assertIn("<div id=\"safeReach\">${scope === 'all' || scope.startsWith('group:') ? '' : safeReach(scope)}</div>",
-                      self.part("safeSearching"))
+        self.assertIn('<div id="safeReach"></div>', self.part("safeSearching"))
         self.assertIn("drawPart('safeReach', safeReach('group:' + g.id));", self.part("drawGroup"))
 
     def test_the_whole_houses_rules_carry_no_device_in_the_views_own_text(self):
         # Drawn into the view's text, a device marked "Can bypass over IPv6" (or no longer) would
         # make render() replace the whole Blocked list page, and the keyboard would leave a switch.
-        self.assertIn("<div id=\"safeReach\">${scope === 'all' || scope.startsWith('group:') ? '' : safeReach(scope)}</div>",
-                      self.part("safeSearching"))
+        self.assertIn('<div id="safeReach"></div>', self.part("safeSearching"))
+
+    def test_no_page_draws_the_devices_into_the_views_own_text(self):
+        # A device's page as well: there a soft refresh never draws the view again, so a line in
+        # its text would stand still until a full refresh.
+        self.assertNotIn("safeReach(scope)", self.part("safeSearching"))
+
+    def test_on_a_devices_page_the_devices_are_named_in_a_part_of_their_own(self):
+        self.assertIn("function drawDeviceRules(){ drawPart('safeReach', safeReach(scopeOf(S.device))); }", self.page)
+
+    def test_a_devices_page_names_them_after_every_render(self):
+        render = self.part("render")
+        self.assertIn("if(S.tab === 'home' && S.device) drawDeviceRules();", render)
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("drawDeviceRules();"))
+
+    def test_a_soft_refresh_of_a_devices_page_brings_the_line_up_to_date(self):
+        self.assertIn("if(S.tab === 'home' && S.device && $('list')){ drawList(); drawDeviceRules(); }",
+                      self.part("softRender"))
 
     def test_the_whole_houses_rules_name_the_devices_in_a_part_drawn_after_every_render(self):
         self.assertIn("function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }", self.page)

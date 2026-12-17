@@ -1180,10 +1180,12 @@ function controls(scope, what){
    is then shown on, with where from, and changed there, as a blocked service is. An older Pi sends
    no c.safe, and then there is no part. What it cannot reach is said on the card itself, and the
    devices it may not reach are named (safeReach()) by the home page's own tests, v6Bypass() and
-   notUsingQuietNet(): no second test of either is written here. On a group's page and on the
-   whole house's rules (the Blocked list page) that line is in a part of its own, filled by
-   drawGroup() and drawHouseRules(), because it is about devices: drawn into the view's text, a
-   device coming or going would redraw every switch and service there and take the keyboard off it. */
+   notUsingQuietNet(): no second test of either is written here. On a group's page, on the whole
+   house's rules (the Blocked list page) and on a device's page that line is in a part of its own,
+   filled by drawGroup(), drawHouseRules() and drawDeviceRules(), because it is about devices:
+   drawn into the view's text, a device coming or going would redraw every switch and service there
+   and take the keyboard off it, and on a device's page, which a soft refresh does not draw again,
+   it would stand still until the next full refresh. */
 const SAFE_KINDS = ['search', 'youtube'];
 function safeSearching(scope, what, c){
   if(!c.safe) return '';
@@ -1201,7 +1203,7 @@ function safeSearching(scope, what, c){
     ${row('youtube', 'YouTube Restricted Mode',
       'YouTube hides videos it has marked unsuitable for children. That is YouTube\'s own judgement, and it misses some. It also hides comments.')}
     <p class="meta">Only reaches a device whose lookups reach QuietNet: not a phone on mobile data, not a device using a VPN, and not a device marked Can bypass over IPv6.</p>
-    <div id="safeReach">${scope === 'all' || scope.startsWith('group:') ? '' : safeReach(scope)}</div>
+    <div id="safeReach"></div>
     <p class="meta">Other search engines, such as Brave Search, Startpage and Ecosia, have no setting QuietNet can lock, so their results are not changed.</p></div>`;
 }
 // Is either switch on for this scope, its own or from elsewhere?
@@ -2629,6 +2631,10 @@ function drawGroup(){
 // changed (drawPart()), so a device coming or going, or being marked "Can bypass over IPv6", leaves
 // the rest of the view, its switches and its services, where they are, with the keyboard on them.
 function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }
+// The same for a device's own page: the devices "Safer searching" may not reach (the device itself,
+// or nothing). Called after every render and every soft refresh of the page (softRender(), which
+// draws only the activity list there), so the line stays current without the view being drawn again.
+function drawDeviceRules(){ drawPart('safeReach', safeReach(scopeOf(S.device))); }
 
 /* ---------- Schedules ---------- */
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -3623,6 +3629,7 @@ function render(){
   if($('blockedRows')) drawBlocked();     // and for "Blocked in the last 10 minutes": rows kept, new ones announced
   if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
   if(S.tab === 'rules') drawHouseRules(); // and the whole house's rules: the devices Safer searching may not reach
+  if(S.tab === 'home' && S.device) drawDeviceRules();   // and so for a device's own page
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
   fillEaseSaid();                         // what the last "15 more minutes" or "Back on now" did, as text
 }
@@ -3636,12 +3643,14 @@ function softRender(){
   // button or link, so the keyboard stays where it is. Nor does a group's page: what it says about
   // its devices is in parts of its own (drawGroup), so a device coming or going leaves its rules,
   // their switches and their buttons where they are. Nor do the whole house's rules: the one thing
-  // there about devices is in a part of its own (drawHouseRules).
+  // there about devices is in a part of its own (drawHouseRules). A device's own page is not drawn
+  // again here at all: only its activity list (drawList()) and the devices Safer searching may not
+  // reach (drawDeviceRules()), each a part of its own, are brought up to date.
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;
   if(a && (a.id === 'addBox' || a.tagName === 'SELECT')) return;
-  if(S.tab === 'home' && S.device && $('list')) drawList();
+  if(S.tab === 'home' && S.device && $('list')){ drawList(); drawDeviceRules(); }
   else if(S.tab !== 'setup' && !document.querySelector('details[open]')) render();
 }
 // The 4-second timer passes tick=true. A tick is skipped while the last refresh is still waiting
@@ -4144,12 +4153,15 @@ const actions = {
         blocks:[{head:'What ' + p.label + ' carries now', none:'Nothing of its own: only what is set for the whole house.',
                  lines:(p.rules || []).map(t => ({text:t}))}].concat(separateHeld(p)),
         // "Safer searching" stays on for the separated hardware address whichever is chosen (the
-        // Pi says so in its own note, and lists it in p.safe), so "no rules" must not read as none.
+        // Pi says so in its own note, and lists it in p.safe: what is on for the device and what
+        // reaches it from its group), so "no rules" must not read as none. With no rules it is
+        // kept as the separated device's own switch, which is so whether it came from the device
+        // or from the group it is not put in.
         notes:(p.notes || []).concat([(p.held || []).length
           ? 'With the same rules, the separated device gets a copy of what ' + p.label + ' carries. With no rules, it gets none of that'
-            + ((p.safe || []).length ? ' but Safer searching (see above)' : '') + '. Either way, what applies for now goes on applying to both until you answer "Same device?".'
+            + ((p.safe || []).length ? ' but Safer searching (see above), as a switch of its own' : '') + '. Either way, what applies for now goes on applying to both until you answer "Same device?".'
           : 'With the same rules, the separated device gets a copy of everything listed above. '
-            + ((p.safe || []).length ? 'With no rules, it keeps Safer searching (see above), and otherwise only what is set for the whole house applies to it.'
+            + ((p.safe || []).length ? 'With no rules, it keeps Safer searching (see above) as a switch of its own, and otherwise only what is set for the whole house applies to it.'
                                      : 'With no rules, only what is set for the whole house applies to it.')]),
         buttons:[{label:'Separate, with the same rules', value:'copy'}, {label:'Separate, with no rules', value:'none'}]});
       if(!rules) return;

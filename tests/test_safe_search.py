@@ -1167,3 +1167,284 @@ class TableNotYetMade(SavedData):
             self.restart()
         server.forget_old_devices()           # would ask about the missing table, and fail, if it did not check
         self.assertFalse(server.safe_table())
+
+
+# ----- found by a further review, before release
+
+def other_id(resp):
+    """The reply `resp` with its two-byte id changed, so that it answers no question asked with
+    the old one."""
+    return bytes([resp[0] ^ 0xFF, resp[1]]) + resp[2:]
+
+
+def name_bytes(name):
+    """A name as it is written in a DNS packet: length-prefixed labels and a closing zero."""
+    return b"".join(bytes([len(part)]) + part.encode("ascii") for part in name.split(".")) + b"\x00"
+
+
+def another_name_answer(data, target="forcesafesearch.l.google.com", addresses=(), ttl=300):
+    """A reply to `data` whose answer says the name is another name for `target` (a CNAME record),
+    followed by each of `addresses` as an address record of `target`: what a server that follows
+    the other name through gives, and with no addresses, what one that does not follow it gives."""
+    target_bytes = name_bytes(target)
+    records = b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, ttl, len(target_bytes)) + target_bytes
+    target_at = len(data) + 12                     # the header, the question, then the record's own 12 bytes
+    for ip in addresses:
+        family = server.socket.AF_INET6 if ":" in ip else server.socket.AF_INET
+        packed = server.socket.inet_pton(family, ip)
+        records += struct.pack(">HHHIH", 0xC000 | target_at, 28 if ":" in ip else 1, 1, ttl, len(packed)) + packed
+    return (data[:2] + b"\x81\x80\x00\x01" + struct.pack(">H", 1 + len(addresses)) + b"\x00\x00\x00\x00"
+            + data[12:] + records)
+
+
+def referral(data, ttl=3600):
+    """A reply to `data` such as a server gives a question that did not ask for the name to be
+    looked up fully: no answer, and the name of a server to ask instead (an NS record), which has
+    a lifetime, so it would be remembered."""
+    server_name = name_bytes("ns1.google.com")
+    return (data[:2] + b"\x80\x00\x00\x01\x00\x00\x00\x01\x00\x00" + data[12:]
+            + b"\x00" + struct.pack(">HHIH", 2, 1, ttl, len(server_name)) + server_name)
+
+
+class StandInConnection:
+    """A stand-in for a TCP connection to one of the internet's DNS servers: it takes the question
+    sent, and gives back what `answer(question)` returns, each with its length in front as DNS
+    over TCP has it. Nothing is sent anywhere."""
+
+    def __init__(self, answer):
+        self.answer, self.waiting = answer, b""
+
+    def __enter__(self):
+        """The connection itself, for `with`."""
+        return self
+
+    def __exit__(self, *exc):
+        """Nothing to close."""
+        return False
+
+    def sendall(self, data):
+        """Take the question (after its two length bytes) and make the reply ready to be read."""
+        resp = self.answer(data[2:])
+        self.waiting = len(resp).to_bytes(2, "big") + resp
+
+    def recv(self, n):
+        """Up to `n` bytes of the reply."""
+        chunk, self.waiting = self.waiting[:n], self.waiting[n:]
+        return chunk
+
+    def settimeout(self, seconds):
+        """Nothing waits here."""
+
+
+class OnlyTheAnswerToTheQuestionAsked(SafeSearch):
+    """The safe name's answer is taken only when it answers exactly the question QuietNet asked
+    (the same id, name, type and class); anything else is no answer, and the lookup fails."""
+
+    def setUp(self):
+        super().setUp()
+        self.on("search")
+
+    def ordinary_reply(self, data):
+        """The internet's answer about the ordinary name, www.google.com, under the id of `data`:
+        a reply to another question."""
+        return data[:2] + fake_answer(query("www.google.com"))[2:]
+
+    def test_a_reply_about_the_ordinary_name_is_never_given_to_the_child(self):
+        resp = server.answer_query(query("www.google.com"), KID, self.ordinary_reply)
+        self.assertEqual((code(resp), server.answer_ips(resp)), (2, []))
+
+    def test_a_reply_with_another_id_is_never_given_to_the_child(self):
+        resp = server.answer_query(query("www.google.com"), KID, lambda data: other_id(answer_giving(data, GOOGLE_SAFE)))
+        self.assertEqual((code(resp), server.answer_ips(resp)), (2, []))
+
+    def test_a_reply_to_another_question_is_not_remembered(self):
+        server.answer_query(query("www.google.com"), KID, self.ordinary_reply)
+        self.assertEqual(list(server.answer_cache), [])
+
+    def test_a_childs_lookup_over_tcp_never_gets_the_ordinary_answer_to_another_question(self):
+        # As the review showed it: the connection gives back an answer with another id, to the
+        # ordinary name's question.
+        def wrong(data):
+            """The ordinary name's answer, with another id, whatever was asked."""
+            return other_id(fake_answer(query("www.google.com")))
+        for name, value in (("UPSTREAMS", [("192.0.2.1", 53), ("192.0.2.2", 53)]),
+                            ("HOUSE_SERVERS", server.ServerNotes(clock=lambda: 1000.0))):
+            patch = mock.patch.object(server, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(server.socket, "create_connection", lambda *a, **k: StandInConnection(wrong)):
+            resp = server.answer_query(query("www.google.com"), KID, server.forward_tcp, True)
+        self.assertEqual((code(resp), server.answer_ips(resp)), (2, []))
+
+
+class AnIPv4AnswerWithNoAddress(SafeSearch):
+    """An IPv4 answer about the safe name that holds no IPv4 address (only another name for it,
+    or nothing) is a failure, never "Google has no address", and is never remembered; an IPv6
+    answer with none is still "no records"; another name followed through to addresses works."""
+
+    def setUp(self):
+        super().setUp()
+        self.on("search")
+
+    def test_an_ipv4_answer_with_nothing_in_it_fails_the_lookup(self):
+        self.safe["forcesafesearch.google.com"][1] = []
+        self.assertEqual(code(self.ask("www.google.com")), 2)
+
+    def test_an_answer_that_is_only_another_name_fails_the_lookup(self):
+        resp = server.answer_query(query("www.google.com"), KID, another_name_answer)
+        self.assertEqual(code(resp), 2)
+
+    def test_an_answer_that_is_only_another_name_is_not_remembered(self):
+        server.answer_query(query("www.google.com"), KID, another_name_answer)
+        self.assertEqual(list(server.answer_cache), [])
+
+    def test_another_name_followed_through_to_addresses_gives_the_safe_addresses(self):
+        resp = server.answer_query(query("www.google.com"), KID,
+                                   lambda data: another_name_answer(data, addresses=GOOGLE_SAFE))
+        self.assertEqual((code(resp), server.answer_ips(resp)), (0, GOOGLE_SAFE))
+
+    def test_a_remembered_answer_with_no_address_is_not_used_for_the_child(self):
+        # An adult's own lookup of the safe name, answered with only another name for it, is
+        # remembered under the key QuietNet's own question uses. The child's lookup must ask again.
+        server.answer_query(query("forcesafesearch.google.com"), ADULT, another_name_answer)
+        self.assertEqual(server.answer_ips(self.ask("www.google.com")), GOOGLE_SAFE)
+
+
+class AQuestionThatDidNotAskForAFullLookup(SafeSearch):
+    """A device's question with the 'look it up fully' flag (RD) clear is answered, but what it
+    gets is never remembered: the remembered answers are filed without that flag, so it would be
+    handed to every device, QuietNet's own question about a safe name among them."""
+
+    def internet(self, data):
+        """The stand-in, giving a referral to a question that did not ask for a full lookup."""
+        if not data[2] & 0x01:
+            self.asked.append(server.parse_question(data)[:2])
+            return referral(data)
+        return super().internet(data)
+
+    def test_a_devices_question_without_a_full_lookup_cannot_stop_the_childrens_search(self):
+        self.on("search")
+        unasked = bytearray(query("forcesafesearch.google.com"))
+        unasked[2] &= 0xFE
+        server.answer_query(bytes(unasked), ADULT, self.internet)
+        self.assertEqual(server.answer_ips(self.ask("www.google.com")), GOOGLE_SAFE)
+
+
+class TheGroupGoneInTheMomentBetween(Api):
+    """POST /api/safe-mode for a group or a device that goes (deleted, or merged into another)
+    between the check of the request and the change: refused with the sentence the call gives for
+    one it does not have, and nothing is kept."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        server.sql("INSERT INTO groups(id, name) VALUES(7, 'Kids')", commit=True)
+        server.S.group_names[7] = "Kids"
+
+    def test_a_group_deleted_between_the_check_and_the_change_is_refused_and_nothing_is_kept(self):
+        error, scope = server.safe_mode_request({"scope": "group:7", "what": "search", "on": True})
+        server.delete_group(7)
+        self.assertEqual((error, server.set_safe_mode(scope, "search", True)), (None, server.SAFE_NO_GROUP))
+        self.assertEqual((server.S.safe, server.sql("SELECT * FROM safe_mode")), ({}, []))
+
+    def test_the_call_answers_400_with_its_sentence_when_the_group_goes_in_the_moment_between(self):
+        checked = server.safe_mode_request
+
+        def then_deleted(body):
+            """Check the request as the call does, and then have the group deleted, as from another browser."""
+            out = checked(body)
+            server.delete_group(7)
+            return out
+        with mock.patch.object(server, "safe_mode_request", then_deleted):
+            status, out = self.post("/api/safe-mode", {"scope": "group:7", "what": "search", "on": True})
+        self.assertEqual((status, out, server.S.safe), (400, {"error": server.SAFE_NO_GROUP}, {}))
+
+
+class TheDeviceGoneInTheMomentBetween(TwoDevices):
+    """A device merged into another between the check of the request and the change."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def test_a_device_merged_away_between_the_check_and_the_change_is_refused_and_nothing_is_kept(self):
+        asked = {number: server.safe_mode_request({"scope": "dev:%d" % number, "what": "search", "on": True})
+                 for number in (self.cable, self.wifi)}
+        keep = self.merge(self.cable, self.wifi)
+        gone = self.wifi if keep == self.cable else self.cable
+        self.assertEqual(server.set_safe_mode(asked[gone][1], "search", True), server.UNKNOWN_DEVICE)
+        self.assertEqual((server.S.safe, server.sql("SELECT * FROM safe_mode")), ({}, []))
+
+
+class AddressesOnAnOlderDatabase(OlderHousehold):
+    """On a database not yet moved to the device tables, POST /api/safe-mode keeps a device's
+    switch under the address as written, so only an IPv4 or IPv6 address in its usual form is
+    taken: anything else would be said to be on while reaching no device."""
+
+    def request(self, scope):
+        """What the call's check (safe_mode_request()) makes of this scope."""
+        return server.safe_mode_request({"scope": scope, "what": "search", "on": True})
+
+    def test_an_address_written_with_a_leading_nought_is_refused(self):
+        self.assertEqual(self.request("device:192.168.01.70"), (server.SAFE_WHO, None))
+
+    def test_text_that_is_no_address_is_refused(self):
+        self.assertEqual(self.request("device:abc"), (server.SAFE_WHO, None))
+
+    def test_an_ipv6_address_not_written_as_usual_is_refused(self):
+        self.assertEqual(self.request("device:2001:db8:0:0:0:0:0:1"), (server.SAFE_WHO, None))
+
+    def test_a_hardware_address_is_refused(self):
+        # Rules on an older database are found under the address a lookup comes from, never a
+        # hardware address (scopes_for()), so a switch kept under one would reach no device.
+        self.assertEqual(self.request("device:aa:bb:cc:dd:ee:02"), (server.SAFE_WHO, None))
+
+    def test_an_address_in_its_usual_form_is_kept_as_written(self):
+        self.assertEqual(self.request("device:" + OLD_PHONE_AT), (None, "device:" + OLD_PHONE_AT))
+
+
+class SeparatedFromADeviceInAGroup(TwoDevices):
+    """Separate, with "Safer searching" reaching the device from its group: the separated hardware
+    address keeps it whichever the owner chooses, as a switch of its own with no rules (it is not
+    put in the group), and the preview says so."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(server, "say", lambda *words, **how: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        server.sql("INSERT INTO groups(id, name) VALUES(7, 'Kids')", commit=True)
+        server.S.group_names[7] = "Kids"
+        self.keep = self.merge(self.cable, self.wifi)
+        server.set_device_group(self.keep, 7)
+        self.assertIsNone(server.set_safe_mode("group:7", "search", True))
+
+    def test_separated_without_its_rules_the_new_device_keeps_safe_search_from_the_group(self):
+        new = self.split(self.keep, WIFI, "none")
+        self.assertEqual(server.safe_name_for("www.google.com", new), ("search", server.SAFE_GOOGLE))
+
+    def test_separated_without_its_rules_the_groups_switch_becomes_the_new_devices_own(self):
+        new = self.split(self.keep, WIFI, "none")
+        self.assertEqual((server.S.dev_group.get(new), server.S.safe.get("dev:%d" % new)), (None, frozenset({"search"})))
+
+    def test_separated_with_its_rules_the_new_device_keeps_safe_search_through_the_group(self):
+        new = self.split(self.keep, WIFI, "copy")
+        self.assertEqual((server.S.dev_group.get(new), server.safe_name_for("www.google.com", new)),
+                         (7, ("search", server.SAFE_GOOGLE)))
+
+    def test_the_whole_houses_switch_is_not_made_the_separated_devices_own(self):
+        self.assertIsNone(server.set_safe_mode("all", "youtube", True))
+        new = self.split(self.keep, WIFI, "none")
+        self.assertEqual(server.S.safe.get("dev:%d" % new), frozenset({"search"}))
+
+    def test_the_separate_preview_lists_a_switch_from_the_group_among_those_that_stay_on(self):
+        self.assertEqual(self.split_preview(self.keep, WIFI)["safe"], ["Safe search on Google, Bing and DuckDuckGo"])
+
+    def test_the_separate_preview_says_a_switch_from_the_group_becomes_the_separated_devices_own(self):
+        self.assertIn("Safe search on Google, Bing and DuckDuckGo comes from the Kids group. With no rules, the "
+                      "separated device is not in that group, so it gets it as a switch of its own instead.",
+                      self.split_preview(self.keep, WIFI)["notes"])

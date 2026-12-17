@@ -5467,23 +5467,38 @@ def addresses_reply(data, qend, qtype, addresses, ttl):
     return head + data[12:qend] + records
 
 
-def answer_from_elsewhere(other, qtype, forwarder):
+def answer_from_elsewhere(other, qtype, forwarder, usable=None):
     """The internet's answer to a question of QuietNet's own about another name, `other`, of record
     type `qtype` (question_packet()), for answering a device's lookup with that name's addresses:
     the clock addresses' time service (time_from_elsewhere()) and the makers' safe names
     (safe_answer()). Taken from the remembered answers if it is there, else asked of `forwarder`
     and remembered, both under `other`'s own name, never under the name the device asked about:
     `other`'s addresses are the same for every device, so one trip to the internet serves a burst
-    of lookups. Returns the reply as it came (lifetimes cut to MAX_TTL), or None when none came."""
+    of lookups. Returns the reply as it came (lifetimes cut to MAX_TTL), or None when none came.
+
+    A reply is taken only when it answers exactly the question asked (same_question(): the same
+    id and the same name, type and class), whatever `forwarder` is: a reply to another question
+    is no answer, and is neither returned nor remembered. Otherwise a reply about the ordinary
+    name could be handed to a child as the safe name's.
+
+    `usable`, when given, says whether a reply will do for the caller (safe_reply_usable()): one it
+    will not take is neither used from the remembered answers, where a device's own lookup of
+    `other` may have left it (the internet is asked afresh instead), nor remembered, and None is
+    returned. Without `usable` every reply is taken, as the clock addresses' switch always has."""
     ask = question_packet(other, qtype)
     q = parse_question(ask)
     key = cache_key(ask, q)
     found = cached_answer(ask, key, q[2], over_tcp=True)
+    if found and usable is not None and not usable(found):
+        found = None
     if not found:
         found = forwarder(ask)
-        if found:
-            found = cap_ttls(found)
-            remember_answer(key, found)
+        if not found or not same_question(ask, found):
+            return None
+        found = cap_ttls(found)
+        if usable is not None and not usable(found):
+            return None
+        remember_answer(key, found)
     return found
 
 
@@ -5516,6 +5531,21 @@ def time_from_elsewhere(data, qtype, qend, forwarder):
 SAFE_WORDS = {"search": "safe search", "youtube": "YouTube Restricted Mode"}
 
 
+def safe_reply_usable(resp, qtype):
+    """Will this reply about a maker's safe name do for "Safer searching" (safe_answer())? Only a
+    whole reply ("found", not cut short) that, for an IPv4 question (`qtype` 1), holds at least
+    one IPv4 address. Every safe name has IPv4 addresses, so an IPv4 answer with none (only
+    another name for it, a CNAME, from a forwarder that did not follow it; or nothing at all) is
+    a failure: taken as "no records", the device would be told Google has no address, and
+    remembered, every child would be told so for up to MAX_TTL. A CNAME followed through to
+    addresses, as the internet's servers give it, holds them and will do. For an IPv6 question
+    (`qtype` 28) a whole reply with no IPv6 address will do: it means the safe name has none,
+    and the device is answered "no records" and connects over IPv4."""
+    if not resp or len(resp) < 12 or resp[2] & 0x02 or resp[3] & 0x0F:
+        return False
+    return qtype != 1 or bool(addresses_of_kind(resp, 1, 1))
+
+
 def safe_name_for(name, who):
     """Is "Safer searching" on for this lookup? (which switch, the maker's safe name) when the
     whole name asked for is in the built-in table (SAFE_NAMES) and the switch that covers it is on
@@ -5545,14 +5575,16 @@ def safe_answer(data, qtype, qend, forwarder, name, safe):
       - IPv4 and IPv6 address questions (SAFE_ADDRESS_TYPES) get up to SAFE_MOST of the safe
         name's addresses of the kind asked for, to be remembered for SAFE_TTL seconds. The safe
         names have IPv6 addresses too, and handing them over keeps a device with IPv6 on the safe
-        servers; when the safe name's answer holds none of that kind, the answer is "no records",
-        never the ordinary name's.
+        servers; when the safe name's answer to an IPv6 question holds none, the answer is "no
+        records", never the ordinary name's, and the device connects over IPv4.
       - Every other question about these names (HTTPS and SVCB records, which can carry address
         hints a browser such as Safari connects to directly, and anything else) gets "no
         records": nothing that could lead the device to the ordinary servers.
-      - It FAILS CLOSED. When the safe name's addresses cannot be had (no answer, a refusal, a
-        "server failure", "no such name", or a reply cut short), the device is told "server
-        failure" and asks again; it is never given the ordinary, unfiltered answer.
+      - It FAILS CLOSED. When the safe name's addresses cannot be had (no answer, a reply to
+        another question, a refusal, a "server failure", "no such name", a reply cut short, or an
+        IPv4 answer with no IPv4 address in it: safe_reply_usable()), the device is told "server
+        failure" and asks again; it is never given the ordinary, unfiltered answer, and such a
+        reply is never remembered.
 
     Every answer is made fresh for this lookup and never remembered under `name`: the answer
     cache is filed by name and question alone, with no device in it (cache_key()), so a safe
@@ -5566,13 +5598,15 @@ def safe_answer(data, qtype, qend, forwarder, name, safe):
     if qtype not in SAFE_ADDRESS_TYPES:
         why("%s is on for it: answered with no records, so it goes by the addresses alone" % SAFE_WORDS[what])
         return reply(data, qend, 0)
-    found = answer_from_elsewhere(other, qtype, forwarder)
-    if not found or len(found) < 12 or found[2] & 0x02 or found[3] & 0x0F:
+    found = answer_from_elsewhere(other, qtype, forwarder, lambda resp: safe_reply_usable(resp, qtype))
+    if not found:
         why("%s is on for it, and the addresses of %s could not be had, so the lookup failed rather than "
             "giving the ordinary answer" % (SAFE_WORDS[what], other))
         return reply(data, qend, 2)
     wanted = addresses_of_kind(found, qtype, SAFE_MOST)
     if not wanted:
+        # Only an IPv6 question gets here (safe_reply_usable()): the safe name has no IPv6
+        # addresses, and the device connects over IPv4.
         why("%s is on for it, and %s has no addresses of this kind: answered with none" % (SAFE_WORDS[what], other))
         return reply(data, qend, 0)
     family = socket.AF_INET if qtype == 1 else socket.AF_INET6
@@ -6069,7 +6103,9 @@ def cache_key(data, q):
     whether that asked for signature records, and whether it asked the server not to check
     signatures (the 'CD' flag). The internet's answer depends on all three, so an answer given to
     one kind of question is never handed to another: in particular, an unchecked answer fetched for
-    a device that turned checking off is never given to a device that relies on it. `q` is
+    a device that turned checking off is never given to a device that relies on it. Whether the
+    question asked for the name to be looked up fully (the 'RD' flag) is not in the key: an answer
+    to a question that did not ask it is never remembered (answer_lookup()). `q` is
     parse_question(data)."""
     name, qtype, qend = q
     has_settings, _, wants_signatures = question_settings(data, qend)
@@ -6568,15 +6604,22 @@ def forward_tcp(data, servers=None):
     move the first server back for the hundreds that go by UDP.
 
     `servers` replaces the usual list, for home-network names sent to the router; such a list
-    is asked in its own order and ServerNotes is not read."""
+    is asked in its own order and ServerNotes is not read.
+
+    A reply is taken only when it answers this very question (same_question(): the same id and
+    the same question), as over UDP. A reply to anything else is no answer, and the next server
+    is asked: passed on, it could give a device the addresses of another name, and the "Safer
+    searching" step (answer_from_elsewhere()) could hand a child the ordinary search addresses."""
     for up in servers or HOUSE_SERVERS.in_order(UPSTREAMS):
         try:
             with socket.create_connection(up, timeout=UPSTREAM_TCP_WAIT) as s:
                 s.sendall(len(data).to_bytes(2, "big") + data)
                 head = recv_exact(s, 2)
-                return recv_exact(s, int.from_bytes(head, "big"))
+                resp = recv_exact(s, int.from_bytes(head, "big"))
         except (OSError, ValueError):
             continue
+        if same_question(data, resp):
+            return resp
     return None
 
 
@@ -6945,7 +6988,13 @@ def answer_lookup(data, client, forwarder, over_tcp=False):
     why("asked the internet, %.0f ms" % ((time.monotonic() - asked_at) * 1000))
     record_resolved(name, resp)
     resp = cap_ttls(resp)
-    remember_answer(key, resp)
+    if data[2] & 0x01:
+        # Only the answer to a question that asked for the name to be looked up fully (the 'RD'
+        # flag) is remembered. The key (cache_key()) does not hold that flag, and an answer to a
+        # question that did not ask it may be a referral or empty: remembered, any device could
+        # have every device given it, QuietNet's own question about a safe name among them, and
+        # stop the children's searching for up to MAX_TTL.
+        remember_answer(key, resp)
     return resp
 
 
@@ -8610,6 +8659,20 @@ def separate_problem(number, mac):
     return None
 
 
+def safe_kept_on_separate(number):
+    """The "Safer searching" switches ("search", "youtube") a hardware address separated from the
+    device `number` keeps whatever the owner answers: each one that reaches the device now from
+    itself or from its group. With "no rules" the separated device is in no group, so one that
+    came only from the group would otherwise be lost: a child's tablet separated from a merged
+    card would lose safe search. The whole house's is left out, since it reaches every device
+    anyway. Reads S only."""
+    whats = set(S.safe.get("dev:%d" % number, ()))
+    gid = S.dev_group.get(number)
+    if gid is not None:
+        whats.update(S.safe.get("group:%d" % gid, ()))
+    return frozenset(what for what in whats if what in SAFE_KINDS)
+
+
 def separate_preview(number, mac):
     """What separating the hardware address `mac` from the device `number` would do, for the owner
     to read before anything is done: (None, the preview) or (an error message, None). Changes
@@ -8621,8 +8684,11 @@ def separate_preview(number, mac):
     "rules": "copy" the separated device is given the same, with "none" it gets none of them but
     "Safer searching", which goes with it either way, failing towards safe, and a note says so),
     "safe" (the words of each "Safer searching" switch that stays on for the separated hardware
-    address whichever the owner chooses, so that the page's own closing note can say so too),
-    "follows" and "held", "notes", "marker"}.
+    address whichever the owner chooses: those on for the device itself and those reaching it
+    from its group, safe_kept_on_separate(); so that the page's own closing note can say so too;
+    a note says which came from the group, and that with "none" they become the separated
+    device's own switches, since it is not put in the group), "follows" and "held", "notes",
+    "marker"}.
 
     "follows" is the number of the device this one is being held to the rules of while the owner
     has not answered "same device?" (S.provisional), or null; "held" is what reaches it that way,
@@ -8635,7 +8701,11 @@ def separate_preview(number, mac):
     if problem:
         return problem, None
     own = rule_items(["dev:%d" % number], [S.dev_group.get(number)], number in S.enforced)
-    safe = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS if what in S.safe.get("dev:%d" % number, ())]
+    kept = safe_kept_on_separate(number)
+    safe = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS if what in kept]
+    gid = S.dev_group.get(number)
+    from_group = [SAFE_SWITCH_WORDS[what] for what in SAFE_KINDS
+                  if what in kept and what not in S.safe.get("dev:%d" % number, ())]
     followed = S.provisional.get(number)
     held = [] if followed is None else [text for key, text in rules_now(number).items() if key not in own]
     several = len(hardware_of(number)) != 2
@@ -8654,6 +8724,12 @@ def separate_preview(number, mac):
             notes.append("%s stay%s on for the separated hardware address whichever you choose, so that a "
                          "child's device is never left without it by mistake. Switch it off on that device's page "
                          "afterwards if it should not have it." % (" and ".join(safe), "s" if len(safe) == 1 else ""))
+        if from_group:
+            notes.append("%s come%s from the %s group. With no rules, the separated device is not in that group, "
+                         "so it gets %s as %s of its own instead."
+                         % (" and ".join(from_group), "s" if len(from_group) == 1 else "", S.group_names.get(gid, ""),
+                            "it" if len(from_group) == 1 else "them",
+                            "a switch" if len(from_group) == 1 else "switches"))
         if followed is not None:
             whose = label(followed)
             notes.append("%s may be the same device as %s, and you have not answered that yet. Until you do, the "
@@ -8674,8 +8750,9 @@ def separate_by_hand(number, mac, rules, seen, table=None):
     "do the rules go with it?": "copy" gives the new device the same group, internet switch,
     blocked services, "Safer searching", schedules and "cut live connections" (each a copy of its
     own from then on), "none" gives it nothing but what is set for the whole house and "Safer
-    searching", which goes with it either way (failing towards safe; the preview says so). There
-    is no default: the owner
+    searching", which goes with it either way (failing towards safe; the preview says so): each
+    switch that reached the device, from itself or from its group, becomes the new device's own
+    (safe_kept_on_separate()). There is no default: the owner
     must say. `seen` is the marker of the preview the owner was shown; if the preview would read
     differently now, nothing is done. Returns (an error message, None), or (None, the new
     device's number).
@@ -8751,7 +8828,8 @@ def separate_by_hand(number, mac, rules, seen, table=None):
         else:
             # "Safer searching" goes with it whatever the answer, failing towards safe: the
             # preview says so (separate_preview), and it is switched off on the new device's page.
-            give_safe_modes("dev:%d" % new, S.safe.get("dev:%d" % number, ()))
+            # What reached it from the group, which it is not put in, becomes its own switch.
+            give_safe_modes("dev:%d" % new, safe_kept_on_separate(number))
         # What its lookups were taken to say it is was read from history that stays behind.
         forget_kinds_of([mac], save=False)
         add_event((device_addresses(number) + [""])[0],
@@ -11058,6 +11136,17 @@ SAFE_WHO = "Please choose who this is for: the whole house, a group or a device.
 SAFE_NO_GROUP = "QuietNet has no such group: it may have been deleted from another browser. Reload the page."
 
 
+def address_in_usual_form(text):
+    """Is `text` an IPv4 or IPv6 address written exactly as Python writes it (ipaddress), the form
+    every address QuietNet keeps is in? Not "192.168.01.70", "2001:db8:0:0:0:0:0:1" (which Python
+    writes "2001:db8::1"), a hardware address or anything else: such text names no address a
+    lookup comes from."""
+    try:
+        return str(ipaddress.ip_address(text)) == text
+    except ValueError:
+        return False
+
+
 def safe_mode_request(body):
     """Check a POST /api/safe-mode body, {"scope", "what", "on"}, strictly: (a sentence saying what
     is wrong, None), or (None, the scope to keep it under: stored_scope(), so a device is kept by
@@ -11067,8 +11156,13 @@ def safe_mode_request(body):
     number here). A group's number must be written in the digits 0 to 9 (SCOPE's \\d also takes
     other scripts' digits, which int() reads) and is kept as the group's own scope, "group:7" for
     "group:007": kept as written, it would be said to be on, and logged, while reaching no device,
-    and no delete would ever take it away. Changes nothing, except that, as for a blocked service,
-    naming an address no device is known for gives it a device known by that address."""
+    and no delete would ever take it away. On an older database not yet moved to the device tables,
+    where "device:<address>" is kept as written (stored_scope()), the address must be an IPv4 or
+    IPv6 address in its usual form (address_in_usual_form()): "device:192.168.01.70" or
+    "device:abc" would be said to be on while reaching no device (a lookup's rules are found under
+    the address as Python writes it), and the move to the device tables would make a device for
+    it with the switch on. Changes nothing, except that, as for a blocked service, naming an
+    address no device is known for gives it a device known by that address."""
     scope, what, on = body.get("scope"), body.get("what"), body.get("on")
     if not isinstance(scope, str) or not SCOPE.fullmatch(scope):
         return SAFE_WHO, None
@@ -11077,6 +11171,8 @@ def safe_mode_request(body):
         if not (digits.isascii() and digits.isdigit()):
             return SAFE_WHO, None
         scope = "group:%d" % int(digits)
+    if scope.startswith("device:") and not S.devices_ready and not address_in_usual_form(scope[7:]):
+        return SAFE_WHO, None
     if not isinstance(what, str) or what not in SAFE_KINDS:
         return SAFE_WHAT, None
     if not isinstance(on, bool):
@@ -11128,11 +11224,19 @@ def set_safe_mode(scope, what, on):
     """Switch safe search ("search") or YouTube Restricted Mode ("youtube") on or off for one
     scope, a kept one (stored_scope()), in memory and in the database together, holding db_lock,
     as block() does; S.safe is replaced whole, so a lookup reading it never sees it half changed.
-    Returns None when done, or a sentence saying why nothing was changed: the table could not be
-    made yet (safe_table()), which a full memory card or another program holding the database
-    can cause. One line in the log when it is switched on or off, none when it was already so.
-    Every remembered answer is forgotten (rules_changed()), as for any rule."""
+    Returns None when done, or a sentence saying why nothing was changed: the group or the device
+    has gone since the request was checked (SAFE_NO_GROUP, UNKNOWN_DEVICE: deleted, or merged
+    into another, from another browser in the moment between; checked again here, holding the
+    lock that delete_group() and merge_devices() hold, or the switch would be kept, said to be on
+    and logged for a scope that reaches nobody, and never taken away), or the table could not be
+    made yet (SAFE_UNSAVED: safe_table()), which a full memory card or another program holding
+    the database can cause. One line in the log when it is switched on or off, none when it was
+    already so. Every remembered answer is forgotten (rules_changed()), as for any rule."""
     with db_lock:
+        if scope.startswith("group:") and int(scope[6:]) not in S.group_names:
+            return SAFE_NO_GROUP
+        if scope.startswith("dev:") and int(scope[4:]) not in S.device_kind:
+            return UNKNOWN_DEVICE
         if not safe_table(add=True):
             return SAFE_UNSAVED
         was = what in S.safe.get(scope, ())
@@ -11462,8 +11566,9 @@ class Web(BaseHTTPRequestHandler):
             if error:
                 return self.send_json({"error": error}, 400)
             error = set_safe_mode(scope, body["what"], body["on"])
-            if error:                       # the table could not be made yet: nothing changed
-                return self.send_json({"error": error}, 503)
+            if error:                       # nothing changed: the group or device has just gone (400),
+                # or the table could not be made yet (503)
+                return self.send_json({"error": error}, 503 if error == SAFE_UNSAVED else 400)
             return self.send_json({"ok": True})
         if path == "/api/cloud":
             if not CA:

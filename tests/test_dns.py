@@ -875,6 +875,30 @@ class RememberedAnswers(Base):
         self.ask("www.bbc.co.uk")
         self.assertIn("93.184.216.34", server.S.resolved["www.bbc.co.uk"])
 
+    def without_a_full_lookup(self, name):
+        """A lookup of `name` whose 'look it up fully' flag (RD) is clear, as a device may send."""
+        data = bytearray(query(name))
+        data[2] &= 0xFE
+        return bytes(data)
+
+    def test_an_answer_to_a_question_that_did_not_ask_for_a_full_lookup_is_not_remembered(self):
+        server.answer_query(self.without_a_full_lookup("www.bbc.co.uk"), ADULT, self.internet)
+        self.ask("www.bbc.co.uk")
+        self.assertEqual(len(self.asked), 2)
+
+    def test_a_referral_given_to_a_question_without_a_full_lookup_never_reaches_the_next_device(self):
+        def referral_or_answer(data):
+            """No answer, only the name of a server to ask (with a lifetime), to a question
+            without the flag; the address to one with it."""
+            if data[2] & 0x01:
+                return fake_answer(data)
+            server_name = b"\x03ns1\x03bbc\x02co\x02uk\x00"
+            return (data[:2] + b"\x80\x00\x00\x01\x00\x00\x00\x01\x00\x00" + data[12:]
+                    + b"\x00" + struct.pack(">HHIH", 2, 1, 3600, len(server_name)) + server_name)
+        server.answer_query(self.without_a_full_lookup("www.bbc.co.uk"), ADULT, referral_or_answer)
+        resp = server.answer_query(query("www.bbc.co.uk"), KID, referral_or_answer)
+        self.assertEqual(server.answer_ips(resp), ["93.184.216.34"])
+
 
 class LookupsOverIPv6(Base):
     """Devices asking from their own IPv6 address, and strangers on the internet (known issue 5)."""
@@ -2920,6 +2944,18 @@ class TimeFromElsewhere(Base):
         self.time_service = {1: ["162.159.200.%d" % n for n in range(1, 9)]}
         self.assertEqual(len(server.answer_ips(self.ask())), 4)
 
+    def test_a_reply_to_another_question_is_not_taken_as_the_time_services(self):
+        # Since the "Safer searching" review: a reply with another id answers no question asked,
+        # so the lookup carries on as if the switch were off, with Amazon's own addresses.
+        def another_id(data):
+            """The time service's addresses under another id; every other name as usual."""
+            resp = self.internet(data)
+            if server.parse_question(data)[0] == server.TIME_SOURCE:
+                resp = bytes([resp[0] ^ 0xFF, resp[1]]) + resp[2:]
+            return resp
+        resp = server.answer_query(query(self.CLOCK), KID, another_id)
+        self.assertEqual(server.answer_ips(resp), ["93.184.216.34"])
+
     def test_the_answer_may_be_remembered_for_a_minute_only(self):
         resp = self.ask()
         at = len(query(self.CLOCK)) + 6                          # past the name pointer, type and class of the first record
@@ -4207,6 +4243,84 @@ class LookupsOverTcpAndTheServers(unittest.TestCase):
 
 A_SERVER, B_SERVER = ("192.0.2.1", 53), ("192.0.2.2", 53)       # addresses kept for examples; never sent to
 PAIR = [A_SERVER, B_SERVER]
+
+
+class StandInTcpConnection:
+    """A stand-in for a TCP connection to a DNS server: it takes the question sent and gives back
+    what `answer(question)` returns, each with its length in front, as DNS over TCP has it.
+    Nothing is sent anywhere."""
+
+    def __init__(self, answer):
+        self.answer, self.waiting = answer, b""
+
+    def __enter__(self):
+        """The connection itself, for `with`."""
+        return self
+
+    def __exit__(self, *exc):
+        """Nothing to close."""
+        return False
+
+    def sendall(self, data):
+        """Take the question (after its two length bytes) and make the reply ready to be read."""
+        resp = self.answer(data[2:])
+        self.waiting = len(resp).to_bytes(2, "big") + resp
+
+    def recv(self, n):
+        """Up to `n` bytes of the reply."""
+        chunk, self.waiting = self.waiting[:n], self.waiting[n:]
+        return chunk
+
+    def settimeout(self, seconds):
+        """Nothing waits here."""
+
+
+class RepliesOverTcpAnswerTheQuestion(unittest.TestCase):
+    """forward_tcp() takes a reply only when it answers the question asked (same_question()), as
+    the UDP side does: one with another id, or to another question, is no answer, and the next
+    server is asked. A reply that does answer it is handed back exactly as it came. The
+    connections are stand-ins (StandInTcpConnection); the servers' addresses are kept for
+    examples, and nothing is sent to them."""
+
+    def setUp(self):
+        self.replies, self.connected = {}, []
+        for name, value in (("HOUSE_SERVERS", server.ServerNotes(clock=lambda: 1000.0)), ("UPSTREAMS", PAIR)):
+            patch = mock.patch.object(server, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        made = mock.patch.object(socket, "create_connection", self.connect)
+        made.start()
+        self.addCleanup(made.stop)
+
+    def connect(self, address, timeout=None):
+        """The stand-in for making a connection: note it, and answer as this server is set to."""
+        self.connected.append(address)
+        return StandInTcpConnection(self.replies[address])
+
+    def test_a_reply_that_answers_the_question_is_handed_back_exactly_as_it_came(self):
+        self.replies = {A_SERVER: fake_answer, B_SERVER: fake_answer}
+        ask = query("www.bbc.co.uk")
+        self.assertEqual((server.forward_tcp(ask), self.connected), (fake_answer(ask), [A_SERVER]))
+
+    def test_a_reply_with_another_id_is_no_answer(self):
+        def another_id(data):
+            """The right answer under another id."""
+            resp = fake_answer(data)
+            return bytes([resp[0] ^ 0xFF, resp[1]]) + resp[2:]
+        self.replies = {A_SERVER: another_id, B_SERVER: another_id}
+        self.assertIsNone(server.forward_tcp(query("www.bbc.co.uk")))
+
+    def test_a_reply_to_another_question_is_no_answer(self):
+        def another_question(data):
+            """An answer about another name, under the question's own id."""
+            return data[:2] + fake_answer(query("www.example.org"))[2:]
+        self.replies = {A_SERVER: another_question, B_SERVER: another_question}
+        self.assertIsNone(server.forward_tcp(query("www.bbc.co.uk")))
+
+    def test_after_a_reply_that_is_no_answer_the_next_server_is_asked(self):
+        self.replies = {A_SERVER: lambda data: fake_answer(query("www.example.org")), B_SERVER: fake_answer}
+        ask = query("www.bbc.co.uk")
+        self.assertEqual((server.forward_tcp(ask), self.connected), (fake_answer(ask), [A_SERVER, B_SERVER]))
 # How far apart, by the held clock, the tests' failures are noted: longer than SPARE_AFTER, so
 # that each is counted by itself (failures closer together than that are one failure), and a
 # length that adds up exactly however often it is added.
