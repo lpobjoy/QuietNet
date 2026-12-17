@@ -2849,11 +2849,22 @@ class DashboardBlockedJustNow(unittest.TestCase):
         self.assertNotIn("blockedrecent", self.part("homeTop"))
 
     def test_the_notice_shown_while_advert_blocking_is_paused_offers_the_list_too(self):
-        # The Whole house part is hidden for as long as the pause lasts, which is just when the list is wanted.
+        # The Advert blocking box, which holds the button, is hidden for as long as the pause lasts,
+        # which is just when the list is wanted. (The Kill switch box beside it stays.)
         chrome = self.part("renderChrome")
         self.assertIn("$('pauseBox').hidden = noPause", chrome)
         self.assertIn('<button class="btn" data-act="resume">Turn advert blocking back on now</button>\n'
                       '      <button class="btn" data-act="blockedrecent">See what was blocked in the last 10 minutes</button></div>`;', chrome)
+
+    def test_while_the_kill_switch_is_on_or_the_filter_did_not_start_only_the_set_up_page_offers_the_list(self):
+        # A limit that is written down (known issue 115, the changelog, "What was blocked just now"
+        # in docs/ARCHITECTURE.md): the box that holds the button is hidden then too, and of the
+        # notices only the paused one carries it. If a notice is given the button, change those words.
+        chrome = self.part("renderChrome")
+        self.assertIn("const noPause = st.paused_for > 0 || !st.dns_ok || !!st.kill,", chrome)
+        self.assertEqual(chrome.count('data-act="blockedrecent"'), 1)
+        self.assertLess(chrome.index("<b>Advert blocking is paused</b>"), chrome.index('data-act="blockedrecent"'))
+        self.assertLess(chrome.index("<b>The kill switch is ON.</b>"), chrome.index("<b>Advert blocking is paused</b>"))
 
     def test_the_advice_on_the_set_up_page_points_at_the_list(self):
         setup = self.part("viewSetup")
@@ -2925,11 +2936,25 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     def test_each_period_is_a_button_that_says_whether_it_is_the_one_chosen(self):
         frame = self.part("viewBlocked")
-        self.assertIn('<button class="chip" data-act="blockedperiod" data-m="${num(p[0])}" aria-pressed="false">${esc(p[1])}</button>', frame)
+        self.assertIn('<button class="chip" data-act="blockedperiod" data-m="${esc(p[0])}" aria-pressed="false">${esc(p[1])}</button>', frame)
         self.assertIn('<div class="controls" role="group" aria-labelledby="blockedShow"><span class="meta" id="blockedShow">Show</span>', frame)
         draw = self.part("drawBlocked")
         self.assertIn("b.classList.toggle('on', on);", draw)
         self.assertIn("b.setAttribute('aria-pressed', on ? 'true' : 'false');", draw)
+
+    def test_a_choices_minutes_are_written_in_digits_the_script_can_read_back_in_any_language(self):
+        # num() writes a number as the browser's language does. In Arabic, Persian, Marathi or
+        # Bengali digits "+b.dataset.m" is no number: neither choice was marked as chosen and
+        # "Last hour" did nothing. The minutes are one of the page's own constants; esc() writes
+        # them as they are.
+        self.assertIn('data-act="blockedperiod" data-m="${esc(p[0])}"', self.part("viewBlocked"))
+        self.assertIn("const on = +b.dataset.m === period[0];", self.part("drawBlocked"))
+        self.assertIn("const minutes = +d.m;", self.action("blockedperiod"))
+
+    def test_no_value_the_script_reads_back_from_the_page_is_written_as_the_browsers_language_writes_numbers(self):
+        # The same slip anywhere: a data attribute is there to be read back by the script, so none
+        # is written with num().
+        self.assertEqual(re.findall(r'data-[a-z-]+="\$\{num\(', self.page), [])
 
     def test_a_period_that_is_not_one_of_the_two_is_ignored(self):
         self.assertIn("if(!BLOCKED_PERIODS.some(p => p[0] === minutes) || minutes === S.blockedMinutes) return;", self.action("blockedperiod"))

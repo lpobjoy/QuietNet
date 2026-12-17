@@ -742,6 +742,9 @@ details li{margin:4px 0}
    before it is put into HTML. Device names, host names reported by the network, and web addresses
    are all chosen by someone else. Through the relay, even ids and counts come from a Pi that the
    relay does not control. An unescaped value is a way to run someone else's script on this page.
+   num() is for a number a person reads: it writes it as the browser's language does, which is not
+   always in the digits 0 to 9. A number that the script or the browser reads back (a data
+   attribute, a length limit) goes through esc().
 
    LOCAL AND REMOTE
    The same file is served by the Pi (server.py) and, edited slightly, by the relay (cloud/relay.py).
@@ -2424,9 +2427,12 @@ function blockedFoot(){
 // the same and render() never replaces it while the view is open; drawBlocked() fills it. The
 // heading can take the keyboard (tabindex -1) so that opening the view starts at its top; its
 // words and the two choices' marks are set in place. The line above the list always has its room,
-// so that words arriving in it push nothing down.
+// so that words arriving in it push nothing down. A choice's minutes are read back as a number
+// (drawBlocked, the blockedperiod action), so they are written with esc() and not num(): num()
+// writes a number as the browser's language does, and in Arabic, Persian or Bengali digits it
+// reads back as no number at all, which left neither choice marked and "Last hour" doing nothing.
 function viewBlocked(){
-  const choice = p => `<button class="chip" data-act="blockedperiod" data-m="${num(p[0])}" aria-pressed="false">${esc(p[1])}</button>`;
+  const choice = p => `<button class="chip" data-act="blockedperiod" data-m="${esc(p[0])}" aria-pressed="false">${esc(p[1])}</button>`;
   return `<button class="btn link back" data-act="blockedback">${ICON.back}All devices</button>
   <h1 class="page-title" id="blockedTitle" tabindex="-1">Blocked in the last 10 minutes</h1>
   <p class="meta">What QuietNet refused, for every device in the house: one row for each device and address, the most
