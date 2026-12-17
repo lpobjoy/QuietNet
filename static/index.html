@@ -2047,7 +2047,7 @@ function namingRowFrame(key){
   return `<li class="item" data-key="${esc(key)}"><div class="top">
     <div class="info"></div>
     <div class="item-actions">
-      <input type="text" class="naming-box" maxlength="${num(NAME_LENGTH)}" placeholder="Name this device" autocomplete="off"
+      <input type="text" class="naming-box" maxlength="${esc(NAME_LENGTH)}" placeholder="Name this device" autocomplete="off"
         autocapitalize="words" autocorrect="off" spellcheck="false" enterkeyhint="next">
       <select class="naming-group" hidden></select>
       <button class="btn" data-act="namesave" data-device="${esc(key)}">Save</button>

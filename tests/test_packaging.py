@@ -2114,9 +2114,14 @@ class DashboardNameYourDevices(unittest.TestCase):
 
     # ----- the box, and the name as the Pi keeps it
 
+    def test_the_boxs_length_limit_is_written_in_digits_a_browser_can_read_in_any_language(self):
+        # num() writes a number as the browser's language does, and a browser takes a box's limit
+        # only in the digits 0 to 9: written with num(), the box has no limit in Arabic or Bengali.
+        self.assertEqual(re.findall(r'maxlength="\$\{num\(', self.page), [])
+
     def test_the_box_takes_as_many_characters_as_the_pi_keeps(self):
         self.assertIn("const NAME_LENGTH = 40;", self.page)
-        self.assertIn('<input type="text" class="naming-box" maxlength="${num(NAME_LENGTH)}"', self.part("namingRowFrame"))
+        self.assertIn('<input type="text" class="naming-box" maxlength="${esc(NAME_LENGTH)}"', self.part("namingRowFrame"))
         named = read("server.py")
         named = named[named.index('if path == "/api/device-name":'):]
         self.assertIn('str(body.get("name", "")).strip()[:40]', named[:named.index("return self.send_json")])
