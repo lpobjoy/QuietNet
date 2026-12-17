@@ -2653,9 +2653,9 @@ function overnightHint(e){
 
    The buttons are on each schedule's row (Schedules), on each schedule line beside a device's,
    a group's or the whole house's rules (controls()), and in a notice at the top of the home page
-   while any schedule is in force or eased (bedtimeNotice(), in a part of its own, homeSchedules,
-   never the frame or the top part, whose figures change at every refresh), so that a parent on a
-   phone is one press from it. Each set of buttons is known by a
+   while any schedule is in force or eased, or was just pressed there (bedtimeNotice(), in a part
+   of its own, homeSchedules, never the frame or the top part, whose figures change at every
+   refresh), so that a parent on a phone is one press from it. Each set of buttons is known by a
    key, its place and the schedule's number ('home-3', 'list-3', 'rules-3'). What a press did is
    said in the line under them (S.easeSaid), set as text after the page is drawn
    (fillEaseSaid()), so that it is read out as it arrives and does not count as a change of the
@@ -2722,16 +2722,21 @@ function forWhom(x){
 // home page's first part (homeSchedules, drawn by drawHome()), replaced only when its own text
 // changes: that is only when a schedule comes on, goes off or is eased, never from one refresh to
 // the next, so its buttons keep the keyboard. Not in the top part (homeTop()), whose day's figures
-// change at nearly every refresh. Every value is escaped.
+// change at nearly every refresh. A schedule pressed here stays in it while what the press did is
+// said (saidAtHome()), even once it is neither in force nor eased ("Back on now" on time off given
+// before its window opened): otherwise the row, the sentence and the keyboard would all go with it.
+// Every value is escaped.
 function bedtimeNotice(){
-  const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased));
+  const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased || saidAtHome(x)));
   if(!on.length) return '';
   const line = x => x.eased ? (offTonight(x)
       ? `<b>${esc(x.name)}</b> is off ${tonightWord(x)} for ${esc(forWhom(x))}${x.eased.next ? ', and comes on again at ' + esc(x.eased.next) : ''}.`
       : x.eased.whole
       ? `<b>${esc(x.name)}</b> is off for ${esc(forWhom(x))} until ${esc(x.eased.back_at)}${x.eased.next ? ', and comes on again at ' + esc(x.eased.next) : ''}.`
       : `<b>${esc(x.name)}</b> is off for ${esc(forWhom(x))} until ${esc(x.eased.back_at)}, then comes back on by itself.`)
-    : `<b>${esc(x.name)}</b> is on for ${esc(forWhom(x))} until <span class="mono">${esc(x.end)}</span>.`;
+    : x.active ? `<b>${esc(x.name)}</b> is on for ${esc(forWhom(x))} until <span class="mono">${esc(x.end)}</span>.`
+    : x.offer === 'later' ? `<b>${esc(x.name)}</b> is not on yet for ${esc(forWhom(x))}. It comes on at <span class="mono">${esc(x.start)}</span>.`
+    : `<b>${esc(x.name)}</b> is not on now for ${esc(forWhom(x))}.`;
   return `<section class="card bedtime" aria-label="Schedules on now">${on.map(x => `<div class="sched">
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
     <p class="grow">${line(x)}</p>${easeControls(x, 'home')}</div>`).join('')}${easeReach(on)}</section>`;
@@ -2744,6 +2749,14 @@ function easeFailed(e){
 }
 // What a schedule's time off looks like now, to tell whether what the last press said still holds.
 const easeMark = x => x ? JSON.stringify([x.active, x.eased, x.offer, x.enabled, x.morning]) : '';
+// Was the last press made in the home page's notice for this schedule, and does what it said still
+// hold (the same test as fillEaseSaid's)? Then bedtimeNotice() keeps the schedule's row, so the
+// sentence stays and easeRefocus() has a row to put the keyboard back in. It goes once the
+// schedule changes again or another tab is opened (which clears S.easeSaid).
+function saidAtHome(x){
+  const said = S.easeSaid;
+  return !!(said && said.row === 'home-' + x.id && (said.mark === null || said.mark === easeMark(x)));
+}
 // Put what the last press did into the line under its buttons, as text, and nothing into any
 // other. Said only while the schedule is as it was just after the press: once its time off runs
 // out, or it is changed from another browser, the line is empty again. Run after every drawing.

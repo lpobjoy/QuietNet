@@ -1189,7 +1189,7 @@ def init_db(in_memory=False):
     # December 2026; older databases lack it. If it can't be added now (a full disk, or another
     # program holding the database), the schedules are still read, with no time off (ease_column()).
     ease_column(add=True)
-    S.shared_macs ={mac for (mac,) in sql("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
+    S.shared_macs = {mac for (mac,) in sql("SELECT mac FROM shared_macs WHERE hits>=?", (SHARED_AFTER,))}
     S.other_dns_all = get_setting("other_dns_all", "0") == "1"
     S.no_ipv6_all = get_setting("no_ipv6_all", "0") == "1"
     S.ipv6_steer = get_setting("ipv6_steer", "0") == "1"

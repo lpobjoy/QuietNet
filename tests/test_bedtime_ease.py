@@ -10,11 +10,14 @@ moment (for a call over HTTP) is made with in_force_now(). Standard library only
 folder; nothing leaves this machine.
 """
 import contextlib
+import http.client
 import inspect
 import json
 import os
 import sqlite3
 import sys
+import threading
+from http.server import ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -760,3 +763,30 @@ class ColumnNotYetAdded(SavedData):
         x = dict(server.S.schedules[0], days=[0, 1, 2, 3, 4, 5, 6], start="20:30")
         self.assertIsNone(server.save_schedule(x))
         self.assertEqual(server.S.schedules[0]["start"], "20:30")
+
+    def post(self, path, body):
+        """Send `body` as JSON to `path` on a dashboard web server started for this test alone, on
+        this computer only, and stopped afterwards; returns the answer's status."""
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Web)
+        httpd.daemon_threads = True
+        self.addCleanup(httpd.server_close)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+        try:
+            conn.request("POST", path, body=json.dumps(body),
+                         headers={"Host": "localhost", "Content-Type": "application/json"})
+            answer = conn.getresponse()
+            answer.read()
+        finally:
+            conn.close()
+        return answer.status
+
+    def test_a_schedule_can_be_switched_off_while_the_column_cannot_be_added(self):
+        with self.held_for_writing():
+            self.restart()
+        still = mock.patch.object(server, "ease_column", return_value=False)   # as if the write still could not be done
+        still.start()
+        self.addCleanup(still.stop)
+        self.assertEqual(self.post("/api/schedule-enable", {"id": 1, "on": False}), 200)
+        self.assertEqual([x["enabled"] for x in server.S.schedules], [False])

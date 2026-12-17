@@ -3426,7 +3426,7 @@ class DashboardBedtimeEase(unittest.TestCase):
     120)."""
 
     PARTS = ("schedBadges", "easeControls", "easeReach", "forWhom", "bedtimeNotice", "fillEaseSaid", "easeRefocus",
-             "tonightWord", "offTonight", "easeFailed")
+             "tonightWord", "offTonight", "easeFailed", "saidAtHome")
 
     @classmethod
     def setUpClass(cls):
@@ -3545,7 +3545,21 @@ class DashboardBedtimeEase(unittest.TestCase):
 
     def test_the_home_page_shows_schedules_in_force_or_eased_in_a_part_of_their_own(self):
         self.assertIn("drawPart('homeSchedules', bedtimeNotice());", self.part("drawHome"))
-        self.assertIn("const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased));", self.part("bedtimeNotice"))
+        self.assertIn("const on = S.schedules.filter(x => 'offer' in x && (x.active || x.eased || saidAtHome(x)));",
+                      self.part("bedtimeNotice"))
+
+    def test_a_schedule_pressed_in_the_home_notice_keeps_its_row_while_what_the_press_did_still_holds(self):
+        # "Back on now" on time off given before the window opened leaves the schedule neither in
+        # force nor eased; without this its row, the sentence and the keyboard would all go.
+        self.assertIn("return !!(said && said.row === 'home-' + x.id && (said.mark === null || said.mark === easeMark(x)));",
+                      self.part("saidAtHome"))
+
+    def test_a_row_kept_in_the_home_notice_before_its_window_opens_says_when_it_comes_on(self):
+        self.assertIn(": x.offer === 'later' ? `<b>${esc(x.name)}</b> is not on yet for ${esc(forWhom(x))}. "
+                      "It comes on at <span class=\"mono\">${esc(x.start)}</span>.`", self.part("bedtimeNotice"))
+
+    def test_a_row_kept_in_the_home_notice_with_nothing_to_offer_says_it_is_not_on_now(self):
+        self.assertIn(": `<b>${esc(x.name)}</b> is not on now for ${esc(forWhom(x))}.`;", self.part("bedtimeNotice"))
 
     def test_the_home_notice_is_not_in_the_top_part_whose_figures_change_at_every_refresh(self):
         self.assertNotIn("bedtimeNotice", self.part("homeTop"))
@@ -3630,7 +3644,7 @@ class DashboardBedtimeEase(unittest.TestCase):
     def test_every_value_in_its_parts_is_escaped(self):
         for name in ("schedBadges", "easeControls", "bedtimeNotice", "easeReach"):
             text = self.part(name)
-            for raw in ("${x.name}", "${x.id}", "${e.back_at}", "${e.next}", "${x.end}", "${key}", "${what}", "${label}",
+            for raw in ("${x.name}", "${x.id}", "${e.back_at}", "${e.next}", "${x.end}", "${x.start}", "${key}", "${what}", "${label}",
                         "${forWhom(x)}", "${x.eased.back_at}", "${x.eased.next}", "${EASE_REACH}"):
                 self.assertNotIn(raw, text, (name, raw))
         self.assertIn('data-id="${esc(x.id)}"', self.part("easeControls"))
