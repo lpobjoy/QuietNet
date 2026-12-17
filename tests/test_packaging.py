@@ -2253,9 +2253,11 @@ class DashboardGroupReach(unittest.TestCase):
     These checks read the page's text; the wording functions were also run unchanged on made-up
     cards, and the page tried by hand (docs/TESTING.md, "A group's page")."""
 
-    NEW_PARTS = ("coverageKind", "groupMembers", "namesInLine", "wordFor", "reachHeadline", "reachNever", "reachStopped",
-                 "reachAway", "reachBypass", "reachLine", "memberWords", "groupRow", "viewGroup", "drawGroup", "cardBadges")
-    SENTENCES = ("reachHeadline", "reachNever", "reachStopped", "reachAway", "reachBypass", "reachLine")
+    NEW_PARTS = ("coverageKind", "groupMembers", "namesInLine", "wordFor", "reachHeadline", "reachNever", "reachCut",
+                 "reachStopped", "reachAway", "reachBypass", "reachThroughRouter", "reachLine", "memberWords", "groupRow",
+                 "viewGroup", "drawGroup", "cardBadges")
+    SENTENCES = ("reachHeadline", "reachNever", "reachCut", "reachStopped", "reachAway", "reachBypass", "reachThroughRouter",
+                 "reachLine")
 
     @classmethod
     def setUpClass(cls):
@@ -2313,7 +2315,7 @@ class DashboardGroupReach(unittest.TestCase):
 
     def test_the_bypass_label_and_sentence_go_by_the_cards_own_test_and_nothing_else(self):
         # Never the Pi's word, and never the announcement trial: neither can clear it.
-        self.assertIn("members.filter(d => coverageKind(d) !== 'not_counted' && v6Bypass(d)).length", self.part("reachLine"))
+        self.assertIn("const bypass = members.filter(d => coverageKind(d) !== 'not_counted' && v6Bypass(d));", self.part("reachLine"))
         for name in self.NEW_PARTS:
             self.assertNotRegex(self.part(name), r"(?i)announc|ipv6_dns|v6_bypass", name)
 
@@ -2338,9 +2340,20 @@ class DashboardGroupReach(unittest.TestCase):
 
     def test_a_member_idle_for_a_day_is_not_counted_among_those_whose_lookups_reached_quietnet(self):
         # A television in standby and a phone on a VPN read the same; the count is of a fact, lookups today.
-        head = self.part("reachHeadline")
+        # The opening sentence reads no idle or absent count, and is given coverageCounts' numbers as they
+        # are: nothing between the count and the sentence adds to them, and nothing anywhere on the page
+        # changes a count but coverageCounts itself.
+        head, line = self.part("reachHeadline"), self.part("reachLine")
         self.assertNotIn("n.stopped", head)
         self.assertNotIn("n.away", head)
+        self.assertIn("const n = coverageCounts(members),", line)
+        self.assertIn("? reachThroughRouter(n) : reachHeadline(n)) + '</b>'];", line)
+        self.assertEqual(len(re.findall(r"\bn\s*=(?!=)", line)), 1)       # the const above, and no other
+        self.assertNotRegex(line, r"\bn(?:\.\w+|\[[^\]]*\])\s*(?:\+\+|--|[-+*/]?=(?!=))|Object\.assign")
+        changes = re.compile(r"\bn(?:\.(?:all|using|never|stopped|away)|\[\w+\])\s*(?:\+\+|--|[-+*/]?=(?!=))")
+        counts = self.part("coverageCounts")
+        self.assertEqual(len(changes.findall(self.page)), len(changes.findall(counts)))
+        self.assertEqual(len(changes.findall(counts)), 2)                 # n.all++ and n[kind]++
 
     def test_the_rules_are_said_to_apply_to_lookups_never_to_everything_a_device_does(self):
         self.assertEqual(self.part("reachHeadline").count("and these rules apply to them."), 3)
@@ -2348,9 +2361,10 @@ class DashboardGroupReach(unittest.TestCase):
             self.assertNotRegex(self.part(name), r"(?i)rules reach (it|them|the|this|all|\$)", name)
 
     def test_every_number_in_the_line_is_written_with_num(self):
-        allowed = (r"^(?:num\(n\.\w+\)|n\.all === 2 \? 'both' : 'all ' \+ num\(n\.all\)|who|k === 1 \? '\w+' : '\w+'"
-                   r"|num\(k\)|namesInLine\(\w+\)|wordFor\(\w+, '[\w ]+', '[\w ]+'\)"
-                   r"|never\.length \|\| bypass \? 'warn' : 'info'|say\.join\(' '\))$")
+        allowed = (r"^(?:num\(n\.\w+\)|n\.all === 2 \? 'both' : 'all ' \+ num\(n\.all\)|who|num\(all\)"
+                   r"|namesInLine\(\w+\)|wordFor\(\w+, '[\w ]+', '[\w ]+'\)"
+                   r"|n\.all === 1 \? 'not from this group\\'s 1 device itself'\s+: 'from none of this group\\'s ' \+ num\(n\.all\) \+ ' devices themselves'"
+                   r"|never\.length \|\| bypass\.length \? 'warn' : 'info'|say\.join\(' '\))$")
         for name in self.SENTENCES:
             for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
                 self.assertRegex(raw, allowed, (name, raw))
@@ -2364,9 +2378,26 @@ class DashboardGroupReach(unittest.TestCase):
                       "${wordFor(list, 'it', 'them')} asking anything:", never)
         self.assertNotRegex(never, r"(?i)never asked|not using|isn't using")
 
-    def test_a_member_with_nothing_on_record_is_said_to_have_nothing_for_the_rules_until_it_asks(self):
-        self.assertIn("may not be set up to use QuietNet yet, and until ${wordFor(list, 'it asks', 'they ask')}, there is nothing "
-                      "of ${wordFor(list, 'its', 'theirs')} for these rules to apply to.", self.part("reachNever"))
+    def test_a_member_with_nothing_on_record_is_said_to_have_no_lookups_for_the_rules_until_it_asks(self):
+        never = self.part("reachNever")
+        self.assertIn("may not be set up to use QuietNet yet, and until ${wordFor(list, 'it asks', 'they ask')}, these rules have "
+                      "none of ${wordFor(list, 'its', 'their')} lookups to apply to.", never)
+        # Not that the rules reach nothing of it: "Cut live connections" applies them to its connections.
+        self.assertNotRegex(never, r"(?i)nothing of (its|theirs)|nothing for these rules")
+
+    def test_a_member_with_nothing_on_record_and_live_connections_cut_is_told_the_rules_still_cut_its_connections(self):
+        line = self.part("reachLine")
+        self.assertIn("const cut = never.filter(d => d.enforced);", line)
+        self.assertIn("if(cut.length) say.push(reachCut(cut));", line)
+        self.assertLess(line.index("say.push(reachNever(never));"), line.index("say.push(reachCut(cut));"))
+        self.assertIn("${namesInLine(list)} ${wordFor(list, 'has', 'have')} \"Cut live connections\" on, so where that is working, "
+                      "${wordFor(list, 'its', 'their')} connections over IPv4\n    are still cut by this group's internet switch and "
+                      "its \"All internet off\" schedules, and by this group's blocked services wherever other devices' lookups "
+                      "have shown QuietNet their addresses.`;", self.part("reachCut"))
+
+    def test_live_connections_are_told_about_by_the_field_the_cards_label_reads(self):
+        self.assertIn("${d.enforced ? '<span class=\"badge accent\">Live-enforced</span>' : ''}", self.part("cardBadges"))
+        self.assertIn("never.filter(d => d.enforced)", self.part("reachLine"))
 
     def test_a_member_with_nothing_on_record_is_offered_the_way_to_set_it_up(self):
         self.assertIn('<button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button>',
@@ -2394,16 +2425,20 @@ class DashboardGroupReach(unittest.TestCase):
 
     def test_the_bypass_sentence_says_what_the_label_means_and_keeps_the_way_to_the_fix(self):
         bypass = self.part("reachBypass")
-        self.assertIn("marked \"Can bypass over IPv6\": ${k === 1 ? 'it' : 'they'} can look names up over IPv6 without QuietNet "
+        self.assertIn("marked \"Can bypass over IPv6\": ${wordFor(list, 'it', 'they')} can look names up over IPv6 without QuietNet "
                       "seeing or blocking them.", bypass)
         self.assertIn("The sure fix is to switch IPv6 off on your router.", self.part("v6BypassNotice"))
         self.assertIn("The sure fix is to switch IPv6 off on your router. "
                       "<button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how</button>", bypass)
 
-    def test_the_bypass_sentence_counts_the_marked_members(self):
-        self.assertIn("const who = all === 1 ? 'It is' : k === all ? (k === 2 ? 'Both are' : `All ${num(k)} are`) "
-                      ": `${num(k)} of them ${k === 1 ? 'is' : 'are'}`;", self.part("reachBypass"))
-        self.assertIn("if(bypass) say.push(reachBypass(bypass, n.all));", self.part("reachLine"))
+    def test_the_bypass_sentence_names_the_marked_members(self):
+        self.assertIn("    : `${namesInLine(list)} ${wordFor(list, 'is', 'are')}`;", self.part("reachBypass"))
+        self.assertIn("if(bypass.length) say.push(reachBypass(bypass, n.all));", self.part("reachLine"))
+        self.assertNotRegex(self.part("reachBypass"), r"of them|'It is'")
+
+    def test_the_bypass_sentence_says_so_in_words_when_every_member_of_several_is_marked(self):
+        self.assertIn("const who = list.length === all && all > 1 ? (all === 2 ? 'Both of this group\\'s devices are' "
+                      ": `All ${num(all)} of this group's devices are`)", self.part("reachBypass"))
 
     def test_this_computer_and_the_router_in_a_group_are_named_as_not_counted(self):
         self.assertIn("if(aside.length) say.push(`${namesInLine(aside)} ${wordFor(aside, 'is', 'are')} not counted here: "
@@ -2411,15 +2446,32 @@ class DashboardGroupReach(unittest.TestCase):
 
     def test_each_kind_has_its_sentence_only_when_a_member_is_of_that_kind(self):
         line = self.part("reachLine")
-        for start in ("if(never.length) say.push(", "if(stopped.length) say.push(", "if(away.length) say.push(",
-                      "if(bypass) say.push(", "if(aside.length) say.push("):
+        for start in ("if(never.length) say.push(", "if(cut.length) say.push(", "if(stopped.length) say.push(",
+                      "if(away.length) say.push(", "if(bypass.length) say.push(", "if(aside.length) say.push("):
             self.assertIn(start, line)
 
     def test_the_opening_sentence_is_in_bold_as_a_notice_opens(self):
-        self.assertIn("const say = ['<b>' + reachHeadline(n) + '</b>'];", self.part("reachLine"))
+        self.assertIn("const say = ['<b>' + (throughRouter(coverageCounts(S.devices)) ? reachThroughRouter(n) : reachHeadline(n)) + '</b>'];",
+                      self.part("reachLine"))
+
+    def test_a_house_whose_lookups_seem_to_come_through_the_router_is_told_so_on_a_groups_page_too(self):
+        # Decided as the home page's line decides it, on the whole house's count, never on the group's
+        # alone: a group of idle devices in a house whose phones ask is not such a house.
+        line = self.part("reachLine")
+        self.assertIn("throughRouter(coverageCounts(S.devices)) ? reachThroughRouter(n)", line)
+        self.assertNotIn("throughRouter(n)", line)
+        self.assertIn("const say = [throughRouter(n) ? throughRouterLine(n) : askedLine(n)];", self.part("coverageLine"))
+
+    def test_that_sentence_says_the_router_may_pass_lookups_on_and_does_not_say_it_does(self):
+        text = self.part("reachThroughRouter")
+        self.assertIn("Lookups reached QuietNet from your router in the last day and ${n.all === 1 ? 'not from this group\\'s 1 device "
+                      "itself'", text)
+        self.assertIn(": if your router passes lookups on, QuietNet cannot tell which device asked, and judges them all as your "
+                      "router's.`;", text)
+        self.assertNotRegex(text, r"(?i)router (is passing|passes every)|because your router")
 
     def test_the_line_is_a_warning_only_while_a_member_has_nothing_on_record_or_can_bypass(self):
-        self.assertIn("return `<div class=\"notice ${never.length || bypass ? 'warn' : 'info'} group-reach\">${say.join(' ')}</div>`;",
+        self.assertIn("return `<div class=\"notice ${never.length || bypass.length ? 'warn' : 'info'} group-reach\">${say.join(' ')}</div>`;",
                       self.part("reachLine"))
 
     def test_nothing_in_the_line_calls_a_device_covered_protected_or_safe(self):

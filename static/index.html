@@ -1228,10 +1228,12 @@ function coverageWords(d){
   if(notCounted(d) && !d.last) return d.kind === 'hub' ? 'Your router: not counted as a device' : 'This computer: not counted as a device';
   return '';
 }
-// Which kind a card is, for every count and every list of names: 'not_counted' (this computer or
-// the router), 'away', 'never' or 'stopped' (on the network and silent, worded as the card words
-// it: silentWord), else 'using'. Decided with the filters' own tests, in this order, so the home
-// page's line, its buttons, the cards, a group's line and a member's row can never disagree.
+// Which kind a card is, for the counts and the lists of names (the home page's count line and a
+// group's line): 'not_counted' (this computer or the router), 'away', 'never' or 'stopped' (on the
+// network and silent, worded as the card words it: silentWord), else 'using'. It sorts with the
+// same tests the filters, a card's words (coverageWords) and the device's notice (coverageNotice)
+// call for themselves; those tests, not this order, are what keep them in agreement, and they can
+// be put in this order only because the Pi's words exclude each other.
 function coverageKind(d){
   if(notCounted(d)) return 'not_counted';
   if(notHereNow(d)) return 'away';
@@ -2379,12 +2381,23 @@ function reachHeadline(n){
 }
 // The sentence for the members on the network with no lookup on record (coverageKind 'never'),
 // named, with the way to set a device up. What is known and no more: "no record" (history can be
-// forgotten), that the device may not be set up yet, and that until it asks the rules have nothing
-// of its to apply to, which is so whatever the reason.
+// forgotten), that the device may not be set up yet, and that until it asks the rules have none of
+// its lookups to apply to, which is so whatever the reason. It does not say the rules reach nothing
+// of it: "Cut live connections" applies them to a device's connections as well (reachCut).
 function reachNever(list){
   return `${namesInLine(list)} ${wordFor(list, 'is', 'are')} on your network, but QuietNet has no record of ${wordFor(list, 'it', 'them')} asking anything:
-    ${wordFor(list, 'it', 'they')} may not be set up to use QuietNet yet, and until ${wordFor(list, 'it asks', 'they ask')}, there is nothing of ${wordFor(list, 'its', 'theirs')} for these rules to apply to.
+    ${wordFor(list, 'it', 'they')} may not be set up to use QuietNet yet, and until ${wordFor(list, 'it asks', 'they ask')}, these rules have none of ${wordFor(list, 'its', 'their')} lookups to apply to.
     <button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button>`;
+}
+// The sentence for the members of reachNever's list that have "Cut live connections" on (d.enforced,
+// the field the card's "Live-enforced" label reads). The enforcer judges such a device by its own
+// and its group's rules without any lookup of its (enforcement_plan in server.py): the internet
+// switch and "All internet off" schedules cut its connections over IPv4, and a blocked service's
+// connections are cut at the addresses other devices' lookups have shown QuietNet. "Where that is
+// working": the enforcer may be unavailable, or have a problem the device's page shows.
+function reachCut(list){
+  return `${namesInLine(list)} ${wordFor(list, 'has', 'have')} "Cut live connections" on, so where that is working, ${wordFor(list, 'its', 'their')} connections over IPv4
+    are still cut by this group's internet switch and its "All internet off" schedules, and by this group's blocked services wherever other devices' lookups have shown QuietNet their addresses.`;
 }
 // The sentence for the members on the network that have asked before but not for a day or more
 // ('stopped'). It is not counted as getting round the rules and not worded as a fault: a
@@ -2400,32 +2413,45 @@ function reachAway(list){
   return `${namesInLine(list)} ${wordFor(list, 'is', 'are')} not on your network now; these rules apply to whatever ${wordFor(list, 'it asks', 'they ask')} QuietNet when ${wordFor(list, 'it is', 'they are')} back.`;
 }
 // The sentence for the members marked "Can bypass over IPv6" (v6Bypass, exactly as their cards
-// are marked, and never cleared by the announcement trial), counted and not named: their rows
-// carry the label. It says what the label means, as the device's page does, and keeps its way to
-// the fix. `k` of `all` counted devices.
-function reachBypass(k, all){
-  const who = all === 1 ? 'It is' : k === all ? (k === 2 ? 'Both are' : `All ${num(k)} are`) : `${num(k)} of them ${k === 1 ? 'is' : 'are'}`;
-  return `${who} marked "Can bypass over IPv6": ${k === 1 ? 'it' : 'they'} can look names up over IPv6 without QuietNet seeing or blocking them.
+// are marked, and never cleared by the announcement trial), `list` of the group's `all` counted
+// devices. Named as the other sentences name devices (namesInLine), so a parent need not search
+// the rows for them, except when every one of two or more is marked, which is said in so many
+// words. It says what the label means, as the device's page does, and keeps its way to the fix.
+function reachBypass(list, all){
+  const who = list.length === all && all > 1 ? (all === 2 ? 'Both of this group\'s devices are' : `All ${num(all)} of this group's devices are`)
+    : `${namesInLine(list)} ${wordFor(list, 'is', 'are')}`;
+  return `${who} marked "Can bypass over IPv6": ${wordFor(list, 'it', 'they')} can look names up over IPv6 without QuietNet seeing or blocking them.
     The sure fix is to switch IPv6 off on your router. <button class="btn link" data-act="tab" data-tab="setup">Show me how</button>`;
+}
+// The sentence that opens the line in place of reachHeadline's in a house whose lookups seem to
+// arrive through the router (throughRouter, on the whole house's count, exactly as the home page's
+// line decides it): there "no record of this group's devices asking" is true and beside the point.
+// What is known and no more, as throughRouterLine says it: a router makes lookups of its own too.
+function reachThroughRouter(n){
+  return `Lookups reached QuietNet from your router in the last day and ${n.all === 1 ? 'not from this group\'s 1 device itself'
+    : 'from none of this group\'s ' + num(n.all) + ' devices themselves'}: if your router passes lookups on, QuietNet cannot tell which device asked, and judges them all as your router's.`;
 }
 // The line at the top of a group's page, or '' for a group with no household device in it, or
 // while the Pi does not send its word with every card (an older Pi: there is then nothing it could
 // say that is known). Counted from the members' own cards with coverageKind, so each name in it is
-// on a row below that says the same. A warning while a member has nothing on record or can bypass
-// over IPv6, otherwise information. Every value is escaped.
+// on a row below that says the same. The opening sentence is given coverageCounts' numbers as they
+// are: nothing here adds an idle or an absent member to those reached. A warning while a member has
+// nothing on record or can bypass over IPv6, otherwise information. Every value is escaped.
 function reachLine(members){
   if(!members.length || !coverageKnown()) return '';
   const n = coverageCounts(members), of = kind => members.filter(d => coverageKind(d) === kind);
   if(!n.all) return '';
   const never = of('never'), stopped = of('stopped'), away = of('away'), aside = of('not_counted');
-  const bypass = members.filter(d => coverageKind(d) !== 'not_counted' && v6Bypass(d)).length;
-  const say = ['<b>' + reachHeadline(n) + '</b>'];
+  const cut = never.filter(d => d.enforced);
+  const bypass = members.filter(d => coverageKind(d) !== 'not_counted' && v6Bypass(d));
+  const say = ['<b>' + (throughRouter(coverageCounts(S.devices)) ? reachThroughRouter(n) : reachHeadline(n)) + '</b>'];
   if(never.length) say.push(reachNever(never));
+  if(cut.length) say.push(reachCut(cut));
   if(stopped.length) say.push(reachStopped(stopped));
   if(away.length) say.push(reachAway(away));
-  if(bypass) say.push(reachBypass(bypass, n.all));
+  if(bypass.length) say.push(reachBypass(bypass, n.all));
   if(aside.length) say.push(`${namesInLine(aside)} ${wordFor(aside, 'is', 'are')} not counted here: this computer and your router never are.`);
-  return `<div class="notice ${never.length || bypass ? 'warn' : 'info'} group-reach">${say.join(' ')}</div>`;
+  return `<div class="notice ${never.length || bypass.length ? 'warn' : 'info'} group-reach">${say.join(' ')}</div>`;
 }
 // What a member's row says after its address: the words its card has where its figures would go
 // (coverageWords: not on the network, on it with nothing on record, last asked some days ago, or,
