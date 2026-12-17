@@ -3691,7 +3691,7 @@ class DashboardSaferSearching(unittest.TestCase):
     reach. These checks read the page's text; the page was also tried by hand (docs/TESTING.md,
     step 121)."""
 
-    PARTS = ("safeSearching", "safeOn", "safeCovers", "safeReach")
+    PARTS = ("safeSearching", "safeOn", "safeCovers", "safeReach", "drawHouseRules")
 
     @classmethod
     def setUpClass(cls):
@@ -3857,9 +3857,21 @@ class DashboardSaferSearching(unittest.TestCase):
         self.assertIn("if(S.tab === 'home' || S.tab === 'groups' || S.tab === 'schedules' || S.tab === 'rules'){", self.page)
 
     def test_on_a_groups_page_the_devices_are_named_in_a_part_of_their_own(self):
-        self.assertIn("<div id=\"safeReach\">${scope.startsWith('group:') ? '' : safeReach(scope)}</div>",
+        self.assertIn("<div id=\"safeReach\">${scope === 'all' || scope.startsWith('group:') ? '' : safeReach(scope)}</div>",
                       self.part("safeSearching"))
         self.assertIn("drawPart('safeReach', safeReach('group:' + g.id));", self.part("drawGroup"))
+
+    def test_the_whole_houses_rules_carry_no_device_in_the_views_own_text(self):
+        # Drawn into the view's text, a device marked "Can bypass over IPv6" (or no longer) would
+        # make render() replace the whole Blocked list page, and the keyboard would leave a switch.
+        self.assertIn("<div id=\"safeReach\">${scope === 'all' || scope.startsWith('group:') ? '' : safeReach(scope)}</div>",
+                      self.part("safeSearching"))
+
+    def test_the_whole_houses_rules_name_the_devices_in_a_part_drawn_after_every_render(self):
+        self.assertIn("function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }", self.page)
+        render = self.part("render")
+        self.assertIn("if(S.tab === 'rules') drawHouseRules();", render)
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("drawHouseRules();"))
 
     # ----- escaping and looks
 

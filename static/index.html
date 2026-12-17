@@ -1180,8 +1180,10 @@ function controls(scope, what){
    is then shown on, with where from, and changed there, as a blocked service is. An older Pi sends
    no c.safe, and then there is no part. What it cannot reach is said on the card itself, and the
    devices it may not reach are named (safeReach()) by the home page's own tests, v6Bypass() and
-   notUsingQuietNet(): no second test of either is written here. On a group's page that line is
-   in a part of its own, filled by drawGroup(), because it is about the group's devices. */
+   notUsingQuietNet(): no second test of either is written here. On a group's page and on the
+   whole house's rules (the Blocked list page) that line is in a part of its own, filled by
+   drawGroup() and drawHouseRules(), because it is about devices: drawn into the view's text, a
+   device coming or going would redraw every switch and service there and take the keyboard off it. */
 const SAFE_KINDS = ['search', 'youtube'];
 function safeSearching(scope, what, c){
   if(!c.safe) return '';
@@ -1199,7 +1201,7 @@ function safeSearching(scope, what, c){
     ${row('youtube', 'YouTube Restricted Mode',
       'YouTube hides videos it has marked unsuitable for children. That is YouTube\'s own judgement, and it misses some. It also hides comments.')}
     <p class="meta">Only reaches a device whose lookups reach QuietNet: not a phone on mobile data, not a device using a VPN, and not a device marked Can bypass over IPv6.</p>
-    <div id="safeReach">${scope.startsWith('group:') ? '' : safeReach(scope)}</div>
+    <div id="safeReach">${scope === 'all' || scope.startsWith('group:') ? '' : safeReach(scope)}</div>
     <p class="meta">Other search engines, such as Brave Search, Startpage and Ecosia, have no setting QuietNet can lock, so their results are not changed.</p></div>`;
 }
 // Is either switch on for this scope, its own or from elsewhere?
@@ -2622,6 +2624,12 @@ function drawGroup(){
     || `<li class="empty">${S.devices.length ? 'Every device QuietNet knows is already in this group.' : 'No devices found yet.'}</li>`);
 }
 
+// Fill the one part of the whole house's rules (the Blocked list page, viewRules()) that is about
+// devices: those "Safer searching" may not reach (safeReach). Replaced only when its own text has
+// changed (drawPart()), so a device coming or going, or being marked "Can bypass over IPv6", leaves
+// the rest of the view, its switches and its services, where they are, with the keyboard on them.
+function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }
+
 /* ---------- Schedules ---------- */
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const DAYSETS = {'Every day':[0,1,2,3,4,5,6], 'Monday to Friday':[0,1,2,3,4], 'Weekends':[5,6], 'School nights (Sun to Thu)':[0,1,2,3,6]};
@@ -3614,6 +3622,7 @@ function render(){
   if($('namingRows')) drawNaming();       // and so for "Name your devices": its rows are kept, and brought up to date in place
   if($('blockedRows')) drawBlocked();     // and for "Blocked in the last 10 minutes": rows kept, new ones announced
   if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
+  if(S.tab === 'rules') drawHouseRules(); // and the whole house's rules: the devices Safer searching may not reach
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
   fillEaseSaid();                         // what the last "15 more minutes" or "Back on now" did, as text
 }
@@ -3626,7 +3635,8 @@ function softRender(){
   // as on every page.) Nor does "Blocked in the last 10 minutes": drawBlocked() replaces no row,
   // button or link, so the keyboard stays where it is. Nor does a group's page: what it says about
   // its devices is in parts of its own (drawGroup), so a device coming or going leaves its rules,
-  // their switches and their buttons where they are.
+  // their switches and their buttons where they are. Nor do the whole house's rules: the one thing
+  // there about devices is in a part of its own (drawHouseRules).
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;
