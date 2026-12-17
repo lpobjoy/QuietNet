@@ -1593,6 +1593,43 @@ class LookSoon(unittest.TestCase):
         self.look_now()
         self.assertEqual([step for step in self.ran if step[0] == "knock"], [("knock", ["192.168.1.71"]), ("knock", [])])
 
+    # ----- eight addresses a look: the thread takes the waiting addresses twice, before its wait and
+    # as the wait ends, and the two together must not come to more than the one number
+
+    def knocked(self):
+        """The addresses each knock of the test was sent to, in order: one list for each knock."""
+        return [step[1] for step in self.ran if step[0] == "knock"]
+
+    def test_one_look_knocks_on_eight_addresses_at_the_most_counting_those_named_during_its_wait(self):
+        server.dhcp_knocks.update("192.168.1.%d" % n for n in range(101, 106))          # five before the wait
+        self.look_now(during_the_wait=lambda: server.dhcp_knocks.update("192.168.1.%d" % n for n in range(111, 119)))
+        self.assertEqual((server.DHCP_KNOCKS_A_LOOK, self.knocked()),
+                         (8, [["192.168.1.%d" % n for n in range(101, 106)], ["192.168.1.111", "192.168.1.112", "192.168.1.113"]]))
+
+    def test_a_look_that_knocked_on_eight_before_its_wait_knocks_on_none_named_during_it(self):
+        server.dhcp_knocks.update("192.168.1.%d" % n for n in range(101, 109))
+        self.look_now(during_the_wait=lambda: server.dhcp_knocks.add("192.168.1.80"))
+        self.assertEqual(self.knocked(), [["192.168.1.%d" % n for n in range(101, 109)]])
+
+    def test_the_neighbour_table_is_not_read_for_a_look_that_has_no_knocks_left(self):
+        server.dhcp_knocks.add("192.168.1.80")
+        with mock.patch.object(server, "neighbour_table", mock.Mock(side_effect=AssertionError("read"))) as read:
+            self.assertEqual(server.newcomers_to_knock(server.DHCP_KNOCKS_A_LOOK), [])
+        read.assert_not_called()
+
+    def test_an_address_that_went_without_is_forgotten_and_not_knocked_on_by_a_later_look(self):
+        server.dhcp_knocks.update("192.168.1.%d" % n for n in range(101, 109))
+        self.look_now(during_the_wait=lambda: server.dhcp_knocks.add("192.168.1.80"))
+        self.ran = []
+        self.look_now()
+        self.assertEqual(self.knocked(), [[]])
+
+    def test_an_address_passed_over_because_somebody_is_listed_there_is_not_one_of_the_looks_eight(self):
+        self.table = {"192.168.1.%d" % n: stale(TV) for n in range(101, 109)}
+        server.dhcp_knocks.update(self.table)                                           # eight named, nobody knocked on
+        self.look_now(during_the_wait=lambda: server.dhcp_knocks.update("192.168.1.%d" % n for n in range(111, 119)))
+        self.assertEqual(self.knocked(), [[], ["192.168.1.%d" % n for n in range(111, 119)]])
+
     # ----- only where nobody is listed: a packet sent to a stale entry makes Linux mark it as being
     # checked before anyone answers, and the look would read that as a confirmation
 

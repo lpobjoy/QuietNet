@@ -393,7 +393,8 @@ KNOCK_SHARE = 10               # a quiet device is knocked on again once a tenth
                                # minutes, every six minutes after an hour, every 2.4 hours after a day
 KNOCK_GIVE_UP = KEEP_DAYS * 86400   # seconds since it was last confirmed after which a device is knocked on no
                                # more: as long as history is kept, and as long as an unnamed device is remembered
-DHCP_KNOCKS_A_LOOK = 8         # the most addresses named by DHCP requests that one look knocks on first
+DHCP_KNOCKS_A_LOOK = 8         # the most addresses named by DHCP requests that one look knocks on, before
+                               # its wait and as the wait ends together; also the most that wait at once
 MAX_REPORT_LINES = 60          # the most lines kept of the report on moving rules to the devices
 
 # Words that often appear in advert / tracking addresses. These are only
@@ -696,7 +697,8 @@ rule_map_lock = threading.RLock()
 look_due = threading.Event()
 dhcp_window = [0.0, 0]
 # The addresses devices have just said they are taking (note_dhcp), waiting for the look that is
-# on its way to knock on them first (look_soon). DHCP_KNOCKS_A_LOOK at most.
+# on its way to knock on them first (look_soon). DHCP_KNOCKS_A_LOOK at most wait at once, and one
+# look knocks on that many at most, counting those named during its wait (newcomers_to_knock).
 dhcp_knocks = set()
 dhcp_knocks_lock = threading.Lock()
 # The thread clearing one device's history, started by the last POST /api/clear-history that named
@@ -2226,10 +2228,12 @@ def knock_at_next_look(address):
     The request can be forged by anyone on the home network, so all it may do here is choose where
     that one small packet goes, and only within limits: an address inside the home network's own
     range and not one of this computer's own (may_knock), DHCP_KNOCKS_A_LOOK addresses a look at
-    the most (a look takes DHCP_LOOK_DELAY seconds, and any more that speak meanwhile go without),
-    and the requests themselves are capped before they get here (DHCP_MAX_PER_SECOND). The look's
-    thread then sends only where the neighbour table lists nobody (newcomers_to_knock). Memory
-    only: no database, no tools."""
+    the most (a look takes DHCP_LOOK_DELAY seconds, and any more that speak meanwhile go without:
+    no more than that many wait here at once, and the look's thread counts what it has knocked on
+    already when it takes those named during its wait), and the requests themselves are capped
+    before they get here (DHCP_MAX_PER_SECOND). The look's thread then sends only where the
+    neighbour table lists nobody (newcomers_to_knock). Reads memory and the routing table
+    (may_knock): no database, no tools."""
     if not may_knock(address):
         return False
     with dhcp_knocks_lock:
@@ -2248,11 +2252,19 @@ def take_dhcp_knocks():
     return waiting
 
 
-def newcomers_to_knock():
+def newcomers_to_knock(already=0):
     """The addresses to knock on before a look that follows a DHCP request: those waiting
     (take_dhcp_knocks, which takes them off the list) at which the neighbour table, read now,
     lists nobody at all. Run by the look's own thread (look_soon), never on a lookup: it may run
     the tool that reads the table.
+
+    `already` is how many addresses this look has knocked on before now. One look knocks on
+    DHCP_KNOCKS_A_LOOK addresses at the most, and its thread takes the waiting addresses twice
+    (before its wait and as the wait ends), so the second take is given what the first sent and
+    returns only what is left of that number, in address order. The rest go without, as the ones
+    that found no room to wait did: they are taken off the list all the same, because an address
+    left waiting would be knocked on by some later look, long after its device spoke, and could
+    take the place of a device that speaks then.
 
     An address somebody is listed at is passed over, whoever is listed and however stale the
     entry. Linux marks a stale entry as being checked (DELAY) the moment this computer sends to
@@ -2265,16 +2277,18 @@ def newcomers_to_knock():
     table is. Where nobody is listed the knock makes this computer ask the whole network who has
     the address, and only an answer puts a hardware address there.
 
-    Nothing when no address is waiting (the table is not read then), when a stop has been asked
-    for, or when the table can't be read: with no table there is no telling who is listed."""
+    Nothing when no address is waiting or this look has no knocks left (the table is not read
+    then), when a stop has been asked for, or when the table can't be read: with no table there
+    is no telling who is listed."""
     waiting = take_dhcp_knocks()
-    if not waiting or stop_asked():
+    left = DHCP_KNOCKS_A_LOOK - already
+    if not waiting or left <= 0 or stop_asked():
         return []
     try:
         listed = set(neighbour_table())
     except Exception:
         return []
-    return [address for address in waiting if address not in listed]
+    return [address for address in waiting if address not in listed][:left]
 
 
 def look_soon():
@@ -2286,17 +2300,21 @@ def look_soon():
     listed (newcomers_to_knock, knock), so that one which never speaks to this computer is in the
     neighbour table by the time the look reads it. An address named during the wait is knocked on
     as the wait ends: this look comes too soon after for its answer, and the device keeper's next
-    look, ADDRESS_LOOK seconds on at the most, finds it."""
+    look, ADDRESS_LOOK seconds on at the most, finds it. The two together are never more than
+    DHCP_KNOCKS_A_LOOK addresses: the second lot is cut to what the first left of that number
+    (newcomers_to_knock), so one look sends that many packets at the most however many requests,
+    real or forged, come before it and during its wait."""
     if look_due.is_set():
         return
     look_due.set()
 
     def look():
         """The knocks, the wait, then the look itself."""
-        knock(newcomers_to_knock())
+        first = newcomers_to_knock()
+        knock(first)
         time.sleep(DHCP_LOOK_DELAY)
         look_due.clear()
-        late = newcomers_to_knock()
+        late = newcomers_to_knock(len(first))
         if late:
             knock(late)
         try:
