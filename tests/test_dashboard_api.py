@@ -427,7 +427,7 @@ class Groups(Api):
         self.ok("/api/group", {"id": gid, "name": "Children"})
         _, groups = self.get("/api/groups")
         self.assertEqual(groups, [{"id": gid, "name": "Children", "off": False, "members": [KID],
-                                   "devices": [self.device(KID)], "services": 0}])
+                                   "devices": [self.device(KID)], "services": 0, "missing": []}])
 
     def test_a_group_needs_a_name(self):
         status, out = self.post("/api/group", {"name": "   "})

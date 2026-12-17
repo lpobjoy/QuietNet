@@ -22,7 +22,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, query, server
+from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, query, server, web_answer
 
 # The real check of whether this computer could hear the router over IPv6. Base swaps it for a
 # stand-in in every test, so that no test reads the real machine's network cards; the tests of the
@@ -2475,8 +2475,7 @@ class CommunityList(Base):
         self.addCleanup(lambda: os.path.exists(server.COMMUNITY_FILE) and os.remove(server.COMMUNITY_FILE))
 
     def download(self, text=None, error=None):
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = (text or "").encode()
+        page = web_answer((text or "").encode())
         with mock.patch.object(server.urllib.request, "urlopen", side_effect=error, return_value=page):
             server.update_community_list()
 
@@ -2512,8 +2511,7 @@ class CommunityList(Base):
 
     def test_the_download_uses_the_shared_secure_connection_settings(self):
         settings = object()
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = b""
+        page = web_answer(b"")
         with mock.patch.object(server.cloud_agent, "tls_context", return_value=settings), \
                 mock.patch.object(server.urllib.request, "urlopen", return_value=page) as opened:
             server.update_community_list()
@@ -2541,8 +2539,7 @@ class AmazonList(Base):
 
     def download(self, text=None, error=None):
         """Run the download against a stand-in for the internet that gives `text` or raises `error`."""
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = (text or "").encode()
+        page = web_answer((text or "").encode())
         with mock.patch.object(server.urllib.request, "urlopen", side_effect=error, return_value=page) as opened:
             server.update_amazon_list()
         return opened
@@ -2687,8 +2684,7 @@ class MakersRegister(Base):
 
     def download(self, text=None, error=None):
         """Run the download against a stand-in for the internet that gives `text` or raises `error`."""
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = (text or "").encode()
+        page = web_answer((text or "").encode())
         with mock.patch.object(server.urllib.request, "urlopen", side_effect=error, return_value=page) as opened:
             server.update_makers_list()
         return opened

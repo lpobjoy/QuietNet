@@ -129,6 +129,7 @@ import collections
 import csv
 import functools
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -231,6 +232,11 @@ SITE_LIST_MOST = 16 * 1024 * 1024
 # community list is a few megabytes, the register about as much), so their cap is set higher, at
 # 32 MB, to be sure it never refuses a good list.
 DOWNLOAD_MOST = 32 * 1024 * 1024
+# How much of a download is read at a time (download_text). Reading in pieces this size, rather
+# than asking for the whole cap at once, means a small answer never sets aside the whole cap in
+# memory (Python 3.9 makes room for all of what is asked for before it reads), and the reading
+# stops as soon as the cap is passed.
+DOWNLOAD_PIECE = 64 * 1024
 # A third optional download, not a block list: who made each device, going by the first half of
 # its hardware address. The register of those halves is kept by the IEEE, the body that hands them
 # out to makers, and is public. About 40,000 lines; fetched only when the owner asks, kept in the
@@ -635,6 +641,8 @@ class State:
     site_error = {}         # the same keys -> what went wrong with the last download ('' or absent: nothing)
     site_parents = {}       # every name some listed name sits beneath ("example.net" for "x.example.net") -> its kind,
                             # for site_listed_beneath(); built with S.dom2svc and replaced whole with it (use_services)
+    named_parents = {}      # every name a named service's own address sits beneath ("googleapis.com" for YouTube's
+                            # "youtube.googleapis.com") -> that service, for unblock(); built and replaced with S.dom2svc
     hints = {}            # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
     own_addresses = set()   # every address this computer has on the home network, one for each connection
     kind_due = {}           # hardware address -> when its lookups are next read for what it is (kinds_from_lookups)
@@ -4429,18 +4437,53 @@ def load_lists(downloaded=True):
     named = []
     try:
         with open(os.path.join(HERE, "services.json"), encoding="utf-8") as f:
-            named = [v for v in json.load(f) if v["id"] not in SITE_LISTS]
+            listed = json.load(f)
+        # Each entry's shape is checked here, so that one written wrongly is left out and said,
+        # and never stops the catalogue being built: the made-up kinds of site must be there
+        # whatever services.json holds, or a block or a schedule naming one would be refused.
+        named = [v for v in listed if service_entry_usable(v) and v["id"] not in SITE_LISTS]
+        bad = sum(1 for v in listed if not service_entry_usable(v))
+        if bad:
+            say("%d %s in the list of services that can be blocked could not be read and %s left out; the others "
+                "can be blocked as usual." % (bad, "entry" if bad == 1 else "entries", "is" if bad == 1 else "are"),
+                flush=True)
     except Exception as e:
         say("Could not read the list of services that can be blocked, so none of them can be until QuietNet is "
             "restarted (%s)." % describe_error(e), flush=True)
+        named = []
     with site_lists_lock:              # a download or a removal must not land between the read and the map
         found = {}
         for kind, spec in SITE_LISTS.items():
-            names_here = read_download(spec["file"], "%s list" % spec["name"], read_name_list, frozenset())
-            if names_here:
-                found[kind] = frozenset(names_here)
+            names_here = read_download(spec["file"], "%s list" % spec["name"], read_site_list, None)
+            if names_here is None:
+                continue               # not downloaded, or it could not be read (read_download has said so)
+            if len(names_here) < spec["fewest"]:
+                say("The saved %s list was damaged or cut short (only %s usable names), so it is not in use and is "
+                    "said to be missing. Download it again on the Blocked list page."
+                    % (spec["name"], "{:,}".format(len(names_here))), flush=True)
+                continue
+            found[kind] = names_here
+        try:
+            built = build_services(named, found)
+        except Exception as e:
+            # Most likely a Pi short of memory. The named services and the two kinds' switches
+            # must still be there, so the catalogue is built again without the lists, which are
+            # then said to be missing everywhere, as they are.
+            say("Could not put the saved lists of adult sites and gambling to use (%s), so they are said to be "
+                "missing and block nothing. Download them again on the Blocked list page."
+                % describe_error(e), flush=True)
+            found = {}
+            built = build_services(named, found)
         S.site_names = found
-        use_services(named)
+        put_services(built)
+
+
+def service_entry_usable(v):
+    """Is this entry of services.json written as the catalogue needs it: a text "id", "name" and
+    "cat", and "domains" a list of text? One that is not is left out of the catalogue (load_lists())
+    rather than stop it being built."""
+    return (isinstance(v, dict) and all(isinstance(v.get(k), str) and v.get(k) for k in ("id", "name", "cat"))
+            and isinstance(v.get("domains"), list) and all(isinstance(d, str) for d in v["domains"]))
 
 
 def site_services():
@@ -4461,33 +4504,45 @@ def named_services():
 
 
 def use_services(named):
-    """Put the service catalogue into S: the `named` services from services.json, then the made-up
-    kinds of site (site_services()), which are always there, and S.dom2svc, built afresh and
-    replaced whole, never changed in place, because every lookup reads it without a lock.
+    """Put the service catalogue into S, built from the `named` services and the lists of kinds of
+    site in S.site_names as they are now: build_services(), then put_services(). Called holding
+    site_lists_lock (remove_site_list(), and the tests), so that the maps always match
+    S.site_names."""
+    put_services(build_services(named, S.site_names))
 
-    The names on each downloaded list of a kind of site (S.site_names) are written first, the last
-    kind in SITE_LISTS first, so that a name on both lists stays with the first kind; then each
-    named service's own addresses, so that a name on a list and also a named service's (Reddit, X,
-    YouTube) keeps that service's switch. A listed name beneath a named service's address
-    ("m.youtube.com" under YouTube's "youtube.com") is left out altogether: decision() takes the
-    nearest name in the map, so it would otherwise be blocked as the kind of site wherever that is
-    switched on, whatever YouTube's own switch says, and could not be allowed (site_kind_of() gives
-    '' beneath a named service). The named service decides everything beneath its own addresses.
-    S.svc_names is set before S.dom2svc, so a lookup never finds a service it has no name for.
 
-    S.site_parents is built from the finished map at the same time: every name a listed name sits
-    beneath, down to the last part ("x.example.net" gives "example.net" and "net"), with the kind
-    of the first listed name beneath it in the map's own order. It is what site_listed_beneath()
-    reads, one dictionary lookup in place of a walk through every name on the lists, which
-    "Blocked in the last 10 minutes" would otherwise do for nearly every advert row, every ten
-    seconds while it is open. It costs some memory (docs/KNOWN_ISSUES.md, issue 120).
+def build_services(named, site_names):
+    """Build the service catalogue from the `named` services from services.json and the lists of
+    kinds of site in `site_names` ("adult" or "gambling" -> its names), and return it, changing
+    nothing in S: the services, then the made-up kinds of site (site_services()), which are always
+    there; their names by id; the map of addresses to services that S.dom2svc is replaced with;
+    S.site_parents; and S.named_parents. Everything is built here first and put in place only by
+    put_services(), so that a build that fails (a Pi short of memory, with a big list) leaves S, and
+    the file saved on disk, exactly as they were: a list that is not in use must never be said to
+    be here (load_lists(), update_site_list()).
 
-    Called holding site_lists_lock (load_lists(), update_site_list(), remove_site_list()), so that
-    the maps always match S.site_names."""
+    The names on each list of a kind of site are written first, the last kind in SITE_LISTS first,
+    so that a name on both lists stays with the first kind; then each named service's own
+    addresses, so that a name on a list and also a named service's (Reddit, X, YouTube) keeps that
+    service's switch. A listed name beneath a named service's address ("m.youtube.com" under
+    YouTube's "youtube.com") is left out altogether: decision() takes the nearest name in the map,
+    so it would otherwise be blocked as the kind of site wherever that is switched on, whatever
+    YouTube's own switch says, and could not be allowed (site_kind_of() gives '' beneath a named
+    service). The named service decides everything beneath its own addresses.
+
+    "site_parents" is built from the finished map: every name a listed name sits beneath, down to
+    the last part ("x.example.net" gives "example.net" and "net"), with the kind of the first listed
+    name beneath it in the map's own order. It is what site_listed_beneath() reads, one dictionary
+    lookup in place of a walk through every name on the lists, which "Blocked in the last 10
+    minutes" would otherwise do for nearly every advert row, every ten seconds while it is open. It
+    costs some memory (docs/KNOWN_ISSUES.md, issue 120). "named_parents" is every name a named
+    service's own address sits beneath ("googleapis.com" for YouTube's "youtube.googleapis.com"),
+    with that service: an Allow there would let the service through wherever it is blocked
+    (unblock())."""
     named_addresses = {d for v in named for d in v["domains"]}
     owners = {}
     for kind in reversed(list(SITE_LISTS)):
-        for name in S.site_names.get(kind, ()):
+        for name in site_names.get(kind, ()):
             if not any(s in named_addresses for s in suffixes(name)):
                 owners[name] = kind
     for v in named:
@@ -4499,11 +4554,26 @@ def use_services(named):
             parts = name.split(".")
             for i in range(1, len(parts)):
                 parents.setdefault(".".join(parts[i:]), svc)
+    above_named = {}
+    for v in named:
+        for d in v["domains"]:
+            for s in suffixes(d)[1:]:
+                above_named.setdefault(s, v["id"])
     services = list(named) + site_services()
-    S.svc_names = {v["id"]: v["name"] for v in services}
-    S.services = services
-    S.dom2svc = owners
-    S.site_parents = parents
+    return {"services": services, "svc_names": {v["id"]: v["name"] for v in services}, "dom2svc": owners,
+            "site_parents": parents, "named_parents": above_named}
+
+
+def put_services(built):
+    """Put a catalogue made by build_services() in place in S, each part replaced whole, never
+    changed in place, because every lookup reads S.dom2svc without a lock. S.svc_names is set
+    before S.dom2svc, so a lookup never finds a service it has no name for. Nothing here can fail
+    part-way: it is only the putting of five things in their places."""
+    S.svc_names = built["svc_names"]
+    S.services = built["services"]
+    S.dom2svc = built["dom2svc"]
+    S.site_parents = built["site_parents"]
+    S.named_parents = built["named_parents"]
 
 
 def read_download(path, what, read, nothing):
@@ -4522,6 +4592,53 @@ def read_name_list(path):
     replaced, not refused (see load_lists)."""
     with open(path, encoding="utf-8", errors="replace") as f:
         return {l.strip() for l in f if l.strip()}
+
+
+def read_site_list(path):
+    """The usable names in a saved list of a kind of site (SITE_LISTS), one to a line, as a frozenset.
+
+    Only names that pass the test every download's names pass (usable_name()) are kept, so a file
+    damaged on disk (a power cut can leave a run of zero bytes) gives none of its damage to the
+    map. The file is saved with a line break after every name (save_site_list()), so whatever
+    follows the last line break is a piece of a name from a file cut short, and is left out too:
+    "b.exam" left from "b.example.org" is a usable name, but not one on the list. (A file saved by
+    an earlier build of this branch has no line break after its last name, which is then left out
+    until the list is downloaded again.) Whether what is left is enough to be the list is decided
+    by load_lists(), against the list's "fewest"."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().split("\n")
+    lines.pop()                    # '' after the last line break of a whole file; a piece of a name otherwise
+    return frozenset(d for d in (l.strip().lower() for l in lines) if usable_name(d))
+
+
+def save_site_list(path, names):
+    """Save the names of a list of a kind of site (SITE_LISTS) to `path`, one to a line with a
+    line break after each (read_site_list() leaves out a last line without one). The file is
+    written beside the old one, flushed to the disk, and only then put in its place, so a power
+    cut part-way leaves the old list whole, or the new one whole, never a part of one; the folder
+    is flushed as well where this computer allows it, so the change of file is kept too. A file
+    left half-written by a failure is removed, and the failure raised."""
+    part = path + ".new"
+    try:
+        with open(part, "w", encoding="utf-8") as f:
+            f.write("".join(n + "\n" for n in sorted(names)))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    try:
+        folder = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except OSError:
+        pass                       # some systems cannot flush a folder; the file itself is flushed
 
 
 def read_makers(path):
@@ -5356,7 +5473,20 @@ def unblock(domain, kinds=False):
     asked here with no device, so it sees only the whole house's rules and would say 'list'.) An
     allow covers every name beneath it, so a name with a listed name beneath it is not allowed
     without `kinds` either (site_listed_beneath()). And never for a name under a named service
-    (site_kind_of() says '' then): an allow beats a service block."""
+    (site_kind_of() says '' then): an allow beats a service block.
+
+    For the same reason, an Allow with `kinds` on a name that a named service's own address sits
+    beneath ("googleapis.com", above YouTube's "youtube.googleapis.com", when a list holds it) is
+    refused: it would let that service through for every device it is blocked for, a child's
+    among them. Nothing at all is changed then, and the refusal is returned, as a sentence to show
+    the owner (one lookup in S.named_parents, built with the map by build_services()). Returns ''
+    when it was done."""
+    if kinds:
+        under = S.named_parents.get(domain)
+        if under:
+            return ("%s's own addresses are beneath %s, so allowing it would let %s through "
+                    "wherever it is blocked. Nothing was changed. To let one site through, allow its own "
+                    "address instead." % (S.svc_names.get(under, under), domain, S.svc_names.get(under, under)))
     with db_lock:
         S.blocked.discard(domain)
         db.execute("DELETE FROM blocked WHERE domain=?", (domain,))
@@ -5372,6 +5502,7 @@ def unblock(domain, kinds=False):
             db.execute("INSERT OR REPLACE INTO allowed VALUES(?,?)", (domain, time.time()))
         db.commit()
         rules_changed()
+    return ""
 
 
 def forget(domain):
@@ -5386,20 +5517,42 @@ def forget(domain):
 
 
 def download_text(url, most=None):
-    """Fetch a list from the internet and return its text. Raises if it cannot be fetched, or if
-    it is longer than `most` bytes (DOWNLOAD_MOST when not given): then no more than that is ever
-    read, and nothing is returned, so a wrong or endless answer can neither fill the Pi's memory
-    nor be saved."""
+    """Fetch a list from the internet and return its text. Raises if it cannot be fetched, if it
+    is longer than `most` bytes (DOWNLOAD_MOST when not given), or if it was cut short; nothing is
+    returned then, so nothing is saved and the list already here is kept.
+
+    It is read in pieces (DOWNLOAD_PIECE) until the answer ends or the cap is passed, so no more
+    than the cap and one piece is ever read, and a small answer never sets aside room for the
+    whole cap. "Cut short" is an answer that stops before the length it said it had: reading a
+    set amount at a time, Python hands back whatever arrived before the connection ended and says
+    nothing (only a read of everything at once raises), so without this check a list cut off by
+    a dropped connection would be saved and used, holding a fraction of its names. An answer sent
+    in pieces of its own ("chunked") that is cut short raises as it is read."""
     most = DOWNLOAD_MOST if most is None else most
     req = urllib.request.Request(url, headers={"User-Agent": "QuietNet"})
     # The same secure-connection settings as the relay link: they add the system's certificate
     # list when Python has none of its own (python.org's Python on a Mac), and still check
     # every certificate.
     with urllib.request.urlopen(req, timeout=45, context=cloud_agent.tls_context()) as r:
-        data = r.read(most + 1)
-    if len(data) > most:
-        raise ValueError("the list was larger than %d MB, far more than expected, so it was not saved"
-                         % (most // (1024 * 1024)))
+        said = (r.headers.get("Content-Length") or "").strip()
+        data = bytearray()
+        while True:
+            try:
+                piece = r.read(DOWNLOAD_PIECE)
+            except (http.client.IncompleteRead, ValueError):    # a piece, or the size of the next, cut off
+                raise ValueError("the download was cut short before the end of the list, so it was not saved; "
+                                 "try again later") from None
+            if not piece:
+                break
+            data += piece
+            if len(data) > most:
+                raise ValueError("the list was larger than %d MB, far more than expected, so it was not saved"
+                                 % (most // (1024 * 1024)))
+        left = getattr(r, "length", None)      # what the answer said it still had to send, if it said
+        chunked = getattr(r, "chunked", False)
+    if left or (said.isdigit() and not chunked and int(said) != len(data)):
+        raise ValueError("the download was cut short (%s of %s bytes arrived), so it was not saved; try again later"
+                         % ("{:,}".format(len(data)), "{:,}".format(int(said)) if said.isdigit() else "more"))
     return data.decode("utf-8", "ignore")
 
 
@@ -5414,9 +5567,17 @@ def names_in_hosts_file(text):
         if line.startswith("0.0.0.0 "):
             parts = line.split()
             d = parts[1].lower() if len(parts) > 1 else ""
-            if VALID_NAME.fullmatch(d) and not d.replace(".", "").isdigit():   # skip the list's own "0.0.0.0 0.0.0.0" line
+            if usable_name(d):         # leaves out the list's own "0.0.0.0 0.0.0.0" line
                 found.add(d)
     return found
+
+
+def usable_name(d):
+    """Is `d` (in small letters) a plain name that a downloaded list may give: letters, digits,
+    '-' and '_' in parts joined by dots (VALID_NAME), and not a bare number such as "0.0.0.0"?
+    The one test for the names of a download (names_in_hosts_file()) and of a saved list of a
+    kind of site read back (read_site_list())."""
+    return bool(VALID_NAME.fullmatch(d)) and not d.replace(".", "").isdigit()
 
 
 def update_community_list():
@@ -5568,38 +5729,52 @@ def update_site_list(kind):
     the log says what happened, never anything per lookup. The list already on this computer, if
     any, is kept whenever the new one is not used: a download larger than SITE_LIST_MOST is
     refused before more than that is read (download_text), and one with fewer usable names than
-    the list's "fewest" is taken to be broken. The file is written beside the old one and then put
-    in its place, so a power cut part-way leaves the old list whole. The names go into S.dom2svc
-    as the made-up service `kind` (use_services()); they never reach is_junk() and are not
-    counted as advert addresses.
+    the list's "fewest" is taken to be broken, and so is one cut short (download_text()). The names
+    go into S.dom2svc as the made-up service `kind` (build_services()); they never reach is_junk()
+    and are not counted as advert addresses.
 
-    Saving the file, the change to S.site_names and the new map (use_services()) are done holding
-    site_lists_lock, so a download of the other list or a removal finishing at the same moment
-    can neither lose this list from memory nor put back a map without its names; the download
-    itself is not, so one slow download never holds up the other."""
+    The new catalogue is built first (build_services()), changing nothing; only once that has
+    worked is the file saved (save_site_list(): written beside the old one, flushed, then put in
+    its place, so a power cut part-way leaves the old list whole) and are S.site_names and the
+    maps replaced (put_services()). So a build that fails (a Pi short of memory) leaves the list
+    already here, if any, in use and on disk, and none said to be here that is not. All of that is
+    done holding site_lists_lock, so a download of the other list or a removal finishing at the
+    same moment can neither lose this list from memory nor put back a map without its names; the
+    download itself is not, so one slow download never holds up the other."""
     spec = SITE_LISTS[kind]
     S.site_state[kind], S.site_error[kind] = "downloading", ""
     try:
-        found = names_in_hosts_file(download_text(spec["url"], SITE_LIST_MOST))
+        found = frozenset(names_in_hosts_file(download_text(spec["url"], SITE_LIST_MOST)))
         if len(found) < spec["fewest"]:
             raise ValueError("the download held only %d usable names, far fewer than a whole list holds, so it "
                              "was taken to be broken" % len(found))
-        part = spec["file"] + ".new"
         with site_lists_lock:
-            with open(part, "w", encoding="utf-8") as f:
-                f.write("\n".join(sorted(found)))
-            os.replace(part, spec["file"])
-            S.site_names = dict(S.site_names, **{kind: frozenset(found)})
-            use_services(named_services())
+            names_now = dict(S.site_names, **{kind: found})
+            built = build_services(named_services(), names_now)    # before anything is changed
+            save_site_list(spec["file"], found)
+            S.site_names = names_now
+            put_services(built)
         rules_changed()            # block decisions may differ even if the list is the same size
         S.site_state[kind] = "idle"
         say("Downloaded the %s list from Steven Black's hosts project: %s names. It blocks only where it is "
             "switched on." % (spec["name"], "{:,}".format(len(found))), flush=True)
     except Exception as e:
-        S.site_state[kind], S.site_error[kind] = "error", str(e)
-        say("The %s list was not downloaded (%s). %s" % (
+        S.site_state[kind], S.site_error[kind] = "error", error_words(e)
+        say("The %s list was not downloaded and put to use (%s). %s" % (
             spec["name"], describe_error(e), "The list already on this computer is still in use."
-            if kind in S.site_names else "There is still no such list on this computer."), flush=True)
+            if S.site_names.get(kind) else "There is still no such list on this computer."), flush=True)
+
+
+def error_words(e):
+    """What went wrong, for the page to show after "nothing was changed:": the error's own words,
+    or, where it has none (a Pi that ran out of memory raises an error with no words at all), a
+    plain sentence; never empty."""
+    said = " ".join(str(e).split())
+    if said:
+        return said
+    if isinstance(e, MemoryError):
+        return "this computer ran out of memory while putting the list to use"
+    return "something went wrong (%s)" % type(e).__name__
 
 
 def remove_site_list(kind):
@@ -5612,14 +5787,17 @@ def remove_site_list(kind):
 
     The change to S.site_names, the new map and the deletion of the files are done holding
     site_lists_lock, as update_site_list() does, so that a download of the other list finishing
-    at the same moment cannot put this list's names back in the map, or lose its own."""
+    at the same moment cannot put this list's names back in the map, or lose its own. The new
+    catalogue is built before anything is changed (build_services()), so a build that fails
+    raises with the list still in use and on disk."""
     with site_lists_lock:
         if S.site_state.get(kind) == "downloading":
             return False
         found = dict(S.site_names)
         found.pop(kind, None)
+        built = build_services(named_services(), found)     # before anything is changed
         S.site_names = found
-        use_services(named_services())
+        put_services(built)
         for path in (SITE_LISTS[kind]["file"], SITE_LISTS[kind]["file"] + ".new"):
             try:
                 os.remove(path)
@@ -5695,14 +5873,26 @@ def kind_that_blocks(domain, who, why, detail):
 
 def scope_words(scope, start=True):
     """Who a kept scope is, in plain words: "The whole house", "The Kids group" (with a small "the"
-    when `start` is false, for inside a sentence), or the device's name (device_label())."""
+    when `start` is false, for inside a sentence), or the device: its name, else the address it
+    has or last had (device_label()), else "A device with no name". A device QuietNet no longer
+    lists (forgotten, or merged into another) is "A device no longer listed (number 999)", and
+    rules an older database keeps under an address are "The device at 192.168.1.5": both words
+    true, where a bare number or address, or "a device with no name", would not be."""
     the = "The " if start else "the "
     if scope == "all":
         return the + "whole house"
     if scope.startswith("group:"):
         return the + "%s group" % S.group_names.get(int(scope[6:]), "deleted")
     who = scope_device(scope)
-    return device_label(who) if who is not None else scope
+    if isinstance(who, int):
+        if who in S.given:
+            return S.given[who]
+        if who not in S.device_kind:
+            return "%s device no longer listed (number %d)" % ("A" if start else "a", who)
+        return (device_addresses(who) + ["%s device with no name" % ("A" if start else "a")])[0]
+    if who is not None:
+        return S.given.get(who) or "%sdevice at %s" % (the, who)
+    return scope
 
 
 def leaning_on(kind):
@@ -11373,7 +11563,9 @@ def api_groups():
     """GET /api/groups: every group with its members and switches, in name order. "devices" is the
     members' device numbers; "members" the address each is listed under now ('' for a member with
     no address of its own now), so its length is the number of members. On an older database not
-    moved to the device tables yet the members are addresses and "devices" is empty."""
+    moved to the device tables yet the members are addresses and "devices" is empty. "missing"
+    names each kind of site blocked for the group whose list is not on this computer ("Adult
+    sites"), which blocks nothing though it is counted in "services"."""
     out = []
     for gid, name in sorted(S.group_names.items(), key=lambda x: x[1].lower()):
         scope = "group:%d" % gid
@@ -11381,7 +11573,11 @@ def api_groups():
         numbers = sorted(who for who in keys if isinstance(who, int))
         members = sorted([(device_addresses(n) + [""])[0] for n in numbers] + [who for who in keys if isinstance(who, str)])
         out.append({"id": gid, "name": name, "off": scope in S.off, "members": members, "devices": numbers,
-                    "services": len(S.svc_blocks.get(scope, ()))})
+                    "services": len(S.svc_blocks.get(scope, ())),
+                    # The kinds of site blocked for the group whose list is not on this computer, by
+                    # name: counted among "services", but blocking nothing (site_list_missing()).
+                    "missing": [S.svc_names.get(v, v) for v in sorted(S.svc_blocks.get(scope, ()))
+                                if site_list_missing(v)]})
     return out
 
 
@@ -11951,7 +12147,9 @@ class Web(BaseHTTPRequestHandler):
                 # "kinds": exactly true, from "Allow" on a row blocked by a list of a kind of site
                 # (adult sites, gambling), or on an advert-list row whose name such a list holds
                 # ("listed" in GET /api/blocked-recent), which asks first: see unblock().
-                unblock(domain, kinds=body.get("kinds") is True)
+                refused = unblock(domain, kinds=body.get("kinds") is True)
+                if refused:
+                    return self.send_json({"error": refused, "domain": domain}, 409)
             else:
                 {"/api/block": block, "/api/forget": forget}[path](domain)
             return self.send_json({"ok": True, "domain": domain})

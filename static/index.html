@@ -1012,9 +1012,11 @@ const oops = e => ask({title:'That didn\'t work', text:e.message, cancel:''});
 // {label, value, cls}. It answers with the chosen button's value, or null for Cancel and Escape.
 // Cancel has the focus and Enter confirms nothing. Every word shown comes from the Pi or from a
 // person (names, hardware addresses, the Pi's own sentences), so every part goes through esc().
+// When it closes, the keyboard goes back to whatever had it before (the Remove, Merge or Separate
+// button), if that is still on the page; otherwise it would be left on the page itself.
 function askPreview({title, intro, blocks, notes, buttons}){
   return new Promise(resolve => {
-    const m = $('modal');
+    const m = $('modal'), had = document.activeElement;
     m.innerHTML = `<div class="card wide" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <h2>${esc(title)}</h2>${intro ? `<p class="muted">${esc(intro)}</p>` : ''}
       ${(blocks || []).map(b => `<h3>${esc(b.head)}</h3>${(b.lines || []).length
@@ -1024,7 +1026,11 @@ function askPreview({title, intro, blocks, notes, buttons}){
       <div class="row"><button class="btn" id="mNo">Cancel</button>
       ${(buttons || []).map((b, i) => `<button class="btn ${esc(b.cls || '')}" data-pick="${esc(i)}">${esc(b.label)}</button>`).join('')}</div></div>`;
     m.hidden = false;
-    const done = v => { m.hidden = true; m.innerHTML = ''; m.onclick = null; resolve(v); };
+    const done = v => {
+      m.hidden = true; m.innerHTML = ''; m.onclick = null;
+      if(had && had !== document.body && document.contains(had) && typeof had.focus === 'function') had.focus();
+      resolve(v);
+    };
     $('mNo').onclick = () => done(null);
     m.onclick = e => { const t = e.target.closest('[data-pick]'); if(t) done(buttons[+t.dataset.pick].value); };
     m.onkeydown = e => { if(e.key === 'Escape') done(null); };
@@ -2434,6 +2440,12 @@ function namingRowFrame(key){
 }
 
 /* ---------- Groups ---------- */
+// On a group's tile: each kind of site blocked for the group whose list is not on this computer
+// (g.missing, the Pi's names for them). It is counted in "services blocked" but blocks nothing, so
+// the tile says so. Escaped; an older Pi sends no g.missing, and nothing is said.
+function groupNotHere(g){
+  return (g.missing || []).map(n => `<span class="badge warn">${esc(n)}: list not here</span>`).join('');
+}
 function viewGroups(){
   const tiles = S.groups.map(g => `
     <button class="tile" data-act="opengroup" data-id="${esc(g.id)}">
@@ -2441,7 +2453,7 @@ function viewGroups(){
       <span class="tile-main"><span class="name">${esc(g.name)}</span>
         <span class="meta">${num(g.members.length)} device${g.members.length === 1 ? '' : 's'}</span></span>
       <span class="tile-figs">${num(g.services)} service${g.services === 1 ? '' : 's'} blocked</span>
-      <span class="tile-badges">${g.off ? '<span class="badge danger">Internet off</span>' : ''}</span>
+      <span class="tile-badges">${g.off ? '<span class="badge danger">Internet off</span>' : ''}${groupNotHere(g)}</span>
       ${ICON.go}
     </button>`).join('');
   return `<div class="row section-head"><div class="grow"><h2>Groups</h2>
@@ -2860,7 +2872,16 @@ function bedtimeNotice(){
     : `<b>${esc(x.name)}</b> is not on now for ${esc(forWhom(x))}.`;
   return `<section class="card bedtime" aria-label="Schedules on now">${on.map(x => `<div class="sched">
     <span class="avatar sm moon" aria-hidden="true">${ICON.moon}</span>
-    <p class="grow">${line(x)}</p>${easeControls(x, 'home')}</div>`).join('')}${easeReach(on)}</section>`;
+    <p class="grow">${line(x)}${bedtimeNotHere(x)}</p>${easeControls(x, 'home')}</div>`).join('')}${easeReach(on)}</section>`;
+}
+// After a schedule in the home page's notice: the kinds of site it blocks whose list is not on this
+// computer (x.missing, the Pi's names for them), of which it blocks nothing. It changes only when a
+// list is downloaded or removed, so the notice is still replaced only when a schedule changes or
+// that happens. Escaped; an older Pi sends no x.missing, and nothing is said.
+function bedtimeNotHere(x){
+  const gone = x.off ? [] : (x.missing || []);
+  return gone.length ? ` <span class="badge warn">List not here</span> ${esc(gone.join(' and '))}: the list is not on this computer
+    yet, so this schedule blocks none of it. Get it on the Blocked list page.` : '';
 }
 // What the line under the buttons says when a press failed: the Pi's own sentence when it refused
 // (api() sets e.status), else that no answer came, which the browser words as "Failed to fetch" or
@@ -4049,7 +4070,9 @@ async function allowBlocked(row){
   try{ done = await api('/api/unblock', kind || listed ? {domain:name, kinds:true} : {domain:name}); }catch(e){ failed = e; }
   row.busy = false;
   if(row.gone || !document.contains(row.el)) return;                 // the same, while it was being sent
-  if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};
+  // A refusal (409) is the Pi's own sentence, which says why and that nothing was changed: pressing
+  // again would be refused again, so it is not offered.
+  if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + (failed.status === 409 ? '' : ' Nothing was changed: press the button to try again.'), bad:true};
   else{
     row.allowed = true; row.allowedAt = S.blockedSeq; row.after = '';
     row.took = String((done && done.domain) || name);

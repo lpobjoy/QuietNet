@@ -5,6 +5,8 @@ touches your real history or rules, and never sends anything to the network.
 """
 import atexit
 import calendar
+import http.client
+import io
 import os
 import shutil
 import socket
@@ -98,6 +100,40 @@ class NotedSockets:
     def addresses(self):
         """The addresses knocked on, in the order they were."""
         return [where[0] for _, where in self.sent]
+
+
+class AnswerOnHand:
+    """Stands in for the connection a web answer arrives on, holding the answer's bytes in memory,
+    so that a real http.client.HTTPResponse can be read from it with nothing sent anywhere. When
+    its bytes run out it gives no more, as a connection the other end has closed does."""
+
+    def __init__(self, raw):
+        """Hold the whole of what the other end sends: the head and as much of the body as arrives."""
+        self.raw = raw
+
+    def makefile(self, *how, **more):
+        """What HTTPResponse reads the answer through."""
+        return io.BytesIO(self.raw)
+
+
+def web_answer(body, said=None, cut=None, chunked=False, piece=4096):
+    """A real http.client.HTTPResponse, its head already read, for a download stand-in: urlopen
+    patched to return it gives download_text() exactly what a real answer would, with no network.
+
+    `body` is the list's bytes. The head says a Content-Length of len(body) (or `said`, when given)
+    unless `chunked`, when the body is sent in the answer's own pieces of `piece` bytes and a
+    closing empty one. `cut` keeps only that many bytes of what follows the head, as a connection
+    dropped part-way does."""
+    if chunked:
+        sent = b"".join(b"%x\r\n%s\r\n" % (len(body[i:i + piece]), body[i:i + piece])
+                        for i in range(0, len(body), piece)) + b"0\r\n\r\n"
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    else:
+        sent = body
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (len(body) if said is None else said)
+    answer = http.client.HTTPResponse(AnswerOnHand(head + (sent if cut is None else sent[:cut])))
+    answer.begin()
+    return answer
 
 
 def at(day, hhmm):
@@ -859,8 +895,7 @@ class AdvertCount(Base):
         self.addCleanup(setattr, server.S, "junk_community", server.S.junk_community)
         before = server.api_status()["junk_count"]
         lines = "\n".join("0.0.0.0 new%d.example.net" % i for i in range(1500)).encode()
-        reply = mock.MagicMock()
-        reply.__enter__.return_value.read.return_value = lines
+        reply = web_answer(lines)
         path = os.path.join(server.DATA, "test-community.txt")
         self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
         with mock.patch.object(server.urllib.request, "urlopen", return_value=reply), \

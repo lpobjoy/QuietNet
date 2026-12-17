@@ -19,10 +19,11 @@ import queue
 import sys
 import threading
 import time
+import tracemalloc
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, query, server  # noqa: E402
+from test_quietnet import ADULT, KID, Base, fake_answer, in_force_now, is_blocked, query, server, web_answer  # noqa: E402
 from test_dashboard_api import Api  # noqa: E402
 from test_full_log import WithALog, texts  # noqa: E402
 
@@ -123,9 +124,8 @@ class SiteLists(Base):
         when not given) or raises `error`. Returns the stand-in, to see what was asked."""
         if text is None:
             text = a_hosts_list([LISTED, ONLY_WWW, NAMED]) if kind == "adult" else a_hosts_list([BET], 200, "gambling")
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = text.encode()
-        with mock.patch.object(server.urllib.request, "urlopen", side_effect=error, return_value=page) as opened:
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=error,
+                               return_value=web_answer(text.encode())) as opened:
             server.update_site_list(kind)
         return opened
 
@@ -439,12 +439,13 @@ class Downloads(SiteLists):
             self.download(text="0.0.0.0 x.example.net\n" * 100000)
         self.assertIn("larger than 2 MB", server.S.site_error["adult"])
 
-    def test_no_more_than_the_cap_and_one_byte_is_read(self):
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = a_hosts_list([LISTED]).encode()
-        with mock.patch.object(server.urllib.request, "urlopen", return_value=page):
+    def test_no_more_than_the_cap_and_one_piece_is_read(self):
+        answer = web_answer(b"0.0.0.0 x.example.net\n" * 20000)
+        with mock.patch.object(server, "SITE_LIST_MOST", 100000), \
+                mock.patch.object(server.urllib.request, "urlopen", return_value=answer):
             server.update_site_list("adult")
-        page.__enter__.return_value.read.assert_called_once_with(server.SITE_LIST_MOST + 1)
+        self.assertLessEqual(len(b"0.0.0.0 x.example.net\n" * 20000) - answer.length,
+                             100000 + server.DOWNLOAD_PIECE)
 
     def test_the_cap_on_these_lists_is_16_mb(self):
         self.assertEqual(server.SITE_LIST_MOST, 16 * 1024 * 1024)
@@ -478,9 +479,8 @@ class Downloads(SiteLists):
                           "error": "", "used_by": []})
 
     def test_a_list_that_cannot_be_read_at_start_up_is_said_to_be_missing(self):
-        with open(server.SITE_LISTS["adult"]["file"], "w") as f:
-            f.write("x.example.net\n")
-        with mock.patch.object(server, "read_name_list", side_effect=OSError("cannot read")):
+        self.download()
+        with mock.patch.object(server, "read_site_list", side_effect=OSError("cannot read")):
             server.load_lists()
         self.assertTrue(server.site_list_missing("adult"))
 
@@ -499,8 +499,7 @@ class TheOtherDownloadsCapped(Base):
 
     def test_a_community_list_larger_than_the_cap_is_refused_and_the_old_one_kept(self):
         server.S.junk_community = {"kept.example.net"}
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = a_hosts_list([], filler=1200).encode()
+        page = web_answer(a_hosts_list([], filler=1200).encode())
         with mock.patch.object(server.urllib.request, "urlopen", return_value=page), \
                 mock.patch.object(server, "DOWNLOAD_MOST", 1000):
             server.update_community_list()
@@ -509,12 +508,11 @@ class TheOtherDownloadsCapped(Base):
     def test_the_cap_on_the_other_downloads_is_32_mb(self):
         self.assertEqual(server.DOWNLOAD_MOST, 32 * 1024 * 1024)
 
-    def test_a_download_with_no_cap_named_reads_no_more_than_the_other_downloads_cap(self):
-        page = mock.MagicMock()
-        page.__enter__.return_value.read.return_value = b"text"
-        with mock.patch.object(server.urllib.request, "urlopen", return_value=page):
-            server.download_text("https://example.com/list.txt")
-        page.__enter__.return_value.read.assert_called_once_with(server.DOWNLOAD_MOST + 1)
+    def test_a_download_with_no_cap_named_is_held_to_the_other_downloads_cap(self):
+        with mock.patch.object(server, "DOWNLOAD_MOST", 1000), \
+                mock.patch.object(server.urllib.request, "urlopen", return_value=web_answer(b"x" * 1001)):
+            with self.assertRaisesRegex(ValueError, "larger than"):
+                server.download_text("https://example.com/list.txt")
 
 
 class Removing(SiteLists):
@@ -1119,3 +1117,397 @@ class TheEnforcer(SiteLists):
         server.record_resolved(ORDINARY, self.answer(ORDINARY, "198.51.100.9"))
         server.enforcement_plan()
         self.assertEqual(server.S.shared_left[KID], {"count": 1, "names": ["Adult sites"]})
+
+
+class CutShort(SiteLists):
+    """A download is read as a real web answer is (web_answer(): a real HTTPResponse over a stand-in
+    connection, so nothing reaches the network), and one that ends before the length it said it
+    had is refused and nothing saved. Reading a set amount at a time, Python hands back whatever
+    arrived and says nothing, so only download_text()'s own check stops a list cut short by a
+    dropped connection from replacing a whole one."""
+
+    def fetch(self, kind="adult", **answer):
+        """Run the download of one list against a web answer shaped by `answer` (see web_answer()):
+        for the adult list, LISTED, ONLY_WWW and NAMED after 3,000 made-up names, so that a cut at
+        CUT still leaves more names than its "fewest"; for gambling, the usual made-up list."""
+        text = self.whole() if kind == "adult" else a_hosts_list([BET], 200, "gambling")
+        with mock.patch.object(server.urllib.request, "urlopen", return_value=web_answer(text.encode(), **answer)):
+            server.update_site_list(kind)
+
+    CUT = 80000            # bytes of the adult list that arrive: about 1,900 names, nearly twice its "fewest"
+
+    def whole(self):
+        """The whole of the adult list the answer carries, as text."""
+        return a_hosts_list([LISTED, ONLY_WWW, NAMED], filler=3000)
+
+    def test_a_cut_keeps_more_names_than_the_lists_fewest(self):
+        self.assertGreater(len(server.names_in_hosts_file(self.whole()[:self.CUT])), server.SITE_LISTS["adult"]["fewest"])
+
+    def test_a_list_cut_short_is_refused(self):
+        self.fetch(cut=self.CUT)
+        self.assertEqual(server.S.site_state["adult"], "error")
+
+    def test_a_list_cut_short_saves_nothing(self):
+        self.fetch(cut=self.CUT)
+        self.assertFalse(os.path.exists(server.SITE_LISTS["adult"]["file"]))
+
+    def test_a_list_cut_short_keeps_the_list_already_here(self):
+        self.fetch()
+        self.fetch(cut=self.CUT)
+        self.assertEqual(len(server.S.site_names["adult"]), 3003)
+
+    def test_a_list_cut_short_keeps_the_saved_file_already_here(self):
+        self.fetch()
+        self.fetch(cut=self.CUT)
+        self.assertEqual(len(server.read_site_list(server.SITE_LISTS["adult"]["file"])), 3003)
+
+    def test_a_list_cut_short_says_so(self):
+        self.fetch(cut=self.CUT)
+        self.assertIn("the download was cut short", server.S.site_error["adult"])
+
+    def test_a_list_cut_short_with_more_names_than_the_fewest_is_still_refused(self):
+        self.fetch("gambling", cut=len(a_hosts_list([BET], 200, "gambling")) - 3)
+        self.assertEqual((server.S.site_state["gambling"], server.site_list_missing("gambling")), ("error", True))
+
+    def test_a_whole_answer_is_accepted(self):
+        self.fetch()
+        self.assertEqual((server.S.site_state["adult"], len(server.S.site_names["adult"])), ("idle", 3003))
+
+    def test_an_answer_saying_it_is_longer_than_it_is_is_refused(self):
+        self.fetch(said=len(self.whole()) + 1)
+        self.assertEqual(server.S.site_state["adult"], "error")
+
+    def test_an_answer_over_the_cap_is_refused(self):
+        with mock.patch.object(server, "SITE_LIST_MOST", 10000):
+            self.fetch()
+        self.assertEqual((server.S.site_state["adult"], server.site_list_missing("adult")), ("error", True))
+
+    def test_a_whole_answer_in_pieces_of_its_own_is_accepted(self):
+        self.fetch(chunked=True)
+        self.assertEqual((server.S.site_state["adult"], len(server.S.site_names["adult"])), ("idle", 3003))
+
+    def test_an_answer_in_pieces_cut_short_in_a_piece_is_refused(self):
+        self.fetch(chunked=True, cut=self.CUT)
+        self.assertEqual((server.S.site_state["adult"], server.site_list_missing("adult")), ("error", True))
+
+    def test_an_answer_in_pieces_cut_short_between_pieces_is_refused(self):
+        whole = len(self.whole())
+        piece = whole // 2 + 1
+        framing = len("%x\r\n\r\n" % piece) + len("%x\r\n\r\n" % (whole - piece))
+        self.fetch(chunked=True, piece=piece, cut=whole + framing)        # both pieces, not the closing one
+        self.assertEqual((server.S.site_state["adult"], server.site_list_missing("adult")), ("error", True))
+
+    def test_an_answer_in_pieces_cut_short_says_so(self):
+        self.fetch(chunked=True, cut=self.CUT)
+        self.assertIn("the download was cut short", server.S.site_error["adult"])
+
+    def test_a_small_answer_in_pieces_is_read_without_room_for_the_whole_cap(self):
+        if tracemalloc.is_tracing():
+            self.skipTest("memory is already being traced by whoever runs the tests")
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        self.fetch(chunked=True)
+        self.assertLess(tracemalloc.get_traced_memory()[1], server.SITE_LIST_MOST // 4)
+
+
+class TheCommunityListCutShort(Base):
+    """The community advert list is read by the same download_text(), so a list cut short is
+    refused there too, keeping the one already here."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(server.count_junk)
+        self.addCleanup(setattr, server.S, "junk_community", server.S.junk_community)
+        self.addCleanup(setattr, server.S, "list_state", "idle")
+        self.addCleanup(setattr, server.S, "list_error", "")
+        self.addCleanup(remove_if_there, server.COMMUNITY_FILE)
+        server.S.junk_community = {"kept.example.net"}
+
+    def fetch(self, **answer):
+        """Run the community list's download against a web answer of a made-up list of 5,000 names,
+        of which 80,000 bytes (about 1,900 names, more than the 1,000 the list must hold) arrive when cut."""
+        text = a_hosts_list([], filler=5000).encode()
+        with mock.patch.object(server.urllib.request, "urlopen", return_value=web_answer(text, **answer)):
+            server.update_community_list()
+
+    def test_a_community_list_cut_short_is_refused_and_the_old_one_kept(self):
+        self.fetch(cut=80000)
+        self.assertEqual((server.S.list_state, server.S.junk_community), ("error", {"kept.example.net"}))
+
+    def test_a_community_list_cut_short_saves_nothing(self):
+        self.fetch(cut=80000)
+        self.assertFalse(os.path.exists(server.COMMUNITY_FILE))
+
+    def test_a_whole_community_list_is_accepted(self):
+        self.fetch()
+        self.assertEqual((server.S.list_state, len(server.S.junk_community)), ("idle", 5000))
+
+
+class SavedListsReadBack(SiteLists):
+    """A saved list is read back at a start only as far as it is whole: names that a download
+    would not give are left out, so is a piece of a name at the end of a file cut short, and a
+    file with fewer names than its list's "fewest" is said to be missing, as it is."""
+
+    def write_saved(self, data):
+        """Put `data` (bytes) where the adult list is saved, and read the lists as a start does."""
+        with open(server.SITE_LISTS["adult"]["file"], "wb") as f:
+            f.write(data)
+        server.load_lists()
+
+    def test_a_saved_list_of_zero_bytes_is_said_to_be_missing(self):
+        self.write_saved(b"\0" * 4096)
+        told = server.api_status()["site_lists"]["adult"]
+        self.assertEqual((told["installed"], told["count"], server.site_list_missing("adult")), (False, 0, True))
+
+    def test_a_saved_list_of_zero_bytes_is_said_in_the_log(self):
+        with mock.patch.object(server, "say") as said:
+            self.write_saved(b"\0" * 4096)
+        self.assertIn("The saved Adult sites list was damaged or cut short", " ".join(str(c[0][0]) for c in said.call_args_list))
+
+    def test_a_saved_list_with_fewer_names_than_its_fewest_is_said_to_be_missing(self):
+        self.write_saved("".join("site%d.example.net\n" % i for i in range(999)).encode())
+        self.assertTrue(server.site_list_missing("adult"))
+
+    def test_a_saved_list_with_enough_names_is_in_use(self):
+        self.write_saved("".join("site%d.example.net\n" % i for i in range(1000)).encode())
+        self.assertEqual(len(server.S.site_names["adult"]), 1000)
+
+    def test_a_saved_list_keeps_only_names_a_download_would_give(self):
+        self.write_saved(("".join("site%d.example.net\n" % i for i in range(1000)) + "Bad_Host!\n0.0.0.0\n\0\0\n").encode())
+        self.assertEqual(len(server.S.site_names["adult"]), 1000)
+
+    def test_a_saved_list_cut_short_keeps_no_piece_of_its_last_name(self):
+        self.download()
+        path = server.SITE_LISTS["adult"]["file"]
+        with open(path, "rb") as f:
+            whole = f.read()
+        self.write_saved(whole[:-3])                         # "youtube.com\n" cut to "youtube.c"
+        self.assertEqual(("youtube.c" in server.S.site_names["adult"], len(server.S.site_names["adult"])), (False, 1002))
+
+    def test_a_saved_list_has_a_line_break_after_every_name(self):
+        self.download()
+        with open(server.SITE_LISTS["adult"]["file"], "rb") as f:
+            self.assertTrue(f.read().endswith(b"youtube.com\n"))
+
+    def test_a_saved_list_is_flushed_to_the_disk_before_it_is_put_in_place(self):
+        done, real_fsync, real_replace = [], os.fsync, os.replace
+        with mock.patch.object(server.os, "fsync", lambda fd: done.append("flushed") or real_fsync(fd)), \
+                mock.patch.object(server.os, "replace", lambda a, b: done.append("put in place") or real_replace(a, b)):
+            self.download()
+        self.assertEqual(done[:2], ["flushed", "put in place"])
+
+    def test_a_list_that_cannot_be_saved_leaves_no_half_written_file(self):
+        with mock.patch.object(server.os, "fsync", side_effect=OSError("disk full")):
+            self.download()
+        self.assertFalse(os.path.exists(server.SITE_LISTS["adult"]["file"] + ".new"))
+
+    def test_a_list_that_cannot_be_saved_is_not_said_to_be_here(self):
+        with mock.patch.object(server.os, "fsync", side_effect=OSError("disk full")):
+            self.download()
+        self.assertEqual((server.S.site_state["adult"], server.site_list_missing("adult")), ("error", True))
+
+
+class AFailedBuild(SiteLists):
+    """Building the map from a list can fail (a Pi short of memory). Nothing is then changed: the
+    list already here stays in use and on disk, none is said to be here that is not, the error
+    says what happened, and a start still has both kinds of site and every named service."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server.S, "services", server.S.services)      # before the catalogue is built again
+
+    def failing(self):
+        """A stand-in for build_services() that runs out of memory whenever it is given a list,
+        and builds as usual with none."""
+        real = server.build_services
+
+        def build(named, site_names):
+            """Fail with any list; build as usual with none."""
+            if any(site_names.values()):
+                raise MemoryError()
+            return real(named, site_names)
+        return mock.patch.object(server, "build_services", build)
+
+    def test_a_download_whose_map_cannot_be_built_saves_nothing(self):
+        with self.failing():
+            self.download()
+        self.assertFalse(os.path.exists(server.SITE_LISTS["adult"]["file"]))
+
+    def test_a_download_whose_map_cannot_be_built_is_not_said_to_be_here(self):
+        with self.failing():
+            self.download()
+        told = server.api_status()["site_lists"]["adult"]
+        self.assertEqual((told["installed"], told["state"], server.site_list_missing("adult")), (False, "error", True))
+
+    def test_a_download_whose_map_cannot_be_built_says_what_happened(self):
+        with self.failing():
+            self.download()
+        self.assertEqual(server.S.site_error["adult"], "this computer ran out of memory while putting the list to use")
+
+    def test_a_download_whose_map_cannot_be_built_says_in_the_log_that_there_is_still_no_list(self):
+        with self.failing(), mock.patch.object(server, "say") as said:
+            self.download()
+        self.assertIn("There is still no such list on this computer.", said.call_args[0][0])
+
+    def test_a_download_whose_map_cannot_be_built_keeps_the_list_already_here_in_use(self):
+        server.set_service_block(self.kid_scope(), "adult", True)
+        self.download()
+        with self.failing():
+            self.download(text=a_hosts_list([ORDINARY]))
+        self.assertEqual((is_blocked(LISTED, KID), is_blocked(ORDINARY, KID)), (True, False))
+
+    def test_a_download_whose_map_cannot_be_built_keeps_the_saved_file_already_here(self):
+        self.download()
+        with self.failing():
+            self.download(text=a_hosts_list([ORDINARY]))
+        self.assertNotIn(ORDINARY.lower(), server.read_site_list(server.SITE_LISTS["adult"]["file"]))
+
+    def test_a_start_whose_map_cannot_be_built_still_has_both_kinds_of_site(self):
+        self.download()
+        server.S.svc_names, server.S.services = {}, []
+        with self.failing():
+            server.load_lists()
+        self.assertEqual((server.S.svc_names.get("adult"), server.S.svc_names.get("gambling")), ("Adult sites", "Gambling"))
+
+    def test_a_start_whose_map_cannot_be_built_still_has_the_named_services(self):
+        self.download()
+        server.S.svc_names, server.S.services = {}, []
+        with self.failing():
+            server.load_lists()
+        self.assertEqual(server.S.dom2svc.get("youtube.com"), "youtube")
+
+    def test_a_start_whose_map_cannot_be_built_says_the_lists_are_missing(self):
+        self.download()
+        with self.failing():
+            server.load_lists()
+        self.assertTrue(server.site_list_missing("adult"))
+
+    def test_a_removal_whose_map_cannot_be_built_changes_nothing(self):
+        self.download()
+        self.download("gambling")
+        with self.failing(), self.assertRaises(MemoryError):
+            server.remove_site_list("adult")
+        self.assertEqual((server.site_list_missing("adult"), os.path.exists(server.SITE_LISTS["adult"]["file"])),
+                         (False, True))
+
+
+class ServicesWrittenWrongly(SiteLists):
+    """An entry of services.json written wrongly is left out, and never stops the catalogue being
+    built: the two kinds of site and the other named services are always there."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server.S, "services", server.S.services)      # before the catalogue is built again
+        with open(os.path.join(server.HERE, "services.json"), encoding="utf-8") as f:
+            self.real = json.load(f)
+
+    def start_with(self, *wrong):
+        """Read the lists as a start does, with the entries `wrong` added to services.json."""
+        server.S.svc_names, server.S.services = {}, []
+        with mock.patch.object(server.json, "load", return_value=self.real + list(wrong)):
+            server.load_lists()
+
+    def test_an_entry_with_no_addresses_leaves_both_kinds_of_site_in_the_catalogue(self):
+        self.start_with({"id": "broken", "name": "Broken", "cat": "Games"})
+        self.assertEqual((server.S.svc_names.get("adult"), server.S.svc_names.get("gambling")), ("Adult sites", "Gambling"))
+
+    def test_an_entry_with_no_name_leaves_both_kinds_of_site_in_the_catalogue(self):
+        self.start_with({"id": "broken", "cat": "Games", "domains": ["broken.example.net"]})
+        self.assertEqual((server.S.svc_names.get("adult"), server.S.svc_names.get("gambling")), ("Adult sites", "Gambling"))
+
+    def test_an_entry_written_wrongly_leaves_the_other_named_services_in_the_catalogue(self):
+        self.start_with({"id": "broken", "name": "Broken", "cat": "Games"})
+        self.assertEqual(len(server.named_services()), len(self.real))
+
+    def test_an_entry_written_wrongly_is_left_out(self):
+        self.start_with({"id": "broken", "name": "Broken", "cat": "Games", "domains": "broken.example.net"})
+        self.assertNotIn("broken", server.S.svc_names)
+
+    def test_an_entry_written_wrongly_is_said_in_the_log(self):
+        with mock.patch.object(server, "say") as said:
+            self.start_with({"id": "broken", "name": "Broken", "cat": "Games"})
+        self.assertIn("1 entry in the list of services that can be blocked could not be read and is left out",
+                      " ".join(str(c[0][0]) for c in said.call_args_list))
+
+
+class AllowAboveANamedService(SiteLists):
+    """Allow on a listed name that a named service's own address sits beneath ("googleapis.com",
+    above YouTube's "youtube.googleapis.com") is refused: it would let that service through for
+    a child it is blocked for."""
+
+    def setUp(self):
+        super().setUp()
+        self.download(text=a_hosts_list(["googleapis.com"]))
+
+    def test_allow_on_a_listed_name_above_a_named_services_address_adds_no_allow(self):
+        server.unblock("googleapis.com", kinds=True)
+        self.assertNotIn("googleapis.com", server.S.allowed)
+
+    def test_allow_on_a_listed_name_above_a_named_services_address_keeps_that_service_blocked(self):
+        server.set_service_block(self.kid_scope(), "youtube", True)
+        server.unblock("googleapis.com", kinds=True)
+        self.assertTrue(is_blocked("youtube.googleapis.com", KID))
+
+    def test_the_refusal_names_the_service_and_says_nothing_was_changed(self):
+        said = server.unblock("googleapis.com", kinds=True)
+        self.assertIn("YouTube's own addresses are beneath googleapis.com", said)
+        self.assertIn("Nothing was changed.", said)
+
+    def test_the_refusal_leaves_a_block_of_the_owners_own_in_place(self):
+        server.block("googleapis.com")
+        server.unblock("googleapis.com", kinds=True)
+        self.assertIn("googleapis.com", server.S.blocked)
+
+    def test_allow_on_a_listed_name_with_no_named_service_beneath_it_is_still_done(self):
+        self.assertEqual(server.unblock(LISTED, kinds=True), "")
+
+    def test_a_name_above_a_named_services_address_is_known_without_walking_the_map(self):
+        self.assertEqual(server.S.named_parents.get("googleapis.com"), "youtube")
+
+
+class TheRefusalThroughTheCall(SiteLists, Api):
+    """POST /api/unblock answers an Allow it refuses with 409 and the reason."""
+
+    def test_a_refused_allow_is_answered_with_409_and_the_reason(self):
+        self.download(text=a_hosts_list(["googleapis.com"]))
+        status, out = self.post("/api/unblock", {"domain": "googleapis.com", "kinds": True})
+        self.assertEqual((status, out["error"][:41]), (409, "YouTube's own addresses are beneath googl"))
+
+
+class WhomARuleIsFor(SiteLists):
+    """The words for whom a block or a schedule is for are true when the device has gone, or the
+    rule is kept under an address by an older database."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server.S, "svc_blocks", server.S.svc_blocks)
+
+    def test_a_block_for_a_device_no_longer_listed_is_named_by_its_number(self):
+        server.S.svc_blocks = dict(server.S.svc_blocks, **{"dev:999": {"adult"}})
+        self.assertEqual(server.leaning_on("adult"), ["A device no longer listed (number 999)"])
+
+    def test_a_block_kept_under_an_address_is_named_as_the_device_at_that_address(self):
+        server.S.svc_blocks = dict(server.S.svc_blocks, **{"device:192.168.1.77": {"adult"}})
+        self.assertEqual(server.leaning_on("adult"), ["The device at 192.168.1.77"])
+
+    def test_a_schedule_for_a_device_no_longer_listed_names_it_in_small_letters(self):
+        self.assertEqual(server.scope_words("dev:999", start=False), "a device no longer listed (number 999)")
+
+    def test_a_listed_device_with_no_name_and_no_address_is_said_to_have_no_name(self):
+        with mock.patch.object(server, "device_addresses", return_value=[]):
+            self.assertEqual(server.scope_words(self.kid_scope()), "A device with no name")
+
+
+class GroupsWithAListMissing(SiteLists):
+    """GET /api/groups names each kind of site blocked for a group whose list is not here."""
+
+    def test_a_group_names_a_kind_blocked_for_it_whose_list_is_missing(self):
+        self.make_group()
+        server.set_service_block("group:7", "adult", True)
+        self.assertEqual(server.api_groups()[0]["missing"], ["Adult sites"])
+
+    def test_a_group_names_nothing_missing_once_the_list_is_here(self):
+        self.make_group()
+        server.set_service_block("group:7", "adult", True)
+        self.download()
+        self.assertEqual(server.api_groups()[0]["missing"], [])

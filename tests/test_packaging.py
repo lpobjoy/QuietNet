@@ -767,6 +767,39 @@ class DashboardSiteLists(unittest.TestCase):
     def test_the_allowed_list_says_it_holds_sites_allowed_past_these_lists(self):
         self.assertIn("or allowed though the adult sites or gambling list has them.", self.part("viewRules"))
 
+    def test_an_allow_the_pi_refuses_does_not_offer_to_try_again(self):
+        self.assertIn("row.note = {text:'Not allowed. ' + whyNotSaved(failed) + (failed.status === 409 ? '' : "
+                      "' Nothing was changed: press the button to try again.'), bad:true};", self.part("allowBlocked"))
+
+    # ----- where a kind of site is counted or named with its list missing
+
+    def test_a_group_tile_names_each_kind_whose_list_is_missing(self):
+        self.assertIn("return (g.missing || []).map(n => `<span class=\"badge warn\">${esc(n)}: list not here</span>`).join('');",
+                      self.part("groupNotHere"))
+
+    def test_the_group_tiles_carry_that_word(self):
+        self.assertIn("'<span class=\"badge danger\">Internet off</span>' : ''}${groupNotHere(g)}</span>", self.part("viewGroups"))
+
+    def test_the_home_pages_schedule_notice_names_each_kind_whose_list_is_missing(self):
+        words = self.part("bedtimeNotHere")
+        self.assertIn("const gone = x.off ? [] : (x.missing || []);", words)
+        self.assertIn("${esc(gone.join(' and '))}: the list is not on this computer\n    yet, so this schedule blocks none of it.",
+                      words)
+
+    def test_the_home_pages_schedule_notice_carries_that_word(self):
+        self.assertIn('<p class="grow">${line(x)}${bedtimeNotHere(x)}</p>', self.part("bedtimeNotice"))
+
+    # ----- the keyboard after the Remove question
+
+    def test_the_preview_question_notes_what_had_the_keyboard_when_it_opened(self):
+        self.assertIn("const m = $('modal'), had = document.activeElement;", self.part("askPreview"))
+
+    def test_the_preview_question_hands_the_keyboard_back_when_it_closes_if_that_is_still_on_the_page(self):
+        box = self.part("askPreview")
+        self.assertIn("if(had && had !== document.body && document.contains(had) && typeof had.focus === 'function') had.focus();",
+                      box)
+        self.assertLess(box.index("had.focus();"), box.index("resolve(v);"))
+
 
 class DashboardWhatADeviceIs(unittest.TestCase):
     """What a device probably is, shown under a device nobody has named. Reads the page's script only."""
@@ -4723,7 +4756,8 @@ class DashboardBlockedJustNow(unittest.TestCase):
 
     def test_a_failure_to_allow_is_said_on_the_row_and_the_button_stays(self):
         allow = self.part("allowBlocked")
-        self.assertIn("if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};", allow)
+        self.assertIn("if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + (failed.status === 409 ? '' : "
+                      "' Nothing was changed: press the button to try again.'), bad:true};", allow)
         self.assertIn("(failed ? row.allow : row.said).focus();", allow)
         row = self.part("drawBlockedRow")
         self.assertIn(": row.note ? row.note.text : '';", row)
