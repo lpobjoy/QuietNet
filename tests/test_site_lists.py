@@ -1296,6 +1296,15 @@ class SavedListsReadBack(SiteLists):
             self.download()
         self.assertEqual(done[:2], ["flushed", "put in place"])
 
+    def test_a_saved_list_is_whole_on_the_disk_when_it_is_flushed(self):
+        # A list of three names, small enough to sit in Python's own buffer on every Python: had
+        # nothing handed it to the file before os.fsync(), the file would still be empty then.
+        sizes, real_fsync = [], os.fsync
+        with mock.patch.dict(server.SITE_LISTS["adult"], {"fewest": 3}), \
+                mock.patch.object(server.os, "fsync", lambda fd: sizes.append(os.fstat(fd).st_size) or real_fsync(fd)):
+            self.download(text=a_hosts_list([LISTED, ONLY_WWW, NAMED], filler=0))
+        self.assertEqual(sizes[0], os.path.getsize(server.SITE_LISTS["adult"]["file"]))
+
     def test_a_list_that_cannot_be_saved_leaves_no_half_written_file(self):
         with mock.patch.object(server.os, "fsync", side_effect=OSError("disk full")):
             self.download()
