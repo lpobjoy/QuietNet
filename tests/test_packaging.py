@@ -2155,22 +2155,33 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
         self.assertNotIn("QuietNet can't see or block anything it does.", self.page)
 
     def test_the_notice_for_no_record_says_the_record_may_be_gone_or_never_made(self):
-        self.assertIn("If its history was forgotten, or it only asks for names on your home network, this changes when "
-                      "it next asks for anything else.", self.part("noRecordReasons"))
+        self.assertIn("return 'If its history was forgotten, or it only asks for names on your home network, this changes "
+                      "when it next asks for anything else.';", self.part("recordMayBeGone"))
+        self.assertTrue(self.part("noRecordReasons").rstrip().endswith("${recordMayBeGone()}`;\n}"))
 
     def test_the_notice_for_no_record_says_the_device_may_not_be_set_up_yet(self):
         self.assertIn("It may not be set up to use QuietNet yet, or it may have", self.part("noRecordReasons"))
 
     def test_the_reasons_a_notice_gives_are_fixed_words_with_no_value_in_them(self):
-        for name in ("idleReasons", "noRecordReasons"):
-            self.assertNotIn("${", self.part(name), name)
+        # The one thing put into them is the page's own fixed sentence about a record that is gone.
+        for name in ("idleReasons", "noRecordReasons", "recordMayBeGone"):
+            self.assertNotIn("${", self.part(name).replace("${recordMayBeGone()}", ""), name)
 
     def test_the_notice_for_a_device_that_is_not_here_says_when_it_was_seen_and_when_it_asked(self):
         notice = self.part("coverageNotice")
         self.assertIn("<b>This device is not on your network now</b>${seen ? ' (last seen ' + seen + ')' : ''}.", notice)
         self.assertIn("${d.last ? 'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.' : "
-                      "'QuietNet has no record of it asking anything, so nothing can be seen or blocked for it.'}", notice)
+                      "'QuietNet has no record of it asking anything. ' + recordMayBeGone()}", notice)
         self.assertIn("A phone or laptop that is asleep can read as not here until it wakes.", notice)
+
+    def test_no_notice_from_a_pi_that_sends_its_word_says_nothing_can_be_seen_or_blocked(self):
+        # "No record" is all that is known of a device with nothing in the history, at home or
+        # away: its history may have been forgotten. Only the notice kept for an older Pi, which
+        # sends no word, still reads as it always did.
+        notice = self.part("coverageNotice")
+        self.assertEqual(notice.count("nothing can be seen or blocked"), 1)
+        self.assertIn("<b>This device isn't using QuietNet yet</b>, so nothing can be seen or blocked for it.", notice)
+        self.assertLess(notice.index("if(coverageOf(d)) return"), notice.index("nothing can be seen or blocked"))
 
     def test_a_device_that_is_not_here_is_told_about_not_warned_about(self):
         self.assertIn('if(notHereNow(d)) return `<div class="notice info">', self.part("coverageNotice"))

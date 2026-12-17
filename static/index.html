@@ -1288,25 +1288,34 @@ function idleReasons(){
     Or it may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.
     If it is using one of those, QuietNet can't see or block what it does.`;
 }
+// Why "no record" is not "never asked": the record may be gone, or may never have been made. The
+// one sentence that every notice for a device with nothing on record carries, whether the
+// device is on the network or not. Fixed words, no values.
+function recordMayBeGone(){
+  return 'If its history was forgotten, or it only asks for names on your home network, this changes when it next asks for anything else.';
+}
 // The same for a device on the network with no lookup on record: it may never have been set up,
 // or be going round QuietNet; and "no record" can also mean only that the record is gone or was
-// never made, which the last sentence says. Fixed words, no values.
+// never made, which the last sentence says (recordMayBeGone). Fixed words, no values.
 function noRecordReasons(){
   return ` It may not be set up to use QuietNet yet, or it may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.
     If one of those is so, QuietNet can't see or block what it does.
-    If its history was forgotten, or it only asks for names on your home network, this changes when it next asks for anything else.`;
+    ${recordMayBeGone()}`;
 }
 // The notice on a device's own page when it is not asking QuietNet, or '' when it is. It says
 // which kind of silent the device is, when it was last seen and when it last asked, and keeps
 // the way to "Set up a device". From an older Pi it is the notice the page always had. A device
 // that has asked before is told about, not warned about: nothing is known to be wrong with it.
 // One with nothing on record keeps the warning: as far as QuietNet can tell nothing it does has
-// ever reached that device, and that is the state the set-up page exists to put right.
+// ever reached that device, and that is the state the set-up page exists to put right. A device
+// that is not here and has nothing on record is told the same and no more: "no record" is all
+// that is known, so its notice does not go on to say that nothing can be seen or blocked for it
+// (a phone asleep after its history was forgotten is seen and judged at its next lookup).
 function coverageNotice(d){
   const setUp = ' <button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button>';
   const seen = Number(d.seen) > 0 ? esc(longAgo(d.seen)) : '';
   if(notHereNow(d)) return `<div class="notice info"><b>This device is not on your network now</b>${seen ? ' (last seen ' + seen + ')' : ''}.
-    ${d.last ? 'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.' : 'QuietNet has no record of it asking anything, so nothing can be seen or blocked for it.'}
+    ${d.last ? 'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.' : 'QuietNet has no record of it asking anything. ' + recordMayBeGone()}
     A phone or laptop that is asleep can read as not here until it wakes.${d.last ? '' : setUp}</div>`;
   if(!notUsingQuietNet(d)) return '';
   const here = `This device is on your network${seen ? ' (seen ' + seen + ')' : ''}`;

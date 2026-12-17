@@ -1191,6 +1191,20 @@ class KnockingOnQuietDevices(Base, Setup):
         order = self.round_with_the_real_reader(*no_way_to_read_the_table(linux=False))
         self.assertEqual(order, [("knock", []), ("ask", {})])
 
+    def test_a_round_knocks_on_nobody_when_a_macs_tool_ends_with_an_error_and_lists_nobody(self):
+        # It ran, so nothing was raised; but an empty answer from a tool that says it failed is
+        # not "every known device has dropped out".
+        order = self.round_with_the_real_reader(
+            mock.patch.object(server.os.path, "exists", lambda path: False),
+            mock.patch.object(server.subprocess, "run", return_value=mock.Mock(stdout="", returncode=1)))
+        self.assertEqual(order, [("knock", []), ("ask", {})])
+
+    def test_a_round_on_a_mac_whose_table_was_read_and_lists_nobody_still_knocks(self):
+        order = self.round_with_the_real_reader(
+            mock.patch.object(server.os.path, "exists", lambda path: False),
+            mock.patch.object(server.subprocess, "run", return_value=mock.Mock(stdout="", returncode=0)))
+        self.assertEqual(order, [("knock", [OLD]), ("ask", {})])
+
     def test_a_round_whose_table_was_read_and_lists_nobody_still_knocks(self):
         nobody = mock.Mock(stdout="", returncode=0)
         order = self.round_with_the_real_reader(

@@ -2197,7 +2197,17 @@ def note_dhcp(mac, address):
     with rules, a group or an open question (newcomers_to_knock, held_for_rules): a silent
     device that answered there would be held to those rules, and steered if connections are
     being cut, so "never makes a device and never steers" would be true of the request in the
-    letter only."""
+    letter only.
+
+    That keeps it true in effect for every rule that exists when the knock is sent, and no
+    further. A name is not a rule, so the knock IS sent to a number last had by a device with
+    only a name, or kept under a name alone. A silent device that answers there is tied to the
+    named device at the look (S.provisional; at a number a device had, only one with a private
+    Wi-Fi address), kept out of the new-devices group and asked about, with nothing applied to
+    it; but a rule the owner gives the named device before answering then reaches it, and
+    steers it if connections are being cut. A forged request can bring that on. Known issue
+    116 says so; closing it would mean withholding the knock from every number a named device
+    last had, which is the owner's to decide."""
     if not S.devices_ready:
         return False
     mac = clean_mac(mac)
@@ -2293,6 +2303,14 @@ def newcomers_to_knock(already=0):
     before there was a knock: when it first speaks to this computer, or at a scan. The cost is a
     real one: a child's phone that rejoins silently with a new private Wi-Fi address at its old
     number is not brought into view by this knock.
+
+    The test is of what the holder has when the knock is sent, and a name alone is not counted,
+    as for the name round's knock. So a number last had by a device with only a name (or kept
+    under a name alone, S.addr_only) is knocked on, and a silent device that answers there is
+    tied to the named device by the next look (S.provisional), kept out of the new-devices
+    group and asked about. Nothing applies to it then; a rule the owner gives the named device
+    before answering does, and steers it if connections are being cut. A forged request can
+    bring that on at once, where the name round's own knock brings it on within its back-off.
 
     An address somebody is listed at is passed over too, whoever is listed and however stale the
     entry. Linux marks a stale entry as being checked (DELAY) the moment this computer sends to
@@ -2502,6 +2520,11 @@ def held_for_rules():
     address would be held to that device's rules by QuietNet's own doing, so neither the name
     round's knock (quiet_devices_to_knock) nor the newcomer's (newcomers_to_knock) is sent there.
 
+    Both tests are of what the device has now, and a name is not counted. So neither knock is
+    withheld from a number held for a device with only a name: whoever answers there is tied to
+    the named device and asked about, and a rule the owner gives it later, before answering,
+    applies to both (see quiet_devices_to_knock).
+
     The three records are copied once: the looks replace them as they go. Reads memory only."""
     asked = devices_asked_about()
     holders = (dict(S.rules4), dict(S.had4), dict(S.addr_only))
@@ -2523,13 +2546,13 @@ def table_if_read(read):
 
     neighbour_table gives an empty table both when nobody is listed and when no way of reading
     the table worked (the `ip` tool failed and /proc/net/arp could not be opened; on a Mac, the
-    `arp` tool could not be run or timed out). Its other callers want exactly that. The two
-    knocks do not: each is sent only to an address at which nobody is listed, so a table that
-    could not be read would have them knock where somebody is listed after all, on a stale entry
-    perhaps, which is the one send they must never make (see newcomers_to_knock). So they ask
-    here, and send nothing on None. neighbour_table notes a failed read for the thread it ran on
-    (TABLE_READ); the note is cleared before each read here, so an earlier read never answers
-    for this one."""
+    `arp` tool could not be run, timed out, or ended with an error having listed nobody). Its
+    other callers want exactly that. The two knocks do not: each is sent only to an address at
+    which nobody is listed, so a table that could not be read would have them knock where
+    somebody is listed after all, on a stale entry perhaps, which is the one send they must
+    never make (see newcomers_to_knock). So they ask here, and send nothing on None.
+    neighbour_table notes a failed read for the thread it ran on (TABLE_READ); the note is
+    cleared before each read here, so an earlier read never answers for this one."""
     TABLE_READ.failed = False
     table = read()
     return None if getattr(TABLE_READ, "failed", False) else table
@@ -2567,7 +2590,8 @@ def quiet_devices_to_knock(table, now=None, steady=None):
         private Wi-Fi address who answers at a named device's old number is still tied to the
         named device (S.provisional): it is kept out of the new-devices group and the owner is
         asked "is it the same device?" until they answer, and a rule given to the named device
-        meanwhile applies to both;
+        meanwhile applies to both, and steers both if its connections are being cut. The same
+        holds for the newcomer's knock at such a number;
       - and never an address that is held for such a device, whichever device the knock is for
         (held_for_rules, which the newcomer's knock shares). "The device that had the number
         before" is not always the one last confirmed there: the looks give an address's rules to
@@ -6855,7 +6879,9 @@ def neighbour_table():
     When no way of reading the table works, the answer is empty, as it is when nobody is listed,
     and that is noted for the thread that asked (TABLE_READ.failed): a caller that must tell the
     two apart reads through table_if_read. On Linux that is the `ip` tool failing and
-    /proc/net/arp not opening; on a Mac, the `arp` tool not running or timing out."""
+    /proc/net/arp not opening; on a Mac, the `arp` tool not running, timing out, or ending with
+    an error and listing nobody (what it did list is still given: a tool that printed entries
+    read the table, whatever it says as it ends)."""
     out = {}
     if os.path.exists("/proc/net/arp"):
         try:
@@ -6882,13 +6908,15 @@ def neighbour_table():
             TABLE_READ.failed = True    # neither the tool nor the file: empty here means "not read"
         return out
     try:
-        text = subprocess.run([ARP, "-an"], capture_output=True, text=True, timeout=20).stdout
-        for line in text.splitlines():
+        done = subprocess.run([ARP, "-an"], capture_output=True, text=True, timeout=20)
+        for line in done.stdout.splitlines():
             m = re.search(r"\((\d+\.\d+\.\d+\.\d+)\) at ([0-9a-fA-F:]{11,17})", line)
             if m:
                 mac = tidy_mac(m.group(2))
                 if mac != "ff:ff:ff:ff:ff:ff":
                     out[m.group(1)] = (mac, "")
+        if done.returncode != 0 and not out:
+            TABLE_READ.failed = True    # the tool said it failed and listed nobody: "not read"
     except (OSError, ValueError, subprocess.SubprocessError):
         TABLE_READ.failed = True        # the one tool there is could not be run: "not read"
     return out
