@@ -27,6 +27,26 @@ KID, ADULT = "192.168.1.23", "192.168.1.40"
 KID_MAC = "aa:bb:cc:00:00:23"       # the hardware address the tests see at KID when it matters
 REAL_KNOCK = server.knock           # the knock itself: Base puts a stand-in at server.knock for every test
 REAL_HOME_SUBNET = server.known_home_subnet     # the read of the home network's range: Base stands in for it too
+REAL_NEIGHBOURS = server.neighbours             # the read of the neighbour table: Base stands in for it too
+
+
+def no_way_to_read_the_table(linux=True):
+    """Stand-ins under which server.neighbour_table() itself runs and every way it has of reading
+    the neighbour table fails, as a list for mock's `with` (or to start one by one). On Linux
+    (`linux` true) the `ip` tool times out and /proc/net/arp can't be opened; on a Mac the `arp`
+    tool times out. Nothing real is run or read: the tool and the file are both stand-ins."""
+    def no_tool(command, **how):
+        """The tool that reads the table does not come back in time."""
+        raise server.subprocess.TimeoutExpired(command, how.get("timeout", 10))
+
+    def no_file(path, *how, **more):
+        """The file the table is read from can't be opened; any other file opens as usual."""
+        if path == "/proc/net/arp":
+            raise OSError("cannot read " + path)
+        return open(path, *how, **more)
+    return [mock.patch.object(server.os.path, "exists", lambda path: linux and path == "/proc/net/arp"),
+            mock.patch.object(server.subprocess, "run", no_tool),
+            mock.patch.object(server, "open", no_file, create=True)]
 
 
 class NotedSocket:

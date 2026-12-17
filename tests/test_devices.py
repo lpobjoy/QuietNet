@@ -1917,6 +1917,28 @@ class DeviceList(Api):
         d = self.cards(everything=True)[server.S.hw_device[TV]]
         self.assertEqual((d["ip"], d["coverage"], d["seen"]), ("", "away", self.now - 60))
 
+    def test_only_the_most_recently_seen_few_cards_with_no_address_left_are_listed_for_a_sighting_alone(self):
+        # Something that takes a new hardware address at every look leaves a device behind each
+        # time, with nothing but that sighting and no address of its own.
+        made_up = ["02:00:00:00:00:%02x" % i for i in range(7)]
+        for i, mac in enumerate(made_up):
+            self.look({OTHER: fresh(mac)}, ago=700 - 100 * i)
+        with mock.patch.object(server, "SEEN_ONLY_CARDS", 3):
+            listed = [d["mac"] for d in server.api_devices(True, now=self.now) if not d["ip"]]
+        self.assertEqual(sorted(listed), made_up[3:6])               # the last of them has the address itself
+
+    def test_a_few_hundred_cards_with_no_address_left_are_listed_at_the_most(self):
+        self.assertEqual(server.SEEN_ONLY_CARDS, 200)
+
+    def test_a_card_with_no_address_left_that_has_a_name_is_listed_however_many_there_are(self):
+        made_up = ["02:00:00:00:00:%02x" % i for i in range(5)]
+        for i, mac in enumerate(made_up):
+            self.look({OTHER: fresh(mac)}, ago=500 - 100 * i)
+        server.set_device_name(server.S.hw_device[made_up[0]], "Den tablet")
+        with mock.patch.object(server, "SEEN_ONLY_CARDS", 1):
+            listed = [d["mac"] for d in server.api_devices(True, now=self.now) if not d["ip"]]
+        self.assertEqual(sorted(listed), [made_up[0], made_up[3]])
+
     def test_before_the_device_tables_are_in_use_no_card_carries_a_word(self):
         self.lookup(OTHER)
         with mock.patch.object(server.S, "devices_ready", False):

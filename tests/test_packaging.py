@@ -1632,7 +1632,7 @@ class DashboardFindADevice(unittest.TestCase):
         self.assertIn("const words = coverageWords(d);", self.part("tileFigs"))
         self.assertIn("if(notUsingQuietNet(d)){", self.part("coverageWords"))
         self.assertEqual(self.page.count("'Not using QuietNet yet'"), 1)
-        self.assertEqual(self.page.count("'On your network, not using QuietNet'"), 1)
+        self.assertEqual(self.page.count("'On your network, no lookups on record'"), 1)
 
     def test_the_device_page_says_not_using_quietnet_by_the_same_test_as_the_filter(self):
         self.assertIn("${coverageNotice(d)}", self.part("viewDevice"))
@@ -1895,7 +1895,8 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
     text; the page was tried by hand as well (docs/TESTING.md, "Who is using QuietNet")."""
 
     NEW_PARTS = ("coverageOf", "coverageKnown", "notUsingQuietNet", "notHereNow", "notCounted", "lastSeenWords",
-                 "coverageWords", "coverageCounts", "coverageLine", "coverageNotice", "tileFigs", "longAgo", "sinceWords")
+                 "silentWord", "coverageWords", "coverageCounts", "askedLine", "throughRouter", "throughRouterLine",
+                 "coverageLine", "idleReasons", "noRecordReasons", "coverageNotice", "tileFigs", "longAgo", "sinceWords")
 
     @classmethod
     def setUpClass(cls):
@@ -1923,7 +1924,7 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
 
     def test_with_no_word_from_the_pi_a_card_says_what_it_always_did(self):
         words = self.part("coverageWords")
-        self.assertIn(": word === 'never' ? 'On your network, not using QuietNet' : 'Not using QuietNet yet';", words)
+        self.assertIn("if(!coverageOf(d)) return 'Not using QuietNet yet';", words)
         self.assertIn("return '';", words)                  # and a card with lookups shows its figures
 
     def test_with_no_word_from_the_pi_the_device_page_says_what_it_always_did(self):
@@ -1971,7 +1972,7 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
     def test_the_count_line_counts_with_the_buttons_own_tests(self):
         counts = self.part("coverageCounts")
         self.assertIn("if(notHereNow(d)) n.away++;", counts)
-        self.assertIn("else if(notUsingQuietNet(d)) n[coverageOf(d) === 'stopped' ? 'stopped' : 'never']++;", counts)
+        self.assertIn("else if(notUsingQuietNet(d)) n[silentWord(d)]++;", counts)
         self.assertIn("else n.using++;", counts)
 
     def test_the_count_line_counts_the_whole_list_as_the_buttons_do(self):
@@ -1994,10 +1995,23 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
 
     def test_the_count_line_is_worded_as_devices_that_ask_quietnet(self):
         line = self.part("coverageLine")
-        self.assertIn("asked QuietNet something in the last day.", line)
+        self.assertIn("devices ${n.using === 1 ? 'has' : 'have'} asked QuietNet something in the last day.`;", self.part("askedLine"))
         self.assertIn("on your network and QuietNet has no record of ${one('never') ? 'it' : 'them'} asking anything.", line)
-        self.assertIn("on your network and ${one('stopped') ? 'has' : 'have'} stopped asking it.", line)
         self.assertIn("not on your network now.", line)
+
+    def test_the_count_line_opens_with_how_many_devices_have_asked(self):
+        self.assertIn("const say = [throughRouter(n) ? throughRouterLine(n) : askedLine(n)];", self.part("coverageLine"))
+
+    def test_the_count_line_says_only_that_idle_devices_have_not_asked_for_a_day_or_more(self):
+        # A printer, a smart plug or a television in standby reads this way every day.
+        self.assertIn("on your network and ${one('stopped') ? 'has' : 'have'} not asked QuietNet anything for a day or more.`);",
+                      self.part("coverageLine"))
+
+    def test_no_card_line_or_notice_says_a_device_has_stopped_using_quietnet(self):
+        # The page cannot know that: the device may simply have had nothing to look up.
+        for name in ("coverageWords", "askedLine", "throughRouterLine", "coverageLine", "idleReasons", "noRecordReasons",
+                     "coverageNotice", "usedWords"):
+            self.assertNotRegex(self.part(name), r"(?i)stopped (using|asking)|not using QuietNet'", name)
 
     def test_nothing_new_calls_a_device_covered_or_protected(self):
         for name in self.NEW_PARTS:
@@ -2011,20 +2025,46 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
     def test_one_device_is_not_counted_as_several(self):
         line = self.part("coverageLine")
         self.assertIn("one = k => n[k] === 1", line)
-        self.assertIn("n.all === 1 ? `Your 1 device has ", line)
+        self.assertIn("return n.all === 1 ? 'Your 1 device has asked QuietNet something in the last day.'", self.part("askedLine"))
         self.assertIn("${one('away') ? 'is' : 'are'} not on your network now.", line)
 
-    def test_a_house_where_no_device_asks_is_told_so_plainly(self):
-        self.assertIn(": !n.using ? `None of your ${num(n.all)} devices has asked QuietNet anything in the last day.`",
-                      self.part("coverageLine"))
+    def test_a_house_where_no_device_asks_is_told_there_is_no_record_not_that_none_asked(self):
+        # History can be forgotten, and names on the home network are answered without a record.
+        asked = self.part("askedLine")
+        self.assertIn(": `QuietNet has no record of any of your ${num(n.all)} devices asking anything in the last day.`;", asked)
+        self.assertNotIn("None of your", self.page)
+
+    def test_a_house_of_one_device_that_has_not_asked_is_told_there_is_no_record_too(self):
+        self.assertIn("if(!n.using) return n.all === 1 ? 'QuietNet has no record of your 1 device asking anything in the last day.'",
+                      self.part("askedLine"))
+
+    # ----- a house whose router passes every lookup on
+
+    def test_lookups_seem_to_come_through_the_router_when_it_has_some_today_and_no_device_has(self):
+        self.assertIn("function throughRouter(n){ return !n.using && S.devices.some(d => d.kind === 'hub' && Number(d.n) > 0); }",
+                      self.page)
+
+    def test_such_a_house_is_told_so_in_place_of_being_told_that_no_device_has_asked(self):
+        line = self.part("throughRouterLine")
+        self.assertIn("return `Lookups reached QuietNet from your router in the last day and ${n.all === 1 ? "
+                      "'not from your 1 device itself'", line)
+        self.assertIn(": 'from none of your ' + num(n.all) + ' devices themselves'}: if your router passes lookups on, "
+                      "QuietNet cannot tell which device asked.`;", line)
+
+    def test_that_sentence_does_not_say_the_router_is_passing_lookups_on(self):
+        # A router makes lookups of its own as well: where the day's lookups came from is all that is known.
+        self.assertNotRegex(self.part("throughRouterLine"), r"(?i)your router (is passing|passes every|sends on)")
 
     def test_a_house_with_only_this_computer_and_the_router_gets_no_count_line(self):
         self.assertIn("if(!n.all) return '';", self.part("coverageLine"))
 
     def test_every_number_in_the_count_line_is_written_with_num(self):
-        line = self.part("coverageLine")
-        for raw in re.findall(r"\$\{([^}]*)\}", line):
-            self.assertRegex(raw, r"^(?:num\(n\.\w+\)|one\('\w+'\) \? '\w+' : '\w+'|n\.using \? '[^']+' : '[^']+'|say\.join\(' '\))$", raw)
+        for name in ("coverageLine", "askedLine", "throughRouterLine"):
+            for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
+                self.assertRegex(raw, r"^(?:num\(n\.\w+\)|one\('\w+'\) \? '\w+' : '\w+'|n\.using === 1 \? 'has' : 'have'"
+                                      r"|n\.all === 1 \? 'not from your 1 device itself'\s+: 'from none of your ' \+ num\(n\.all\) "
+                                      r"\+ ' devices themselves'|say\.join\(' '\))$", (name, raw))
+            self.assertNotRegex(self.part(name), r"\+ n\.\w+ \+", name)
 
     def test_the_count_line_is_plain_words_styled_by_names_every_look_sets(self):
         self.assertIn('return `<p class="meta coverage-line">${say.join(\' \')}</p>`;', self.part("coverageLine"))
@@ -2035,11 +2075,19 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
 
     # ----- what a card says
 
-    def test_a_card_on_the_network_that_never_asked_says_so(self):
-        self.assertIn("'On your network, not using QuietNet'", self.part("coverageWords"))
+    def test_a_card_on_the_network_with_no_lookups_on_record_says_so(self):
+        # "No record", never "not using": the history may have been forgotten, or the device may
+        # ask only for names on the home network, which are answered and not recorded.
+        self.assertIn(": 'On your network, no lookups on record';", self.part("coverageWords"))
 
-    def test_a_card_that_has_stopped_says_how_long_ago(self):
-        self.assertIn("return word === 'stopped' ? 'Stopped using QuietNet ' + esc(longAgo(d.last))", self.part("coverageWords"))
+    def test_a_card_that_has_not_asked_for_a_day_says_when_it_last_did(self):
+        self.assertIn("return silentWord(d) === 'stopped' ? 'On your network, last asked QuietNet ' + esc(longAgo(d.last))",
+                      self.part("coverageWords"))
+
+    def test_a_stopped_card_with_no_time_of_its_last_lookup_is_worded_as_having_none_on_record(self):
+        # Nothing to say "3 days ago" with: a time worked out from nought would read as 20,000 days.
+        self.assertIn("function silentWord(d){ return coverageOf(d) === 'stopped' && Number(d.last) > 0 ? 'stopped' : 'never'; }",
+                      self.page)
 
     def test_a_card_that_is_not_here_says_when_it_was_last_seen(self):
         # A sleeping phone reads as away, so a bare "not here" would be wrong.
@@ -2067,19 +2115,55 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
 
     # ----- the notice on a device's own page
 
-    def test_the_notice_for_a_device_that_never_asked_says_it_is_on_the_network(self):
+    def test_the_notice_for_a_device_with_no_lookups_on_record_says_it_is_on_the_network(self):
         notice = self.part("coverageNotice")
         self.assertIn("const here = `This device is on your network${seen ? ' (seen ' + seen + ')' : ''}`;", notice)
-        self.assertIn("<b>${here} but QuietNet has no record of it asking anything.</b>${why}${setUp}</div>`;", notice)
+        self.assertIn("<b>${here} but QuietNet has no record of it asking anything.</b>${noRecordReasons()}${setUp}</div>`;", notice)
 
-    def test_the_notice_for_a_device_that_stopped_says_since_when(self):
-        self.assertIn("<b>${here} but has not asked QuietNet anything ${esc(sinceWords(d.last))}.</b>${why}${setUp}</div>`;",
+    def test_the_notice_for_a_device_that_has_not_asked_for_a_day_says_since_when(self):
+        self.assertIn("<b>${here} and has not asked QuietNet anything ${esc(sinceWords(d.last))}.</b>${idleReasons()}${setUp}</div>`;",
                       self.part("coverageNotice"))
 
-    def test_the_notice_says_what_may_be_carrying_the_devices_lookups_elsewhere(self):
+    def test_a_device_that_has_not_asked_for_a_day_is_told_about_not_warned_about(self):
+        # Nothing is known to be wrong with it: it may have had nothing to look up.
+        self.assertIn("if(coverageOf(d) && silentWord(d) === 'stopped') return `<div class=\"notice info\">",
+                      self.part("coverageNotice"))
+
+    def test_a_device_with_no_lookups_on_record_keeps_the_warning(self):
+        self.assertIn("if(coverageOf(d)) return `<div class=\"notice warn\"><b>${here} but QuietNet has no record",
+                      self.part("coverageNotice"))
+
+    def test_the_notice_for_a_stopped_device_with_no_time_is_the_one_for_no_record(self):
         notice = self.part("coverageNotice")
-        self.assertIn("It may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.", notice)
-        self.assertIn("QuietNet can't see or block anything it does.", notice)
+        self.assertLess(notice.index("silentWord(d) === 'stopped'"), notice.index("if(coverageOf(d)) return"))
+
+    def test_the_notice_for_an_idle_device_gives_the_harmless_reason_first(self):
+        why = self.part("idleReasons")
+        harmless = ("It may simply have had nothing to look up: a smart plug, a printer or a television in standby "
+                    "can go days.")
+        self.assertIn(harmless, why)
+        self.assertLess(why.index(harmless), why.index("its own DNS server"))
+
+    def test_the_notice_says_what_may_be_carrying_the_devices_lookups_elsewhere(self):
+        for name in ("idleReasons", "noRecordReasons"):
+            self.assertIn("it may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.",
+                          self.part(name), name)
+
+    def test_the_notice_says_quietnet_cannot_see_the_device_only_if_it_is_going_round_it(self):
+        self.assertIn("If it is using one of those, QuietNet can't see or block what it does.", self.part("idleReasons"))
+        self.assertIn("If one of those is so, QuietNet can't see or block what it does.", self.part("noRecordReasons"))
+        self.assertNotIn("QuietNet can't see or block anything it does.", self.page)
+
+    def test_the_notice_for_no_record_says_the_record_may_be_gone_or_never_made(self):
+        self.assertIn("If its history was forgotten, or it only asks for names on your home network, this changes when "
+                      "it next asks for anything else.", self.part("noRecordReasons"))
+
+    def test_the_notice_for_no_record_says_the_device_may_not_be_set_up_yet(self):
+        self.assertIn("It may not be set up to use QuietNet yet, or it may have", self.part("noRecordReasons"))
+
+    def test_the_reasons_a_notice_gives_are_fixed_words_with_no_value_in_them(self):
+        for name in ("idleReasons", "noRecordReasons"):
+            self.assertNotIn("${", self.part(name), name)
 
     def test_the_notice_for_a_device_that_is_not_here_says_when_it_was_seen_and_when_it_asked(self):
         notice = self.part("coverageNotice")
@@ -2106,7 +2190,8 @@ class DashboardWhoIsUsingQuietNet(unittest.TestCase):
         notice = self.part("coverageNotice")
         self.assertIn("const seen = Number(d.seen) > 0 ? esc(longAgo(d.seen)) : '';", notice)
         for raw in re.findall(r"\$\{([^}]*)\}", notice):
-            self.assertRegex(raw, r"^(?:esc\(|seen \? ' \((?:last )?seen ' \+ seen \+ '\)' : ''|here|why|setUp|d\.last \? '' : setUp"
+            self.assertRegex(raw, r"^(?:esc\(|seen \? ' \((?:last )?seen ' \+ seen \+ '\)' : ''|here|idleReasons\(\)|noRecordReasons\(\)"
+                                  r"|setUp|d\.last \? '' : setUp"
                                   r"|d\.last \? 'It last asked QuietNet something ' \+ esc\(longAgo\(d\.last\)\))", raw)
 
     # ----- times in words
@@ -2415,7 +2500,7 @@ class DashboardNameYourDevices(unittest.TestCase):
 
     def test_a_device_is_named_to_screen_readers_by_its_name_and_its_address(self):
         # Dozens of rows may be "Unnamed device": the address, or failing that the hardware address, tells them apart.
-        self.assertIn("function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'not on your network now') + ')'; }",
+        self.assertIn("function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'no address of its own now') + ')'; }",
                       self.page)
 
     def test_those_names_are_set_as_attributes_and_never_written_into_html(self):

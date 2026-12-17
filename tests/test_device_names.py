@@ -16,9 +16,10 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_quietnet import Base, server, query, fake_answer, is_blocked  # noqa: E402
+from test_quietnet import Base, server, query, fake_answer, is_blocked, REAL_NEIGHBOURS, no_way_to_read_the_table  # noqa: E402
 from test_dashboard_api import Api  # noqa: E402
-from test_device_moves import Setup, fresh, stale, PI, PI_MAC, ROUTER, ROUTER_MAC, PHONE, TV, EXTENDER, OLD, NEW, OTHER  # noqa: E402
+from test_device_moves import (Setup, fresh, stale, blocked_for, PI, PI_MAC, ROUTER, ROUTER_MAC, PHONE, PRIVATE, TV,  # noqa: E402
+                               EXTENDER, OLD, NEW, OTHER, REAL_TABLE)
 from test_devices import drain  # noqa: E402
 from test_full_log import WithALog, texts  # noqa: E402
 
@@ -875,6 +876,15 @@ class KnockingOnQuietDevices(Base, Setup):
         self.look({NEW: fresh(PHONE)}, later=60)
         self.assertEqual(self.due(later=400), [NEW])
 
+    def test_a_number_since_confirmed_for_another_device_no_longer_counts_as_its_last_address(self):
+        # The record keeps one device for each address. The phone moved to NEW and left; NEW was
+        # then confirmed for a television, so the newest number still on record as the phone's is
+        # the one it had before, and that is where the knock for it goes.
+        self.look({NEW: fresh(PHONE)}, later=60)
+        self.look({}, later=120)
+        self.look({NEW: fresh(TV)}, later=180)
+        self.assertEqual(self.due({NEW: fresh(TV)}, later=400), [OLD])
+
     def test_an_address_outside_the_home_network_is_never_knocked_on(self):
         with mock.patch.object(server, "home_subnet", lambda ip: server.ipaddress.IPv4Network("192.168.1.0/27")):
             self.assertEqual(self.due(), [])
@@ -905,6 +915,38 @@ class KnockingOnQuietDevices(Base, Setup):
     def test_a_device_with_only_a_name_is_knocked_on(self):
         server.set_device_name(self.phone, "Hall camera")
         self.assertEqual(self.due(), [OLD])
+
+    # ----- a name carries no rule, so a named device is knocked on; but whoever answers is tied to it
+
+    def a_stranger_answers(self):
+        """The phone has only the name "Hall camera" and has dropped out of the table; new devices
+        go into a group. Its old number is knocked on, and a stranger with a private Wi-Fi
+        address is listed there at the next look. Returns (the stranger's number, the group)."""
+        server.set_device_name(self.phone, "Hall camera")
+        visitors = self.make_group("Visitors")
+        server.set_new_device_group(visitors)
+        self.look({}, later=1200)
+        self.assertEqual(self.due(later=1300), [OLD])
+        self.look({OLD: fresh(PRIVATE)}, later=1305)
+        drain()
+        return self.number(PRIVATE), visitors
+
+    def test_a_stranger_who_answers_at_a_named_devices_old_number_is_tied_to_it_and_asked_about(self):
+        stranger, _ = self.a_stranger_answers()
+        self.assertEqual((server.S.provisional, self.notices()), ({stranger: self.phone}, [(OLD, OLD, True)]))
+
+    def test_such_a_stranger_is_kept_out_of_the_new_devices_group(self):
+        stranger, _ = self.a_stranger_answers()
+        self.assertIsNone(server.S.dev_group.get(stranger))
+
+    def test_nothing_applies_to_such_a_stranger_while_the_named_device_has_no_rule(self):
+        self.a_stranger_answers()
+        self.assertFalse(blocked_for(OLD, "www.bbc.co.uk"))
+
+    def test_a_rule_given_to_the_named_device_meanwhile_applies_to_the_stranger_too(self):
+        self.a_stranger_answers()
+        server.set_internet_off("dev:%d" % self.phone, True)
+        self.assertTrue(blocked_for(OLD, "www.bbc.co.uk"))
 
     def test_a_device_in_a_group_is_not_knocked_on(self):
         server.set_device_group(self.phone, self.make_group("Children"))
@@ -1048,6 +1090,13 @@ class KnockingOnQuietDevices(Base, Setup):
         self.due(later=300, steady=1000.0)
         self.assertEqual(self.due(later=300 + 86400, steady=1001.0), [])
 
+    def test_while_the_clock_is_behind_the_saved_times_a_quiet_device_is_knocked_on_every_round(self):
+        # Only the time of the last knock is steady. How long to wait goes by how long ago the
+        # device was last confirmed, by this computer's clock: an hour behind, that is less than
+        # nothing, so there is no wait, round after round two minutes apart.
+        rounds = [self.due(later=-3600 + 120 * i, steady=1000.0 + 120 * i) for i in range(4)]
+        self.assertEqual(rounds, [[OLD]] * 4)
+
     def test_a_device_gone_longer_than_history_is_kept_is_not_knocked_on(self):
         self.assertEqual(server.KNOCK_GIVE_UP, server.KEEP_DAYS * 86400)
         self.assertEqual(self.due(later=server.KNOCK_GIVE_UP - 5), [OLD])
@@ -1115,6 +1164,39 @@ class KnockingOnQuietDevices(Base, Setup):
     def test_a_fault_choosing_whom_to_knock_on_does_not_stop_the_names_being_looked_for(self):
         order = self.round({NEW: TV}, quiet_devices_to_knock=mock.Mock(side_effect=ValueError("bad row")))
         self.assertEqual(order[-1], ("ask", {NEW: TV}))
+
+    # ----- "could not be read" is not "nobody is listed": these run the real reader of the table
+
+    def round_with_the_real_reader(self, *stand_ins):
+        """One round with server.neighbours() and server.neighbour_table() themselves, over these
+        stand-ins for the tool and the file they read with. Returns what happened, as round()."""
+        order = []
+        with mock.patch.object(server, "neighbours", REAL_NEIGHBOURS), mock.patch.object(server, "neighbour_table", REAL_TABLE), \
+                mock.patch.object(server, "home_connections", lambda: []), \
+                mock.patch.object(server, "knock", lambda addresses: order.append(("knock", list(addresses)))), \
+                mock.patch.object(server.NAMER, "round", lambda devices: order.append(("ask", dict(devices))) or {}), \
+                mock.patch.object(server.S, "hints", {}):
+            for stand_in in stand_ins:
+                stand_in.start()
+                self.addCleanup(stand_in.stop)
+            server.look_for_names()
+        return order
+
+    def test_a_round_knocks_on_nobody_when_the_neighbour_table_cannot_be_read(self):
+        # On a Pi: the `ip` tool times out and /proc/net/arp can't be opened. The phone may be
+        # listed, on a stale entry, at the very number the round would knock on.
+        self.assertEqual(self.round_with_the_real_reader(*no_way_to_read_the_table()), [("knock", []), ("ask", {})])
+
+    def test_a_round_knocks_on_nobody_when_a_macs_neighbour_table_cannot_be_read(self):
+        order = self.round_with_the_real_reader(*no_way_to_read_the_table(linux=False))
+        self.assertEqual(order, [("knock", []), ("ask", {})])
+
+    def test_a_round_whose_table_was_read_and_lists_nobody_still_knocks(self):
+        nobody = mock.Mock(stdout="", returncode=0)
+        order = self.round_with_the_real_reader(
+            mock.patch.object(server.os.path, "exists", lambda path: path == "/proc/net/arp"),
+            mock.patch.object(server.subprocess, "run", return_value=nobody))
+        self.assertEqual(order, [("knock", [OLD]), ("ask", {})])
 
     def test_the_round_starts_no_thread_for_its_knocks(self):
         with mock.patch.object(server.threading, "Thread", mock.Mock(side_effect=AssertionError("a new thread"))):

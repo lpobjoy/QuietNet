@@ -367,6 +367,12 @@ FILL_SETTLE = 10               # seconds after the move before that work may cal
                                # writer holds each lookup for a second before saving it, so one made just
                                # before the move is saved just after it, and must still be given its device
 ADDRESS_RECENT = 86400         # seconds: an address a device used this recently is listed with it
+SEEN_ONLY_CARDS = 200          # the most devices listed in GET /api/devices for nothing but having been confirmed
+                               # on the network in the last day while having no address of their own left: the
+                               # most recently confirmed. Far more than a house leaves behind in a day (a phone
+                               # that changes its private Wi-Fi address leaves one each time it rejoins), and
+                               # few enough that the list, which the page asks for every four seconds, stays
+                               # small whatever is on the network (about 100 KB of such cards at the most)
 MAX_DEVICES = 5000             # the most devices remembered; the longest unseen are forgotten first
 MAX_ADDRESS_USE = 20000        # the most "who used which address" rows kept
 MAX_LISTED_ADDRESSES = 32      # the most addresses listed with one device in GET /api/devices
@@ -701,6 +707,13 @@ dhcp_window = [0.0, 0]
 # look knocks on that many at most, counting those named during its wait (newcomers_to_knock).
 dhcp_knocks = set()
 dhcp_knocks_lock = threading.Lock()
+# Whether the last read of the neighbour table on this thread found no way to read it at all
+# (`.failed`, set by neighbour_table). The table it returns is empty then, exactly as when it was
+# read and nobody was listed, which is right for its many callers but not for the two knocks:
+# they are sent only where nobody is listed, and "could not look" must not read as "nobody". They
+# read the table through table_if_read. Kept for each thread by itself, so that a read on one
+# thread never answers for a read on another.
+TABLE_READ = threading.local()
 # The thread clearing one device's history, started by the last POST /api/clear-history that named
 # a device (None before any). Kept so the tests can wait for it to finish.
 last_clear = None
@@ -2180,7 +2193,11 @@ def note_dhcp(mac, address):
     it names is knocked on by the look that follows (knock_at_next_look, look_soon), so that a
     device which never speaks to this computer is in the neighbour table when that look reads it.
     The knock makes no device and confirms nothing: the neighbour table still decides, at the
-    look, whether anyone is there and who."""
+    look, whether anyone is there and who. And it is not sent to an address held for a device
+    with rules, a group or an open question (newcomers_to_knock, held_for_rules): a silent
+    device that answered there would be held to those rules, and steered if connections are
+    being cut, so "never makes a device and never steers" would be true of the request in the
+    letter only."""
     if not S.devices_ready:
         return False
     mac = clean_mac(mac)
@@ -2232,8 +2249,9 @@ def knock_at_next_look(address):
     no more than that many wait here at once, and the look's thread counts what it has knocked on
     already when it takes those named during its wait), and the requests themselves are capped
     before they get here (DHCP_MAX_PER_SECOND). The look's thread then sends only where the
-    neighbour table lists nobody (newcomers_to_knock). Reads memory and the routing table
-    (may_knock): no database, no tools."""
+    neighbour table lists nobody, and never to an address held for a device with rules, a group
+    or an open question (newcomers_to_knock). Reads memory and the routing table (may_knock): no
+    database, no tools."""
     if not may_knock(address):
         return False
     with dhcp_knocks_lock:
@@ -2266,7 +2284,17 @@ def newcomers_to_knock(already=0):
     left waiting would be knocked on by some later look, long after its device spoke, and could
     take the place of a device that speaks then.
 
-    An address somebody is listed at is passed over, whoever is listed and however stale the
+    An address held for a device with rules, a group or an open question is passed over, as it
+    is for the name round's knock (held_for_rules: S.rules4, S.had4, S.addr_only). The request
+    that names the address can be forged by anyone on the home network. A silent device that
+    answered a knock there would be listed by the next look and held to that device's rules, and
+    steered if its connections are being cut: a request must never do that, even by way of a
+    knock, to a device that has not spoken to this computer. Such a newcomer is found as it was
+    before there was a knock: when it first speaks to this computer, or at a scan. The cost is a
+    real one: a child's phone that rejoins silently with a new private Wi-Fi address at its old
+    number is not brought into view by this knock.
+
+    An address somebody is listed at is passed over too, whoever is listed and however stale the
     entry. Linux marks a stale entry as being checked (DELAY) the moment this computer sends to
     it, before anyone has answered, and the look a second later reads that as confirmed just now
     (FRESH_STATES). So a knock there would have the look confirm whoever was listed: a device
@@ -2278,17 +2306,22 @@ def newcomers_to_knock(already=0):
     the address, and only an answer puts a hardware address there.
 
     Nothing when no address is waiting or this look has no knocks left (the table is not read
-    then), when a stop has been asked for, or when the table can't be read: with no table there
-    is no telling who is listed."""
+    then), when a stop has been asked for, or when the table can't be read (table_if_read: the
+    read raised, or found no way to read the table and came back empty): with no table there is
+    no telling who is listed. An address passed over for either reason is not one of the look's
+    DHCP_KNOCKS_A_LOOK: no packet went to it."""
     waiting = take_dhcp_knocks()
     left = DHCP_KNOCKS_A_LOOK - already
     if not waiting or left <= 0 or stop_asked():
         return []
     try:
-        listed = set(neighbour_table())
+        listed = table_if_read(neighbour_table)
     except Exception:
         return []
-    return [address for address in waiting if address not in listed][:left]
+    if listed is None:
+        return []
+    held = held_for_rules()[1]
+    return [address for address in waiting if address not in listed and not held(address)][:left]
 
 
 def look_soon():
@@ -2303,26 +2336,45 @@ def look_soon():
     look, ADDRESS_LOOK seconds on at the most, finds it. The two together are never more than
     DHCP_KNOCKS_A_LOOK addresses: the second lot is cut to what the first left of that number
     (newcomers_to_knock), so one look sends that many packets at the most however many requests,
-    real or forged, come before it and during its wait."""
+    real or forged, come before it and during its wait.
+
+    "A look is on its way" (look_due) must never be left standing with no look coming, or no
+    later request would ever get a look or a knock again until a restart. So it is taken back if
+    the thread can't be started (the error is then let go to the caller, as before), and the
+    thread takes it back whatever its knocks and its wait do; a fault in a knock is said, and the
+    look itself still runs."""
     if look_due.is_set():
         return
     look_due.set()
 
     def look():
         """The knocks, the wait, then the look itself."""
-        first = newcomers_to_knock()
-        knock(first)
-        time.sleep(DHCP_LOOK_DELAY)
-        look_due.clear()
-        late = newcomers_to_knock(len(first))
-        if late:
-            knock(late)
+        first = []
+        try:
+            try:
+                first = newcomers_to_knock()
+                knock(first)
+            except Exception as e:
+                say("Could not knock for a device that has just joined:", e, flush=True)
+            time.sleep(DHCP_LOOK_DELAY)
+        finally:
+            look_due.clear()
+        try:
+            late = newcomers_to_knock(len(first))
+            if late:
+                knock(late)
+        except Exception as e:
+            say("Could not knock for a device that has just joined:", e, flush=True)
         try:
             note_ipv4_addresses()
         except Exception as e:
             say("Could not look at which device has which address:", e, flush=True)
 
-    threading.Thread(target=look, daemon=True).start()
+    try:
+        threading.Thread(target=look, daemon=True).start()
+    except BaseException:
+        look_due.clear()                # no look is coming: the next request must be able to ask for one
+        raise
 
 
 # ----- who is on the network, and the knock
@@ -2337,8 +2389,8 @@ def look_soon():
 #   - a device QuietNet knows whose entry has dropped OUT of the table is sent one knock by that
 #     same round, within limits (quiet_devices_to_knock);
 #   - a device that has just said it is joining is sent one knock before the look that follows,
-#     if nobody is listed at the address it named (knock_at_next_look, newcomers_to_knock,
-#     look_soon);
+#     if nobody is listed at the address it named and the address is not held for a device with
+#     rules, a group or an open question (knock_at_next_look, newcomers_to_knock, look_soon);
 #   - the Scan button knocks on every address of the home network (scan_network).
 #
 # A knock is one byte to the UDP "discard" port (knock). To deliver it, this computer has to ask
@@ -2352,7 +2404,10 @@ def look_soon():
 # For the same reason neither the name round's knock nor the newcomer's is ever sent to an
 # address somebody is listed at. A packet sent to a stale entry makes Linux mark it as being
 # checked (DELAY) before anyone has answered, and a look reads that as fresh: the knock would
-# then seem to confirm whoever was listed there, at home or not.
+# then seem to confirm whoever was listed there, at home or not. Both read the table through
+# table_if_read and send nothing when it could not be read: an empty answer must not be taken to
+# mean that nobody is listed. And neither is sent to an address held for a device with rules, a
+# group or an open question (held_for_rules): whoever answered there would be held to them.
 
 def stop_asked():
     """Has the program been asked to stop? True once the StopRequest it is running under (noted by
@@ -2398,7 +2453,14 @@ def may_knock(address, subnet=None):
     range (home_subnet; `subnet` when the caller has it already), which is not that range's first
     or last address (the network's own and the one every device hears), and is not one of this
     computer's own (S.own_addresses, S.local_ip). Never while this computer has no address on a
-    home network. Reads memory and the routing table; sends nothing."""
+    home network.
+
+    The range is the one home_subnet gives, and where that can't be read from the routing table
+    (on a Mac, or on a Pi that has lost its default route) it is the usual 256 addresses that
+    share the first three numbers with this computer's, as it is for the scan: an assumption,
+    which on a smaller home network takes in addresses that are not on it. home_subnet gives no
+    range at all (None, and then nothing may be knocked on) only for an address of this
+    computer's that can't be read as one. Reads memory and the routing table; sends nothing."""
     try:
         addr = ipaddress.IPv4Address(str(address))
     except ValueError:
@@ -2426,6 +2488,53 @@ def devices_asked_about():
     return asked
 
 
+def held_for_rules():
+    """Two tests that both knocks share, made from one reading of S: (device_held, address_held).
+
+    device_held(number): does a newcomer at this device's number stand to be held to something,
+    because the device has rules or a group of its own (own_rules, a name alone not counted) or
+    an open question is about it (devices_asked_about)? False for None.
+
+    address_held(address): is this address held for such a device? "The device that had the
+    number before" is not always the one last confirmed there: the looks give an address's rules
+    to a device listed there on a stale entry too (S.rules4), remember who had it last (S.had4),
+    and keep rules under a number alone (S.addr_only). A stranger who answered a knock at such an
+    address would be held to that device's rules by QuietNet's own doing, so neither the name
+    round's knock (quiet_devices_to_knock) nor the newcomer's (newcomers_to_knock) is sent there.
+
+    The three records are copied once: the looks replace them as they go. Reads memory only."""
+    asked = devices_asked_about()
+    holders = (dict(S.rules4), dict(S.had4), dict(S.addr_only))
+
+    def device_held(number):
+        """Has this device rules or a group of its own, or an open question about it?"""
+        return number is not None and bool(own_rules(number, count_name=False) or number in asked)
+
+    def address_held(address):
+        """Do the looks hold this address for a device that device_held is true of?"""
+        return any(device_held(held.get(address)) for held in holders)
+
+    return device_held, address_held
+
+
+def table_if_read(read):
+    """The neighbour table as `read` gives it (neighbour_table or neighbours, passed in so that
+    whichever is in use is the one called), or None when it could not be read at all.
+
+    neighbour_table gives an empty table both when nobody is listed and when no way of reading
+    the table worked (the `ip` tool failed and /proc/net/arp could not be opened; on a Mac, the
+    `arp` tool could not be run or timed out). Its other callers want exactly that. The two
+    knocks do not: each is sent only to an address at which nobody is listed, so a table that
+    could not be read would have them knock where somebody is listed after all, on a stale entry
+    perhaps, which is the one send they must never make (see newcomers_to_knock). So they ask
+    here, and send nothing on None. neighbour_table notes a failed read for the thread it ran on
+    (TABLE_READ); the note is cleared before each read here, so an earlier read never answers
+    for this one."""
+    TABLE_READ.failed = False
+    table = read()
+    return None if getattr(TABLE_READ, "failed", False) else table
+
+
 def quiet_devices_to_knock(table, now=None, steady=None):
     """The addresses to knock on in this round of looking for names: the last known address of
     each device QuietNet knows that has dropped out of the neighbour table. `table` is the
@@ -2440,8 +2549,12 @@ def quiet_devices_to_knock(table, now=None, steady=None):
 
     The limits, each of which a test holds it to:
       - only a device known by its own hardware address, none of whose hardware addresses is
-        listed anywhere in the table, at the IPv4 address it was most recently confirmed at, and
-        only while nobody at all is listed at that address;
+        listed anywhere in the table, at the most recent IPv4 address still on record as its own,
+        and only while nobody at all is listed at that address. The record (S.addr_use) keeps
+        one device for each address, so a number since confirmed for another device no longer
+        counts as this device's: one that was last at a number a television has since been
+        confirmed at is knocked on at the number it had before that, if the record still gives
+        it one;
       - only an address inside the home network's own range, and never one of this computer's
         own (may_knock);
       - never a device with a group, an internet switch, a blocked service, a schedule or "cut
@@ -2449,16 +2562,20 @@ def quiet_devices_to_knock(table, now=None, steady=None):
         (devices_asked_about). If somebody else now has that address, the knock brings THEM into
         the table, and note_ipv4_addresses may then hold that newcomer to the rules of the device
         that had the number before. That is right when the newcomer speaks for itself; it must
-        not be brought on by QuietNet's own knock. A name alone is not a rule: nothing is held to
-        it, and the owner is only asked the question the newcomer's first packet would have
-        raised anyway;
-      - and never an address that is held for such a device, whichever device the knock is for.
-        "The device that had the number before" is not always the one last confirmed there: the
-        looks give an address's rules to a device listed there on a stale entry too (S.rules4),
-        remember who had it last (S.had4), and keep rules under a number alone (S.addr_only),
-        and none of those moves the record of who was confirmed where (S.addr_use), which is
-        what says a device's last address here. So the address of a rule-free television is left
-        alone while a phone with a bedtime was the last device the looks gave that number to;
+        not be brought on by QuietNet's own knock. A device with only a name is knocked on: a
+        name carries no rule, so nothing applies to anybody at once. But a stranger with a
+        private Wi-Fi address who answers at a named device's old number is still tied to the
+        named device (S.provisional): it is kept out of the new-devices group and the owner is
+        asked "is it the same device?" until they answer, and a rule given to the named device
+        meanwhile applies to both;
+      - and never an address that is held for such a device, whichever device the knock is for
+        (held_for_rules, which the newcomer's knock shares). "The device that had the number
+        before" is not always the one last confirmed there: the looks give an address's rules to
+        a device listed there on a stale entry too (S.rules4), remember who had it last
+        (S.had4), and keep rules under a number alone (S.addr_only), and none of those moves the
+        record of who was confirmed where (S.addr_use), which is what says a device's last
+        address here. So the address of a rule-free television is left alone while a phone with
+        a bedtime was the last device the looks gave that number to;
       - never a number behind a Wi-Fi range extender, nor a hardware address that is a range
         extender's or is at two addresses at once: one hardware address answers for several
         devices there, so an answer would say nothing about which of them is at home;
@@ -2471,8 +2588,13 @@ def quiet_devices_to_knock(table, now=None, steady=None):
       - nothing before the device tables are in use, and nothing once a stop has been asked for.
 
     `now` is the time by the clock, which is what "last confirmed" is kept by (S.dev_last);
-    `steady` the steady clock's time, which the knocks themselves are timed by: a Pi's clock
-    jumps. Both are for the tests. Reads memory and the routing table: no database, no tools."""
+    `steady` the steady clock's time, which the time of each knock is kept by: a Pi's clock
+    jumps. So when a device was last knocked on is steady, but how long to wait before the next
+    goes by how long ago the device was last confirmed, by this computer's clock: while that
+    clock is behind the saved times (a Pi with no clock chip, before it hears the time) the wait
+    comes to nothing, and each quiet device that qualifies is knocked on every round,
+    KNOCKS_A_ROUND a round at the most, until the clock catches up. Both are for the tests.
+    Reads memory and the routing table: no database, no tools."""
     if not S.devices_ready or stop_asked():
         return []
     now = time.time() if now is None else now
@@ -2490,14 +2612,8 @@ def quiet_devices_to_knock(table, now=None, steady=None):
     for address, use in sorted(S.addr_use.items()):
         if ":" not in address and use[2] > last_at.get(use[0], (0, ""))[0]:
             last_at[use[0]] = (use[2], address)
-    asked, subnet, due = devices_asked_about(), home_subnet(S.local_ip), []
-    # Copies, read once: the looks replace these as they go.
-    holders = (dict(S.rules4), dict(S.had4), dict(S.addr_only))
-
-    def held_to_rules(number):
-        """Does a newcomer at this device's number stand to be held to something: rules or a
-        group of its own, or an open question?"""
-        return number is not None and (own_rules(number, count_name=False) or number in asked)
+    subnet, due = home_subnet(S.local_ip), []
+    device_held, address_held = held_for_rules()
 
     for number, (_, address) in last_at.items():
         mine = macs_of.get(number, [])
@@ -2505,7 +2621,7 @@ def quiet_devices_to_knock(table, now=None, steady=None):
             continue
         if any(mac in shared or mac in unsettled for mac in mine) or address in behind or address in at_address:
             continue
-        if held_to_rules(number) or any(held_to_rules(held.get(address)) for held in holders):
+        if device_held(number) or address_held(address):
             continue
         if not may_knock(address, subnet):
             continue
@@ -6734,7 +6850,12 @@ def neighbour_table():
     on: `ip` calls them INCOMPLETE and FAILED (freshness_of), /proc/net/arp gives them flags of
     0x0 (unanswered_flags), and `arp` writes "(incomplete)" where the hardware address would be.
     Such an entry only says that this computer asked who has the address, as a knock makes it do
-    (see knock), and that nobody answered; it is not a device and confirms nothing."""
+    (see knock), and that nobody answered; it is not a device and confirms nothing.
+
+    When no way of reading the table works, the answer is empty, as it is when nobody is listed,
+    and that is noted for the thread that asked (TABLE_READ.failed): a caller that must tell the
+    two apart reads through table_if_read. On Linux that is the `ip` tool failing and
+    /proc/net/arp not opening; on a Mac, the `arp` tool not running or timing out."""
     out = {}
     if os.path.exists("/proc/net/arp"):
         try:
@@ -6758,7 +6879,7 @@ def neighbour_table():
                             and not unanswered_flags(cols[2]):
                         out[cols[0]] = (cols[3], "")
         except OSError:
-            pass
+            TABLE_READ.failed = True    # neither the tool nor the file: empty here means "not read"
         return out
     try:
         text = subprocess.run([ARP, "-an"], capture_output=True, text=True, timeout=20).stdout
@@ -6769,7 +6890,7 @@ def neighbour_table():
                 if mac != "ff:ff:ff:ff:ff:ff":
                     out[m.group(1)] = (mac, "")
     except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+        TABLE_READ.failed = True        # the one tool there is could not be run: "not read"
     return out
 
 
@@ -7786,7 +7907,11 @@ def separate_by_hand(number, mac, rules, seen, table=None):
     device's number).
 
     The history stays with the device it was merged into, and so does the record of addresses:
-    the new device starts a record of its own at the next look. The two are remembered as
+    the new device starts a record of its own at the next look. When each was last confirmed on
+    the network (S.dev_confirmed) is divided between them: the new device takes the time its
+    hardware address was last confirmed, and the device that stays is given the latest time of
+    the hardware addresses it keeps, not the one the merge gave it, which may have been the
+    other's. The two are remembered as
     different devices (S.not_same), so the new one is never held to the other's rules as "maybe
     the same device".
 
@@ -7827,6 +7952,16 @@ def separate_by_hand(number, mac, rules, seen, table=None):
             S.dev_confirmed[new] = last
         db.execute("UPDATE device_hw SET device=? WHERE mac=?", (new, mac))
         S.hw_device[mac] = new
+        # The device that stays must not keep the time the hardware address that has left was
+        # last confirmed (a merge gave it the later of the two). Its time is worked out again
+        # from what is saved for the hardware addresses it keeps, as a start would work it out
+        # (confirmed_before; save_address_use has just saved the looks' times), and is left out
+        # when none of them has one: a time is left out sooner than made up.
+        kept = db.execute("SELECT MAX(last) FROM device_hw WHERE device=? AND last > first", (number,)).fetchone()[0]
+        if kept:
+            S.dev_confirmed[number] = kept
+        else:
+            S.dev_confirmed.pop(number, None)
         for pair in ((new, number), (number, new)):
             S.not_same.add(pair)
             db.execute("INSERT OR REPLACE INTO device_follow(device, follows, state, since) VALUES(?,?,?,?)",
@@ -8648,18 +8783,22 @@ def look_for_names():
     this computer. Its questions reach every device in the table, which keeps their entries
     alive; and it knocks once on the last address of a few known devices whose entries have gone
     (quiet_devices_to_knock, knock), so that one of those which is at home is listed again. A
-    fault in the knock is said and never stops the names being looked for."""
+    fault in the knock is said and never stops the names being looked for. No knock is sent in a
+    round whose table could not be read (table_if_read): an empty table would then make every
+    known device look as if it had dropped out, and the knocks would go to addresses somebody is
+    listed at."""
     try:
         refresh_own_addresses()
     except Exception:
         pass                            # the addresses known before will do
     own = S.own_addresses | {S.local_ip}
-    table = neighbours()
+    table = table_if_read(neighbours)
+    readable, table = table is not None, table or {}
     devices = {ip: mac for ip, mac in table.items() if ip not in own}
     try:
         # Before the asking, which takes a few seconds: a device that answers the knock is then on
         # a fresh entry at the device keeper's next look.
-        knock(quiet_devices_to_knock(table))
+        knock(quiet_devices_to_knock(table) if readable else [])
     except Exception as e:
         say("Could not knock on the devices that have gone quiet:", e, flush=True)
     try:
@@ -9413,7 +9552,11 @@ def api_devices(everything=False, now=None):
     network in the last day (ADDRESS_RECENT), whether or not they have ever asked QuietNet
     anything, unless the address they would be listed under is an IPv4 address outside the home
     network's own range (on_another_network: a container on this computer's Docker bridge is no
-    household device, and gets no card for being a neighbour). Lookups still waiting to be filed
+    household device, and gets no card for being a neighbour; that goes by IPv4 address, so a
+    neighbour there seen only over IPv6 is still listed). Of the devices listed for that
+    sighting alone that have no address of their own left ("ip" empty), only the SEEN_ONLY_CARDS
+    most recently confirmed are listed: a device that makes up a new hardware address at every
+    look leaves one behind each time. Lookups still waiting to be filed
     against a device count towards the device that has their address now. On an older database
     not moved to the device tables yet, the list is by address, as it was (api_devices_by_address).
 
@@ -9557,12 +9700,21 @@ def api_devices(everything=False, now=None):
     # are the devices the owner most needs to see. From memory alone (S.dev_confirmed): nothing is
     # read from the database. Not a neighbour on another of this computer's networks: the home
     # network's range is read once, and only when there is such a device with no card yet.
+    # A device with nothing but that sighting and no address of its own left (its number has gone
+    # to another device) is listed too, but only the SEEN_ONLY_CARDS most recently confirmed of
+    # them: something that makes up a new hardware address at every look leaves one such device
+    # behind each time, and must not be able to put thousands of cards on the home page.
     silent = sorted(n for n, seen in last_seen.items()
                     if kinds.get(n) in ("hw", "addr") and seen and now - seen < ADDRESS_RECENT and n not in out)
     subnet = known_home_subnet() if silent else None
+    nowhere = []
     for number in silent:
-        if not on_another_network(home(number), subnet):
+        if not home(number):
+            nowhere.append(number)
+        elif not on_another_network(home(number), subnet):
             card(home(number), number)
+    for number in sorted(nowhere, key=lambda n: (-last_seen[n], n))[:SEEN_ONLY_CARDS]:
+        card("", number)
     at = {}
     for d in out.values():
         number = d["id"]
