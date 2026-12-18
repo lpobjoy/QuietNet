@@ -736,6 +736,30 @@ class Relaying(RelayCase):
         t.join(5)
         self.assertEqual((status, json.loads(text)), (409, answer))
 
+    def test_fifteen_more_minutes_reaches_the_pi_and_its_answer_comes_back_whole(self):
+        # The relay passes on every /api/ path (it keeps no list of them), so "15 more minutes"
+        # pressed on a phone away from home goes to the Pi as it was sent, and the Pi's sentence
+        # comes back for the page to show.
+        b = self.signed_in()
+        pid, token = self.paired_pi(b)
+        answer = {"ok": True, "said": '"Bedtime" is off for another 15 minutes. It comes back on by itself at 21:45.',
+                  "until": 1795211100.0, "back_at": "21:45", "capped": False}
+        t, seen = self.pretend_pi(token, body=json.dumps(answer))
+        status, text, _ = b.post("/pi/%s/api/schedule-ease" % pid, data={"id": 3, "minutes": 15}, headers=self.API)
+        t.join(5)
+        self.assertEqual((seen["method"], seen["path"], json.loads(seen["body"])),
+                         ("POST", "/api/schedule-ease", {"id": 3, "minutes": 15}))
+        self.assertEqual((status, json.loads(text)), (200, answer))
+
+    def test_a_refused_ease_comes_back_with_the_pis_sentence(self):
+        b = self.signed_in()
+        pid, token = self.paired_pi(b)
+        refusal = {"error": '"Bedtime" is not on right now, so there is no time to add.'}
+        t, _ = self.pretend_pi(token, status=400, body=json.dumps(refusal))
+        status, text, _ = b.post("/pi/%s/api/schedule-ease" % pid, data={"id": 3, "minutes": 15}, headers=self.API)
+        t.join(5)
+        self.assertEqual((status, json.loads(text)), (400, refusal))
+
     def test_the_persons_yes_reaches_the_pi_with_the_block(self):
         b = self.signed_in()
         pid, token = self.paired_pi(b)
