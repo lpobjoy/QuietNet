@@ -129,6 +129,7 @@ import collections
 import csv
 import functools
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -195,6 +196,47 @@ COMMUNITY_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/host
 AMAZON_FILE = os.path.join(DATA, "amazon_list.txt")
 AMAZON_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/native.amazon-onlydomains.txt"
 AMAZON_FEWEST = 50              # a download with fewer names than this is taken to be broken (the list holds about 400)
+# Two more optional downloads, and not advert lists: kinds of site the owner can block for the
+# whole house, a group or a device, or in a schedule, as if each were a service. Both are kept by
+# Steven Black's hosts project (MIT licence), the project the community list comes from, in the
+# same "0.0.0.0 name" layout, and are read by the same reader (names_in_hosts_file). Like the
+# other downloads each is fetched only when the owner presses its button, kept in the data folder,
+# never shipped in the image or sent anywhere, and is not part of QuietNet. Each becomes a made-up
+# service in S.services and S.svc_names, which is there whether or not its list is on this computer
+# (use_services), so a block or a schedule naming it is kept and stays valid; its names go into
+# S.dom2svc, and decision() blocks them by the step it blocks every service by. They never reach
+# is_junk(): they are not adverts and are not counted as such.
+#   "fewest": a download with fewer usable names than this is taken to be broken and the list
+#   already here is kept. The real files' counts could not be checked when this was written (only
+#   their sizes, about 1.96 MB and 150 KB, from GitHub's listing), so the figures are kept far
+#   below what files of those sizes must hold (a line is about 30 characters): check them against
+#   the real files on a Pi (docs/KNOWN_ISSUES.md, issue 120).
+# The order matters in one place: a name on both lists can be filed under only one, and the first
+# here keeps it (use_services), so adult sites, the one a parent most needs to hold, comes first.
+SITE_LISTS = {
+    "adult": {"name": "Adult sites", "fewest": 1000,
+              "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts",
+              "file": os.path.join(DATA, "adult_list.txt")},
+    "gambling": {"name": "Gambling", "fewest": 200,
+                 "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts",
+                 "file": os.path.join(DATA, "gambling_list.txt")},
+}
+SITE_KIND = "Kinds of site"     # the heading the two are shown under, beside "Games", "Video" and the rest
+# The most a download of one of those two lists may be. The files were about 1.96 MB and 150 KB
+# when this was written; 16 MB leaves room for years of growth, and still stops a wrong or broken
+# answer (a page that never ends) from taking the Pi's memory: the text is held whole while it is
+# read, and its names again in a set and a dictionary. A bigger one is refused and nothing saved.
+SITE_LIST_MOST = 16 * 1024 * 1024
+# The same for the other downloads (the community list, the Amazon devices list, the makers'
+# register), which read without any limit before. Their sizes were not measured here either (the
+# community list is a few megabytes, the register about as much), so their cap is set higher, at
+# 32 MB, to be sure it never refuses a good list.
+DOWNLOAD_MOST = 32 * 1024 * 1024
+# How much of a download is read at a time (download_text). Reading in pieces this size, rather
+# than asking for the whole cap at once, means a small answer never sets aside the whole cap in
+# memory (Python 3.9 makes room for all of what is asked for before it reads), and the reading
+# stops as soon as the cap is passed.
+DOWNLOAD_PIECE = 64 * 1024
 # A third optional download, not a block list: who made each device, going by the first half of
 # its hardware address. The register of those halves is kept by the IEEE, the body that hands them
 # out to makers, and is public. About 40,000 lines; fetched only when the owner asks, kept in the
@@ -593,7 +635,15 @@ class State:
     makers = {}             # first half of a hardware address ("c86c3d") -> who it was given to, once downloaded
     makers_state = "idle"   # the same again, for the makers' register
     makers_error = ""
-    hints = {}              # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
+    site_names = {}         # "adult" or "gambling" (SITE_LISTS) -> frozenset of the names on its downloaded list;
+                            # no entry while that list is not on this computer. Replaced whole, never changed in place
+    site_state = {}         # the same keys -> "downloading" or "error" ("idle" when absent), as list_state is
+    site_error = {}         # the same keys -> what went wrong with the last download ('' or absent: nothing)
+    site_parents = {}       # every name some listed name sits beneath ("example.net" for "x.example.net") -> its kind,
+                            # for site_listed_beneath(); built with S.dom2svc and replaced whole with it (use_services)
+    named_parents = {}      # every name a named service's own address sits beneath ("googleapis.com" for YouTube's
+                            # "youtube.googleapis.com") -> that service, for unblock(); built and replaced with S.dom2svc
+    hints = {}            # device number (and address) -> {"name", "source", "detail"}: the name suggested (names.py)
     own_addresses = set()   # every address this computer has on the home network, one for each connection
     kind_due = {}           # hardware address -> when its lookups are next read for what it is (kinds_from_lookups)
     clears_running = 0      # how many requests to forget history are under way (clear_history)
@@ -773,6 +823,14 @@ dhcp_window = [0.0, 0]
 # look knocks on that many at most, counting those named during its wait (newcomers_to_knock).
 dhcp_knocks = set()
 dhcp_knocks_lock = threading.Lock()
+# Guards the lists of kinds of site as a whole: S.site_names, their files, and the service map
+# that is built from them (use_services()). Each change reads S.site_names, puts a new one in its
+# place and builds S.dom2svc from it; two at once (both Download buttons pressed close together,
+# or a removal during the other list's download) could each put their own in place, so that a
+# list is said to be here while its names are missing from the map, or the other way about.
+# Held only around that work: never while anything is downloaded, never with db_lock, and never
+# taken by a lookup, which only reads S.dom2svc.
+site_lists_lock = threading.Lock()
 # Whether the last read of the neighbour table on this thread found no way to read it at all
 # (`.failed`, set by neighbour_table). The table it returns is empty then, exactly as when it was
 # read and nobody was listed, which is right for its many callers but not for the two knocks:
@@ -4359,7 +4417,14 @@ def load_lists(downloaded=True):
     name. With `downloaded` false the two downloaded advert lists are not read and S holds
     neither: that is how QuietNet runs when its saved settings could not be read
     (read_saved_data), with the built-in list only, since the addresses the household chose to
-    allow could not be read either."""
+    allow could not be read either.
+
+    The lists of kinds of site (SITE_LISTS: adult sites, gambling) are read either way: they
+    block nothing until the owner switches one on, and a list that is here must never be said to
+    be missing. They are read here, before the filter starts answering, and not after it: a
+    restart must not answer a child's lookups for a moment as if a block that is switched on were
+    not. Read on a Mac, a made-up list of 70,000 names took about 0.03 seconds and 8 MB; the Pi
+    has not been measured (docs/KNOWN_ISSUES.md, issue 120)."""
     try:
         with open(os.path.join(HERE, "junk_domains.txt"), encoding="utf-8", errors="replace") as f:
             S.junk_builtin = {l.strip().lower() for l in f if l.strip() and not l.startswith("#")}
@@ -4369,14 +4434,146 @@ def load_lists(downloaded=True):
     S.junk_amazon = read_download(AMAZON_FILE, "Amazon devices list", read_name_list, set()) if downloaded else set()
     S.makers = read_download(MAKERS_FILE, "register of device makers", read_makers, {})
     count_junk()
+    named = []
     try:
         with open(os.path.join(HERE, "services.json"), encoding="utf-8") as f:
-            services = json.load(f)
-        names, owners = {v["id"]: v["name"] for v in services}, {d: v["id"] for v in services for d in v["domains"]}
-        S.services, S.svc_names, S.dom2svc = services, names, owners
+            listed = json.load(f)
+        # Each entry's shape is checked here, so that one written wrongly is left out and said,
+        # and never stops the catalogue being built: the made-up kinds of site must be there
+        # whatever services.json holds, or a block or a schedule naming one would be refused.
+        named = [v for v in listed if service_entry_usable(v) and v["id"] not in SITE_LISTS]
+        bad = sum(1 for v in listed if not service_entry_usable(v))
+        if bad:
+            say("%d %s in the list of services that can be blocked could not be read and %s left out; the others "
+                "can be blocked as usual." % (bad, "entry" if bad == 1 else "entries", "is" if bad == 1 else "are"),
+                flush=True)
     except Exception as e:
-        say("Could not read the list of services that can be blocked, so none can be until QuietNet is "
+        say("Could not read the list of services that can be blocked, so none of them can be until QuietNet is "
             "restarted (%s)." % describe_error(e), flush=True)
+        named = []
+    with site_lists_lock:              # a download or a removal must not land between the read and the map
+        found = {}
+        for kind, spec in SITE_LISTS.items():
+            names_here = read_download(spec["file"], "%s list" % spec["name"], read_site_list, None)
+            if names_here is None:
+                continue               # not downloaded, or it could not be read (read_download has said so)
+            if len(names_here) < spec["fewest"]:
+                say("The saved %s list was damaged or cut short (only %s usable names), so it is not in use and is "
+                    "said to be missing. Download it again on the Blocked list page."
+                    % (spec["name"], "{:,}".format(len(names_here))), flush=True)
+                continue
+            found[kind] = names_here
+        try:
+            built = build_services(named, found)
+        except Exception as e:
+            # Most likely a Pi short of memory. The named services and the two kinds' switches
+            # must still be there, so the catalogue is built again without the lists, which are
+            # then said to be missing everywhere, as they are.
+            say("Could not put the saved lists of adult sites and gambling to use (%s), so they are said to be "
+                "missing and block nothing. Download them again on the Blocked list page."
+                % describe_error(e), flush=True)
+            found = {}
+            built = build_services(named, found)
+        S.site_names = found
+        put_services(built)
+
+
+def service_entry_usable(v):
+    """Is this entry of services.json written as the catalogue needs it: a text "id", "name" and
+    "cat", and "domains" a list of text? One that is not is left out of the catalogue (load_lists())
+    rather than stop it being built."""
+    return (isinstance(v, dict) and all(isinstance(v.get(k), str) and v.get(k) for k in ("id", "name", "cat"))
+            and isinstance(v.get("domains"), list) and all(isinstance(d, str) for d in v["domains"]))
+
+
+def site_services():
+    """The made-up services for the kinds of site in SITE_LISTS ("Adult sites", "Gambling"), in the
+    form services.json gives a service, under the heading SITE_KIND and marked "list". They have no
+    addresses of their own: the names on each downloaded list are put into S.dom2svc by
+    use_services(). They are made whether or not a list is on this computer, so that a block or a
+    schedule naming one is never refused or lost (save_schedule() and POST /api/service-block
+    check against S.svc_names)."""
+    return [{"id": kind, "name": spec["name"], "cat": SITE_KIND, "domains": [], "list": True}
+            for kind, spec in SITE_LISTS.items()]
+
+
+def named_services():
+    """The services read from services.json, as S holds them now: S.services without the made-up
+    kinds of site."""
+    return [v for v in S.services if not v.get("list")]
+
+
+def use_services(named):
+    """Put the service catalogue into S, built from the `named` services and the lists of kinds of
+    site in S.site_names as they are now: build_services(), then put_services(). Called holding
+    site_lists_lock (remove_site_list(), and the tests), so that the maps always match
+    S.site_names."""
+    put_services(build_services(named, S.site_names))
+
+
+def build_services(named, site_names):
+    """Build the service catalogue from the `named` services from services.json and the lists of
+    kinds of site in `site_names` ("adult" or "gambling" -> its names), and return it, changing
+    nothing in S: the services, then the made-up kinds of site (site_services()), which are always
+    there; their names by id; the map of addresses to services that S.dom2svc is replaced with;
+    S.site_parents; and S.named_parents. Everything is built here first and put in place only by
+    put_services(), so that a build that fails (a Pi short of memory, with a big list) leaves S, and
+    the file saved on disk, exactly as they were: a list that is not in use must never be said to
+    be here (load_lists(), update_site_list()).
+
+    The names on each list of a kind of site are written first, the last kind in SITE_LISTS first,
+    so that a name on both lists stays with the first kind; then each named service's own
+    addresses, so that a name on a list and also a named service's (Reddit, X, YouTube) keeps that
+    service's switch. A listed name beneath a named service's address ("m.youtube.com" under
+    YouTube's "youtube.com") is left out altogether: decision() takes the nearest name in the map,
+    so it would otherwise be blocked as the kind of site wherever that is switched on, whatever
+    YouTube's own switch says, and could not be allowed (site_kind_of() gives '' beneath a named
+    service). The named service decides everything beneath its own addresses.
+
+    "site_parents" is built from the finished map: every name a listed name sits beneath, down to
+    the last part ("x.example.net" gives "example.net" and "net"), with the kind of the first listed
+    name beneath it in the map's own order. It is what site_listed_beneath() reads, one dictionary
+    lookup in place of a walk through every name on the lists, which "Blocked in the last 10
+    minutes" would otherwise do for nearly every advert row, every ten seconds while it is open. It
+    costs some memory (docs/KNOWN_ISSUES.md, issue 120). "named_parents" is every name a named
+    service's own address sits beneath ("googleapis.com" for YouTube's "youtube.googleapis.com"),
+    with that service: an Allow there would let the service through wherever it is blocked
+    (unblock())."""
+    named_addresses = {d for v in named for d in v["domains"]}
+    owners = {}
+    for kind in reversed(list(SITE_LISTS)):
+        for name in site_names.get(kind, ()):
+            if not any(s in named_addresses for s in suffixes(name)):
+                owners[name] = kind
+    for v in named:
+        for d in v["domains"]:
+            owners[d] = v["id"]
+    parents = {}
+    for name, svc in owners.items():
+        if svc in SITE_LISTS:
+            parts = name.split(".")
+            for i in range(1, len(parts)):
+                parents.setdefault(".".join(parts[i:]), svc)
+    above_named = {}
+    for v in named:
+        for d in v["domains"]:
+            for s in suffixes(d)[1:]:
+                above_named.setdefault(s, v["id"])
+    services = list(named) + site_services()
+    return {"services": services, "svc_names": {v["id"]: v["name"] for v in services}, "dom2svc": owners,
+            "site_parents": parents, "named_parents": above_named}
+
+
+def put_services(built):
+    """Put a catalogue made by build_services() in place in S, each part replaced whole, never
+    changed in place, because every lookup reads S.dom2svc without a lock. S.svc_names is set
+    before S.dom2svc, so a lookup never finds a service it has no name for. Nothing here can fail
+    part-way: it is only the putting of five things in their places."""
+    S.svc_names = built["svc_names"]
+    S.services = built["services"]
+    S.dom2svc = built["dom2svc"]
+    S.site_parents = built["site_parents"]
+    S.named_parents = built["named_parents"]
 
 
 def read_download(path, what, read, nothing):
@@ -4395,6 +4592,53 @@ def read_name_list(path):
     replaced, not refused (see load_lists)."""
     with open(path, encoding="utf-8", errors="replace") as f:
         return {l.strip() for l in f if l.strip()}
+
+
+def read_site_list(path):
+    """The usable names in a saved list of a kind of site (SITE_LISTS), one to a line, as a frozenset.
+
+    Only names that pass the test every download's names pass (usable_name()) are kept, so a file
+    damaged on disk (a power cut can leave a run of zero bytes) gives none of its damage to the
+    map. The file is saved with a line break after every name (save_site_list()), so whatever
+    follows the last line break is a piece of a name from a file cut short, and is left out too:
+    "b.exam" left from "b.example.org" is a usable name, but not one on the list. (A file saved by
+    an earlier build of this branch has no line break after its last name, which is then left out
+    until the list is downloaded again.) Whether what is left is enough to be the list is decided
+    by load_lists(), against the list's "fewest"."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().split("\n")
+    lines.pop()                    # '' after the last line break of a whole file; a piece of a name otherwise
+    return frozenset(d for d in (l.strip().lower() for l in lines) if usable_name(d))
+
+
+def save_site_list(path, names):
+    """Save the names of a list of a kind of site (SITE_LISTS) to `path`, one to a line with a
+    line break after each (read_site_list() leaves out a last line without one). The file is
+    written beside the old one, flushed to the disk, and only then put in its place, so a power
+    cut part-way leaves the old list whole, or the new one whole, never a part of one; the folder
+    is flushed as well where this computer allows it, so the change of file is kept too. A file
+    left half-written by a failure is removed, and the failure raised."""
+    part = path + ".new"
+    try:
+        with open(part, "w", encoding="utf-8") as f:
+            f.write("".join(n + "\n" for n in sorted(names)))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    try:
+        folder = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except OSError:
+        pass                       # some systems cannot flush a folder; the file itself is flushed
 
 
 def read_makers(path):
@@ -5215,17 +5459,50 @@ def block(domain):
         rules_changed()
 
 
-def unblock(domain):
+def unblock(domain, kinds=False):
     """Remove an address from your blocked list. If the advert list would still block it,
-    also add an 'always allow' so that the unblock has an effect."""
+    also add an 'always allow' so that the unblock has an effect.
+
+    With `kinds`, also add one when the name is on the downloaded list of a kind of site (adult
+    sites, gambling: site_kind_of()), written as asked or with "www." in front (clean_domain()
+    takes it off): that is "Allow" for a site such a list holds by mistake, which the owner is
+    asked about first. Never without `kinds`, not even where the advert list blocks the name too:
+    the owner taking away a block of their own on such a name ("Unblock"), or allowing it from a
+    row that was refused by the advert list, must not open it to the devices the list of a kind of
+    site is switched on for, which the question they were asked did not speak of. (decision() is
+    asked here with no device, so it sees only the whole house's rules and would say 'list'.) An
+    allow covers every name beneath it, so a name with a listed name beneath it is not allowed
+    without `kinds` either (site_listed_beneath()). And never for a name under a named service
+    (site_kind_of() says '' then): an allow beats a service block.
+
+    For the same reason, an Allow with `kinds` on a name that a named service's own address sits
+    beneath ("googleapis.com", above YouTube's "youtube.googleapis.com", when a list holds it) is
+    refused: it would let that service through for every device it is blocked for, a child's
+    among them. Nothing at all is changed then, and the refusal is returned, as a sentence to show
+    the owner (one lookup in S.named_parents, built with the map by build_services()). Returns ''
+    when it was done."""
+    if kinds:
+        under = S.named_parents.get(domain)
+        if under:
+            return ("%s's own addresses are beneath %s, so allowing it would let %s through "
+                    "wherever it is blocked. Nothing was changed. To let one site through, allow its own "
+                    "address instead." % (S.svc_names.get(under, under), domain, S.svc_names.get(under, under)))
     with db_lock:
         S.blocked.discard(domain)
         db.execute("DELETE FROM blocked WHERE domain=?", (domain,))
-        if decision(domain)[1] == "list":  # the advert list still blocks it: keep it allowed from now on
+        listed = site_kind_of(domain) or site_kind_of("www." + domain)
+        # A list still blocks it: keep it allowed from now on. Where a list of a kind of site
+        # holds the name, or a name beneath it, only when the Allow says so.
+        if kinds:
+            allow = bool(listed) or decision(domain)[1] == "list"
+        else:
+            allow = not listed and not site_listed_beneath(domain) and decision(domain)[1] == "list"
+        if allow:
             S.allowed.add(domain)
             db.execute("INSERT OR REPLACE INTO allowed VALUES(?,?)", (domain, time.time()))
         db.commit()
         rules_changed()
+    return ""
 
 
 def forget(domain):
@@ -5239,14 +5516,68 @@ def forget(domain):
         rules_changed()
 
 
-def download_text(url):
-    """Fetch a list from the internet and return its text. Raises if it cannot be fetched."""
+def download_text(url, most=None):
+    """Fetch a list from the internet and return its text. Raises if it cannot be fetched, if it
+    is longer than `most` bytes (DOWNLOAD_MOST when not given), or if it was cut short; nothing is
+    returned then, so nothing is saved and the list already here is kept.
+
+    It is read in pieces (DOWNLOAD_PIECE) until the answer ends or the cap is passed, so no more
+    than the cap and one piece is ever read, and a small answer never sets aside room for the
+    whole cap. "Cut short" is an answer that stops before the length it said it had: reading a
+    set amount at a time, Python hands back whatever arrived before the connection ended and says
+    nothing (only a read of everything at once raises), so without this check a list cut off by
+    a dropped connection would be saved and used, holding a fraction of its names. An answer sent
+    in pieces of its own ("chunked") that is cut short raises as it is read."""
+    most = DOWNLOAD_MOST if most is None else most
     req = urllib.request.Request(url, headers={"User-Agent": "QuietNet"})
     # The same secure-connection settings as the relay link: they add the system's certificate
     # list when Python has none of its own (python.org's Python on a Mac), and still check
     # every certificate.
     with urllib.request.urlopen(req, timeout=45, context=cloud_agent.tls_context()) as r:
-        return r.read().decode("utf-8", "ignore")
+        said = (r.headers.get("Content-Length") or "").strip()
+        data = bytearray()
+        while True:
+            try:
+                piece = r.read(DOWNLOAD_PIECE)
+            except (http.client.IncompleteRead, ValueError):    # a piece, or the size of the next, cut off
+                raise ValueError("the download was cut short before the end of the list, so it was not saved; "
+                                 "try again later") from None
+            if not piece:
+                break
+            data += piece
+            if len(data) > most:
+                raise ValueError("the list was larger than %d MB, far more than expected, so it was not saved"
+                                 % (most // (1024 * 1024)))
+        left = getattr(r, "length", None)      # what the answer said it still had to send, if it said
+        chunked = getattr(r, "chunked", False)
+    if left or (said.isdigit() and not chunked and int(said) != len(data)):
+        raise ValueError("the download was cut short (%s of %s bytes arrived), so it was not saved; try again later"
+                         % ("{:,}".format(len(data)), "{:,}".format(int(said)) if said.isdigit() else "more"))
+    return data.decode("utf-8", "ignore")
+
+
+def names_in_hosts_file(text):
+    """The usable names in a list written as a hosts file ("0.0.0.0 name" on each line), in small
+    letters: the layout of Steven Black's lists (the community list and the lists of kinds of site,
+    SITE_LISTS). Lines that do not start "0.0.0.0 " (comments, "127.0.0.1 localhost" and the like),
+    the list's own "0.0.0.0 0.0.0.0" line and anything that is not a plain name are left out, so
+    nothing a list says is ever used unchecked."""
+    found = set()
+    for line in text.splitlines():
+        if line.startswith("0.0.0.0 "):
+            parts = line.split()
+            d = parts[1].lower() if len(parts) > 1 else ""
+            if usable_name(d):         # leaves out the list's own "0.0.0.0 0.0.0.0" line
+                found.add(d)
+    return found
+
+
+def usable_name(d):
+    """Is `d` (in small letters) a plain name that a downloaded list may give: letters, digits,
+    '-' and '_' in parts joined by dots (VALID_NAME), and not a bare number such as "0.0.0.0"?
+    The one test for the names of a download (names_in_hosts_file()) and of a saved list of a
+    kind of site read back (read_site_list())."""
+    return bool(VALID_NAME.fullmatch(d)) and not d.replace(".", "").isdigit()
 
 
 def update_community_list():
@@ -5257,13 +5588,7 @@ def update_community_list():
     broken and thrown away, so a bad download can never replace a good list."""
     S.list_state, S.list_error = "downloading", ""
     try:
-        text = download_text(COMMUNITY_URL)
-        found = set()
-        for line in text.splitlines():
-            if line.startswith("0.0.0.0 "):
-                d = line.split()[1].lower()
-                if VALID_NAME.fullmatch(d) and not d.replace(".", "").isdigit():   # skip the list's own "0.0.0.0 0.0.0.0" line
-                    found.add(d)
+        found = names_in_hosts_file(download_text(COMMUNITY_URL))
         if len(found) < 1000:
             raise ValueError("the list looked incomplete")
         with open(COMMUNITY_FILE, "w") as f:
@@ -5393,6 +5718,212 @@ def remove_amazon_list():
     count_junk()
     rules_changed()
     return True
+
+
+def update_site_list(kind):
+    """Download the list of one kind of site (SITE_LISTS: "adult" or "gambling"), check it, save it
+    and start using it.
+
+    Runs in its own thread, started only when the owner presses the button on the Blocked list
+    page. Progress and errors are reported through S.site_state and S.site_error, and a line in
+    the log says what happened, never anything per lookup. The list already on this computer, if
+    any, is kept whenever the new one is not used: a download larger than SITE_LIST_MOST is
+    refused before more than that is read (download_text), and one with fewer usable names than
+    the list's "fewest" is taken to be broken, and so is one cut short (download_text()). The names
+    go into S.dom2svc as the made-up service `kind` (build_services()); they never reach is_junk()
+    and are not counted as advert addresses.
+
+    The new catalogue is built first (build_services()), changing nothing; only once that has
+    worked is the file saved (save_site_list(): written beside the old one, flushed, then put in
+    its place, so a power cut part-way leaves the old list whole) and are S.site_names and the
+    maps replaced (put_services()). So a build that fails (a Pi short of memory) leaves the list
+    already here, if any, in use and on disk, and none said to be here that is not. All of that is
+    done holding site_lists_lock, so a download of the other list or a removal finishing at the
+    same moment can neither lose this list from memory nor put back a map without its names; the
+    download itself is not, so one slow download never holds up the other."""
+    spec = SITE_LISTS[kind]
+    S.site_state[kind], S.site_error[kind] = "downloading", ""
+    try:
+        found = frozenset(names_in_hosts_file(download_text(spec["url"], SITE_LIST_MOST)))
+        if len(found) < spec["fewest"]:
+            raise ValueError("the download held only %d usable names, far fewer than a whole list holds, so it "
+                             "was taken to be broken" % len(found))
+        with site_lists_lock:
+            names_now = dict(S.site_names, **{kind: found})
+            built = build_services(named_services(), names_now)    # before anything is changed
+            save_site_list(spec["file"], found)
+            S.site_names = names_now
+            put_services(built)
+        rules_changed()            # block decisions may differ even if the list is the same size
+        S.site_state[kind] = "idle"
+        say("Downloaded the %s list from Steven Black's hosts project: %s names. It blocks only where it is "
+            "switched on." % (spec["name"], "{:,}".format(len(found))), flush=True)
+    except Exception as e:
+        S.site_state[kind], S.site_error[kind] = "error", error_words(e)
+        say("The %s list was not downloaded and put to use (%s). %s" % (
+            spec["name"], describe_error(e), "The list already on this computer is still in use."
+            if S.site_names.get(kind) else "There is still no such list on this computer."), flush=True)
+
+
+def error_words(e):
+    """What went wrong, for the page to show after "nothing was changed:": the error's own words,
+    or, where it has none (a Pi that ran out of memory raises an error with no words at all), a
+    plain sentence; never empty."""
+    said = " ".join(str(e).split())
+    if said:
+        return said
+    if isinstance(e, MemoryError):
+        return "this computer ran out of memory while putting the list to use"
+    return "something went wrong (%s)" % type(e).__name__
+
+
+def remove_site_list(kind):
+    """Stop using the list of one kind of site and delete the downloaded copy. Does nothing while a
+    download of it is under way, and returns False then; True otherwise. The made-up service stays
+    (site_services()), and so does every block and schedule that names it: from now on each is
+    said to be on with the list not on this computer (site_list_missing()), and blocks nothing
+    until the list is downloaded again. The dashboard's call warns first which rules lean on it
+    (leaning_on()); a line in the log says it was removed and how many rules name it.
+
+    The change to S.site_names, the new map and the deletion of the files are done holding
+    site_lists_lock, as update_site_list() does, so that a download of the other list finishing
+    at the same moment cannot put this list's names back in the map, or lose its own. The new
+    catalogue is built before anything is changed (build_services()), so a build that fails
+    raises with the list still in use and on disk."""
+    with site_lists_lock:
+        if S.site_state.get(kind) == "downloading":
+            return False
+        found = dict(S.site_names)
+        found.pop(kind, None)
+        built = build_services(named_services(), found)     # before anything is changed
+        S.site_names = found
+        put_services(built)
+        for path in (SITE_LISTS[kind]["file"], SITE_LISTS[kind]["file"] + ".new"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        S.site_state[kind], S.site_error[kind] = "idle", ""
+    rules_changed()
+    leaning = len(leaning_on(kind))
+    say("Removed the %s list. %s" % (SITE_LISTS[kind]["name"], "Nothing was switched on for it." if not leaning else
+        "%d %s name it; they stay switched on but block nothing until the list is downloaded again."
+        % (leaning, "rule or schedule" if leaning == 1 else "rules and schedules")), flush=True)
+    return True
+
+
+def site_list_missing(service):
+    """Is `service` one of the made-up kinds of site (SITE_LISTS) whose list is not on this
+    computer? Then a block or a schedule that names it blocks nothing, and must be said to."""
+    return service in SITE_LISTS and not S.site_names.get(service)
+
+
+def site_kind_of(domain):
+    """The kind of site (a key of SITE_LISTS) whose downloaded list holds this name or a name it
+    sits beneath, nearest first; '' when none does, or when any name it sits under belongs to a
+    named service (then that service's switch is what decides, and nothing here may let it
+    through). Reads S.dom2svc only."""
+    owners = [S.dom2svc.get(s) for s in suffixes(domain)]
+    if any(o and o not in SITE_LISTS for o in owners):
+        return ""
+    return next((o for o in owners if o), "")
+
+
+def site_listed_beneath(domain):
+    """The kind of site (a key of SITE_LISTS) whose list holds a name beneath this one
+    ("x.example.net" for "example.net"), or '' when none does. An allow on this name would let
+    that one through as well (decision() looks at every name a lookup sits beneath), so unblock()
+    does not add one without being asked with `kinds`. One dictionary lookup in S.site_parents
+    (built by use_services() with S.dom2svc, and replaced whole with it, so it is safe to read
+    without a lock), never a walk through the lists: api_blocked_recent() asks it for nearly every
+    advert row, every ten seconds while "Blocked in the last 10 minutes" is open, and a walk
+    through tens of thousands of names for each row would hold up the house's lookups. For
+    unblock() and "Blocked in the last 10 minutes" only, never on the lookup path."""
+    return S.site_parents.get(domain, "")
+
+
+def kind_that_blocks(domain, who, why, detail):
+    """The kind of site (a key of SITE_LISTS) whose list decision() blocked `domain` by for the
+    device `who`, given what decision() answered (`why`, `detail`); '' when it was not such a
+    list. For "Blocked in the last 10 minutes" (api_blocked_recent()), which must name the list
+    that blocked the name, not merely the nearest list that holds it: the two lists can hold names
+    at different levels ("foo.example.org" on one, "bets.foo.example.org" on the other), and
+    decision() goes on past a kind that is not switched on to the other kind's name above it.
+
+    For a block ('service') `detail` is the service's own name, so the kind is the one of that
+    name. For a schedule this walks the names as decision()'s service step does (nearest first;
+    the first one in the map that a block or a schedule in force reaches is the one that
+    decided): if that step changes, change this with it. Reads S only."""
+    if why == "service":
+        return next((kind for kind, spec in SITE_LISTS.items() if spec["name"] == detail), "")
+    if why != "schedule" or internet_cut(who):
+        return ""
+    scopes = scopes_for(who)
+    timed = [x for x in active_schedules() if x["scope"] in scopes]
+    for s in suffixes(domain):
+        svc = S.dom2svc.get(s)
+        if not svc:
+            continue
+        if any(svc in S.svc_blocks.get(sc, ()) for sc in scopes):
+            return ""
+        if any(svc in x["services"] for x in timed):
+            return svc if svc in SITE_LISTS else ""
+    return ""
+
+
+def scope_words(scope, start=True):
+    """Who a kept scope is, in plain words: "The whole house", "The Kids group" (with a small "the"
+    when `start` is false, for inside a sentence), or the device: its name, else the address it
+    has or last had (device_label()), else "A device with no name". A device QuietNet no longer
+    lists (forgotten, or merged into another) is "A device no longer listed (number 999)", and
+    rules an older database keeps under an address are "The device at 192.168.1.5": both words
+    true, where a bare number or address, or "a device with no name", would not be."""
+    the = "The " if start else "the "
+    if scope == "all":
+        return the + "whole house"
+    if scope.startswith("group:"):
+        return the + "%s group" % S.group_names.get(int(scope[6:]), "deleted")
+    who = scope_device(scope)
+    if isinstance(who, int):
+        if who in S.given:
+            return S.given[who]
+        if who not in S.device_kind:
+            return "%s device no longer listed (number %d)" % ("A" if start else "a", who)
+        return (device_addresses(who) + ["%s device with no name" % ("A" if start else "a")])[0]
+    if who is not None:
+        return S.given.get(who) or "%sdevice at %s" % (the, who)
+    return scope
+
+
+def leaning_on(kind):
+    """Every block and schedule that names this kind of site, in plain words, one line each: whom
+    a block is for ("The Kids group"), and each schedule by its name and whom it is for (and
+    whether it is switched off). For the warning before the list is removed (POST
+    /api/remove-list) and the notice on the Blocked list page while the list is not here. Reads S
+    only; never on the lookup path."""
+    out = []
+    for scope, services in sorted(list(S.svc_blocks.items()), key=lambda x: (x[0] != "all", x[0])):
+        if kind in services:
+            out.append(scope_words(scope))
+    for x in list(S.schedules):
+        if not x["off"] and kind in x["services"]:
+            out.append('The "%s" schedule, for %s%s' % (x["name"], scope_words(x["scope"], start=False),
+                                                         "" if x["enabled"] else " (switched off)"))
+    return out
+
+
+def site_lists_view():
+    """The status of each list of a kind of site, for GET /api/status: its made-up service's name,
+    whether it is on this computer, how many names it holds and when it was saved, the download's
+    state and error, and "used_by", every block and schedule that names it (leaning_on())."""
+    out = {}
+    for kind, spec in SITE_LISTS.items():
+        names_here = S.site_names.get(kind) or ()
+        out[kind] = {"name": spec["name"], "installed": bool(names_here), "count": len(names_here),
+                     "updated": os.path.getmtime(spec["file"]) if names_here and os.path.exists(spec["file"]) else None,
+                     "state": S.site_state.get(kind, "idle"), "error": S.site_error.get(kind, ""),
+                     "used_by": leaning_on(kind)}
+    return out
 
 
 # ------------------------------------------------------------------ DNS
@@ -10226,6 +10757,9 @@ def api_status():
         "amazon": {"installed": bool(S.junk_amazon), "count": len(S.junk_amazon),
                    "updated": os.path.getmtime(AMAZON_FILE) if os.path.exists(AMAZON_FILE) else None,
                    "state": S.amazon_state, "error": S.amazon_error},
+        # The lists of kinds of site ("adult", "gambling"), each as the others are, with the
+        # blocks and schedules that name it (site_lists_view).
+        "site_lists": site_lists_view(),
         "today": {"total": total, "blocked": blocked},
         "scan": dict(S.scan_info, state=S.scan_state, ts=S.scan_ts),
         "enforcer": dict(ENF.status() if ENF else {"available": False, "reason": "", "active": False},
@@ -10937,7 +11471,10 @@ def api_blocked_recent(minutes=BLOCKED_MINUTES):
       "n"        how many times it was refused in the period, and "last" when the newest was;
       "b", "why", "svc"   whether that device would be refused that name NOW, and why, exactly as
                  GET /api/activity gives them (decision(), worked out without the pause, as there);
-      "needed"   who needs that whole name for their own system (needed_by), or ''.
+      "needed"   who needs that whole name for their own system (needed_by), or '';
+      "kind"     the name of the list of a kind of site that blocks it now ("Adult sites"), when the
+                 block is that list's, switched on for the device or by a schedule, or ''. Such a
+                 name may be allowed for the whole house (POST /api/unblock with "kinds").
     The history has no record of why a lookup was refused, so the reason is today's, not the one
     at the time: a name refused by a bedtime that has since ended, or by a block since taken away,
     comes back with "b" false. Every row here was refused when it was made, so "b" false means
@@ -10993,6 +11530,20 @@ def api_blocked_recent(minutes=BLOCKED_MINUTES):
         who = g["address"] if g["device"] is None else g["device"]
         g["b"], g["why"], g["svc"] = decision(g["d"], who)
         g["needed"] = needed_by(g["d"])
+        # The name of the list of a kind of site that blocks it now (a block or a schedule of
+        # "Adult sites" or "Gambling", not an all-internet schedule), for the page to word the
+        # reason and offer Allow; '' otherwise. Taken from what decision() matched, never from the
+        # nearest list that holds the name (kind_that_blocks()).
+        kind = kind_that_blocks(g["d"], who, g["why"], g["svc"]) if g["b"] else ""
+        g["kind"] = SITE_LISTS[kind]["name"] if kind else ""
+        # The list of a kind of site that holds the name (or a name beneath it) on a row the
+        # advert list refused: an Allow there lets it through only when it says so (unblock()),
+        # so the page names that list in its question and sends "kinds".
+        listed = ""
+        if g["b"] and g["why"] == "list":
+            bare = clean_domain(g["d"]) or g["d"]      # what the page's Allow will send, as unblock() gets it
+            listed = site_kind_of(bare) or site_kind_of("www." + bare) or site_listed_beneath(bare)
+        g["listed"] = SITE_LISTS[listed]["name"] if listed else ""
     return {"minutes": minutes, "now": now, "rows": rows[:BLOCKED_GROUPS], "cut": cut or left_out > 0,
             "from": found[-1][0] if cut else since, "left_out": left_out}
 
@@ -11012,7 +11563,9 @@ def api_groups():
     """GET /api/groups: every group with its members and switches, in name order. "devices" is the
     members' device numbers; "members" the address each is listed under now ('' for a member with
     no address of its own now), so its length is the number of members. On an older database not
-    moved to the device tables yet the members are addresses and "devices" is empty."""
+    moved to the device tables yet the members are addresses and "devices" is empty. "missing"
+    names each kind of site blocked for the group whose list is not on this computer ("Adult
+    sites"), which blocks nothing though it is counted in "services"."""
     out = []
     for gid, name in sorted(S.group_names.items(), key=lambda x: x[1].lower()):
         scope = "group:%d" % gid
@@ -11020,7 +11573,11 @@ def api_groups():
         numbers = sorted(who for who in keys if isinstance(who, int))
         members = sorted([(device_addresses(n) + [""])[0] for n in numbers] + [who for who in keys if isinstance(who, str)])
         out.append({"id": gid, "name": name, "off": scope in S.off, "members": members, "devices": numbers,
-                    "services": len(S.svc_blocks.get(scope, ()))})
+                    "services": len(S.svc_blocks.get(scope, ())),
+                    # The kinds of site blocked for the group whose list is not on this computer, by
+                    # name: counted among "services", but blocking nothing (site_list_missing()).
+                    "missing": [S.svc_names.get(v, v) for v in sorted(S.svc_blocks.get(scope, ()))
+                                if site_list_missing(v)]})
     return out
 
 
@@ -11030,7 +11587,9 @@ def api_controls(scope):
     house, from its group and, while it may be another device with a new hardware address
     (S.provisional), from that device and its group. "safe" says, for "search" and "youtube"
     ("Safer searching"), whether it is on for this scope itself ("on") and, if it reaches it from
-    elsewhere, from where ("from", worded as for a blocked service: "for the whole house")."""
+    elsewhere, from where ("from", worded as for a blocked service: "for the whole house").
+    Each made-up kind of site ("adult", "gambling") also carries "missing": true while its list
+    is not on this computer, when a switch that reads on blocks nothing (site_list_missing())."""
     inherited = []
     if scope != "all":
         inherited.append("all")
@@ -11048,6 +11607,10 @@ def api_controls(scope):
             if sch:
                 why = 'by the "%s" schedule' % sch["name"]
         services[v["id"]] = {"on": v["id"] in own, "from": why}
+        if v.get("list"):
+            # A kind of site whose list is not on this computer blocks nothing, on or not: said
+            # wherever the switch is shown, never left to read as "Blocked" alone.
+            services[v["id"]]["missing"] = site_list_missing(v["id"])
     off_from = ""
     off_via = next((sc for sc in inherited if sc in S.off), None)
     sch = next((x for x in timed if x["off"]), None)
@@ -11085,14 +11648,17 @@ def api_schedules():
     would not be true and the page words them by the window's end instead. "mark" says what the
     schedule is (schedule_mark()) and "opens" when the window a press would ease opened or opens
     (ease_opens(), null for none): the page sends both back with a press that gives time off, so
-    that a press from a page that is out of date is refused (ease_schedule())."""
+    that a press from a page that is out of date is refused (ease_schedule()). "missing" names
+    each kind of site the schedule blocks whose list is not on this computer ("Adult sites"), of
+    which it blocks nothing (site_list_missing()); it is empty otherwise."""
     now, out = time.time(), []
     for x in S.schedules:
         who = scope_device(x["scope"])
         shown = {k: v for k, v in x.items() if k != "ease"}       # the ease is given as the page reads it
         out.append(dict(shown, scope=shown_scope(x["scope"]), device=who if isinstance(who, int) else None,
                         active=schedule_in_force_now(x, now), eased=eased_view(x, now), offer=ease_offer(x, now),
-                        morning=morning_end(x, now), mark=schedule_mark(x), opens=ease_opens(x, now)))
+                        morning=morning_end(x, now), mark=schedule_mark(x), opens=ease_opens(x, now),
+                        missing=[S.svc_names.get(v, v) for v in x["services"] if site_list_missing(v)]))
     return out
 
 
@@ -11487,7 +12053,10 @@ class Web(BaseHTTPRequestHandler):
         elif url.path == "/api/rules":
             self.send_json(api_rules())
         elif url.path == "/api/services":
-            self.send_json([{"id": v["id"], "name": v["name"], "cat": v["cat"]} for v in S.services])
+            # A made-up kind of site (adult sites, gambling) is marked "list": its switch blocks
+            # what a downloaded list names, and the page says so (and when the list is missing).
+            self.send_json([dict({"id": v["id"], "name": v["name"], "cat": v["cat"]},
+                                 **({"list": True} if v.get("list") else {})) for v in S.services])
         elif url.path == "/api/groups":
             self.send_json(api_groups())
         elif url.path == "/api/schedules":
@@ -11574,7 +12143,15 @@ class Web(BaseHTTPRequestHandler):
             who = needed_by(domain) if path == "/api/block" else ""
             if who and body.get("sure") is not True:
                 return self.send_json({"error": needed_refusal(who), "needed": who, "domain": domain}, 409)
-            {"/api/block": block, "/api/unblock": unblock, "/api/forget": forget}[path](domain)
+            if path == "/api/unblock":
+                # "kinds": exactly true, from "Allow" on a row blocked by a list of a kind of site
+                # (adult sites, gambling), or on an advert-list row whose name such a list holds
+                # ("listed" in GET /api/blocked-recent), which asks first: see unblock().
+                refused = unblock(domain, kinds=body.get("kinds") is True)
+                if refused:
+                    return self.send_json({"error": refused, "domain": domain}, 409)
+            else:
+                {"/api/block": block, "/api/forget": forget}[path](domain)
             return self.send_json({"ok": True, "domain": domain})
         if path == "/api/device-name":
             # The device is named by its number ("device") or by the address it is listed under
@@ -11880,11 +12457,28 @@ class Web(BaseHTTPRequestHandler):
             elif which == "community":
                 if S.list_state != "downloading":
                     threading.Thread(target=update_community_list, daemon=True).start()
+            elif isinstance(which, str) and which in SITE_LISTS:
+                if S.site_state.get(which) != "downloading":
+                    threading.Thread(target=update_site_list, args=(which,), daemon=True).start()
             else:
                 return self.send_error(400)
             return self.send_json({"ok": True})
         if path == "/api/remove-list":
-            remove = {"amazon": remove_amazon_list, "makers": remove_makers_list}.get(body.get("list"))
+            which = body.get("list")
+            if isinstance(which, str) and which in SITE_LISTS:
+                # A list that blocks or schedules name is not removed until the person has seen
+                # which, and said they are sure ("sure": exactly true). The check is here, not in
+                # the page, so it holds through the relay too.
+                leaning = leaning_on(which)
+                if leaning and body.get("sure") is not True:
+                    name = SITE_LISTS[which]["name"]
+                    return self.send_json({"error": '"%s" is switched on for these. If the list is removed they stay '
+                                           "switched on but block nothing, until the list is downloaded again."
+                                           % name, "used_by": leaning, "list": which}, 409)
+                remove = functools.partial(remove_site_list, which)
+            else:
+                remove = {"amazon": remove_amazon_list, "makers": remove_makers_list}.get(which) \
+                    if isinstance(which, str) else None
             if remove is None:
                 return self.send_error(400)
             if not remove():
