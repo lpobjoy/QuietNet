@@ -207,6 +207,11 @@ a{color:var(--accent)}
 .switch input:checked+span{background:var(--accent)}
 .switch input:checked+span::after{left:24px;background:var(--knob-on)}
 .switch input:focus-visible+span{outline:var(--focus-w) solid var(--focus);outline-offset:2px}
+.switch input:disabled{cursor:default}
+.switch input:disabled+span{opacity:.65}
+.safe-row{display:flex;align-items:center;gap:12px;margin:12px 0}
+.safe-row h3{margin:0 0 4px}
+.safe-part>.meta{margin-top:8px}
 
 input[type=search],input[type=text],input[type=time],select{min-height:44px;border:1px solid var(--field-line);background:var(--field-bg);color:var(--ink);
   border-radius:var(--r-md);padding:8px 12px;min-width:0;max-width:100%}
@@ -681,10 +686,10 @@ details li{margin:4px 0}
 /* Safari before 14.1 ignores 'gap' on flex rows. The script adds 'nogap' to the page when the
    browser cannot do it, and these margins space the rows out instead. */
 .nogap .top>*,.nogap .logo>*,.nogap .tabs>*,.nogap .notice.flex>*,.nogap .row>*,.nogap .controls>*,.nogap .pagehead>*,
-.nogap .item .top>*,.nogap .item-actions>*,.nogap label.check>*,.nogap .daychips>*,.nogap .chips>*,.nogap .theme-opt>*,.nogap .sched>*,.nogap .house-acts>*,.nogap .ease-btns>*{margin-right:10px}
+.nogap .item .top>*,.nogap .item-actions>*,.nogap label.check>*,.nogap .daychips>*,.nogap .chips>*,.nogap .theme-opt>*,.nogap .sched>*,.nogap .house-acts>*,.nogap .ease-btns>*,.nogap .safe-row>*{margin-right:10px}
 .nogap .top>:last-child,.nogap .logo>:last-child,.nogap .tabs>:last-child,.nogap .notice.flex>:last-child,.nogap .row>:last-child,
 .nogap .controls>:last-child,.nogap .pagehead>:last-child,.nogap .item .top>:last-child,.nogap .item-actions>:last-child,
-.nogap label.check>:last-child,.nogap .daychips>:last-child,.nogap .chips>:last-child,.nogap .theme-opt>:last-child,.nogap .sched>:last-child,.nogap .house-acts>:last-child,.nogap .ease-btns>:last-child{margin-right:0}
+.nogap label.check>:last-child,.nogap .daychips>:last-child,.nogap .chips>:last-child,.nogap .theme-opt>:last-child,.nogap .sched>:last-child,.nogap .house-acts>:last-child,.nogap .ease-btns>:last-child,.nogap .safe-row>:last-child{margin-right:0}
 .nogap .row>*,.nogap .controls>*,.nogap .daychips>*,.nogap .notice.flex>*,.nogap .chips>*,.nogap .item-actions>*,.nogap .house-acts>*,.nogap .ease-btns>*{margin-top:3px;margin-bottom:3px}
 .nogap .btn>.ico,.nogap .tab>.ico{margin-right:8px}
 </style>
@@ -1160,10 +1165,68 @@ function controls(scope, what){
         <p class="meta">${blocked.length ? 'Blocked:' : 'Nothing blocked.'}</p></div>
         <button class="btn" data-act="svctoggle">${S.svcOpen ? 'Done' : 'Choose services'}</button></div>
       ${blocked.length ? `<ul class="chips">${blocked.map(tag).join('')}</ul>` : ''}${grid}</div>
+    ${safeSearching(scope, what, c)}
     <div class="part sched-part"><h2>Schedules</h2>${scheds}${easeReach(mine)}
       <p class="meta">Want this to happen automatically, like at bedtime?
         <button class="btn link" data-act="schednew" data-scope="${esc(scope)}">Set a schedule</button></p></div>
     <p class="part foot meta">Blocks, schedules and the kill switch take a couple of minutes to bite.</p></section>`;
+}
+
+/* ---------- Safer searching: safe search and YouTube Restricted Mode ----------
+   Two switches in a part of their own on the rules of the whole house, a group and a device
+   (controls()). The Pi answers a lookup of Google, Bing, DuckDuckGo or YouTube from a device it is
+   on for with the makers' own safe addresses, so the device cannot switch it back. Each switch is
+   on for this scope itself (x.on), or reaches it from the whole house or its group (x.from), and
+   is then shown on, with where from, and changed there, as a blocked service is. An older Pi sends
+   no c.safe, and then there is no part. What it cannot reach is said on the card itself, and the
+   devices it may not reach are named (safeReach()) by the home page's own tests, v6Bypass() and
+   notUsingQuietNet(): no second test of either is written here. On a group's page, on the whole
+   house's rules (the Blocked list page) and on a device's page that line is in a part of its own,
+   filled by drawGroup(), drawHouseRules() and drawDeviceRules(), because it is about devices:
+   drawn into the view's text, a device coming or going would redraw every switch and service there
+   and take the keyboard off it, and on a device's page, which a soft refresh does not draw again,
+   it would stand still until the next full refresh. */
+const SAFE_KINDS = ['search', 'youtube'];
+function safeSearching(scope, what, c){
+  if(!c.safe) return '';
+  const row = (key, title, line) => {
+    const x = c.safe[key] || {}, from = !!x.from && !x.on;
+    return `<div class="safe-row"><div class="grow"><h3>${title}</h3><p class="meta">${line}</p>
+      ${x.from ? `<p class="meta">${from ? `On ${esc(x.from)}, so it is changed there.`
+        : `Also on ${esc(x.from)}, which still applies if it is switched off here.`}</p>` : ''}</div>
+      <label class="switch"><input type="checkbox" class="safeSwitch" data-scope="${esc(scope)}" data-what="${esc(key)}"
+        ${x.on || from ? 'checked' : ''} ${from ? 'disabled' : ''} aria-label="${esc(title)} for ${esc(what)}"><span></span></label></div>`;
+  };
+  return `<div class="part safe-part"><h2>Safer searching</h2>
+    ${row('search', 'Safe search on Google, Bing and DuckDuckGo',
+      'Search results leave out explicit pictures, videos and sites, and it cannot be switched off on the device.')}
+    ${row('youtube', 'YouTube Restricted Mode',
+      'YouTube hides videos it has marked unsuitable for children. That is YouTube\'s own judgement, and it misses some. It also hides comments.')}
+    <p class="meta">Only reaches a device whose lookups reach QuietNet: not a phone on mobile data, not a device using a VPN, and not a device marked Can bypass over IPv6.</p>
+    <div id="safeReach"></div>
+    <p class="meta">Other search engines, such as Brave Search, Startpage and Ecosia, have no setting QuietNet can lock, so their results are not changed.</p></div>`;
+}
+// Is either switch on for this scope, its own or from elsewhere?
+function safeOn(c){ return !!(c && c.safe && SAFE_KINDS.some(k => c.safe[k] && (c.safe[k].on || c.safe[k].from))); }
+// The cards a switch for this scope reaches: every device for the whole house, a group's members,
+// or the open device's own card.
+function safeCovers(scope){
+  if(scope === 'all') return S.devices;
+  if(scope.startsWith('group:')){ const g = S.groups.find(x => 'group:' + x.id === scope); return g ? groupMembers(g) : []; }
+  const d = cardOf(S.device);
+  return d ? [d] : [];
+}
+// The devices a switch that is on here may not reach, named (escaped, three at the most, by
+// namesInLine()): those marked "Can bypass over IPv6" and those on the network with no lookup on
+// record in the last day. '' while neither switch is on, and for this computer and the router.
+function safeReach(scope){
+  if(!safeOn(S.ctl[scope])) return '';
+  const covered = safeCovers(scope).filter(d => !notCounted(d));
+  const bypass = covered.filter(d => v6Bypass(d)), silent = covered.filter(d => !v6Bypass(d) && notUsingQuietNet(d));
+  const lines = [];
+  if(bypass.length) lines.push(`${namesInLine(bypass)} ${wordFor(bypass, 'is', 'are')} marked Can bypass over IPv6: ${wordFor(bypass, 'its', 'their')} searches can go round QuietNet, so this may not reach ${wordFor(bypass, 'it', 'them')}.`);
+  if(silent.length) lines.push(`QuietNet has no record of ${namesInLine(silent)} asking anything in the last day, so this may not reach ${wordFor(silent, 'it', 'them')}.`);
+  return lines.length ? `<p class="notice warn">${lines.join('<br>')}</p>` : '';
 }
 
 /* ---------- Find a device: the search box and four filters above the device list ----------
@@ -2527,7 +2590,7 @@ function groupRow(d, g, inGroup){
       <div class="meta">${meta}</div></div>
     <div class="item-actions">${buttons}</div></div></li>`;
 }
-// The frame of a group's page: everything but the three parts drawGroup fills. It reads the
+// The frame of a group's page: everything but the four parts drawGroup fills. It reads the
 // group and its rules, and nothing about any device.
 function viewGroup(){
   const g = S.groups.find(x => x.id === S.group);
@@ -2549,17 +2612,29 @@ function viewGroup(){
       <p class="meta">Not seeing a device? Use <button class="btn link" data-act="tab" data-tab="home">Find devices on my network</button> on the Devices page.</p>
     </section>`;
 }
-// Fill a group's page's three parts from the device list: the line, the group's devices and the
-// rest. Each is replaced only when its own text has changed, so the rules above are left alone.
+// Fill a group's page's four parts from the device list: the line, the devices "Safer searching"
+// may not reach (safeReach), the group's devices and the rest. Each is replaced only when its own
+// text has changed, so the rules above are left alone.
 function drawGroup(){
   const g = S.groups.find(x => x.id === S.group);
   if(!g) return;
   const inside = groupMembers(g), others = byName(S.devices.filter(d => d.group !== g.id));
   drawPart('groupReach', reachLine(inside));
+  drawPart('safeReach', safeReach('group:' + g.id));
   drawPart('groupInside', inside.map(d => groupRow(d, g, true)).join('') || '<li class="empty">No devices in this group yet.</li>');
   drawPart('groupOthers', others.map(d => groupRow(d, g, false)).join('')
     || `<li class="empty">${S.devices.length ? 'Every device QuietNet knows is already in this group.' : 'No devices found yet.'}</li>`);
 }
+
+// Fill the one part of the whole house's rules (the Blocked list page, viewRules()) that is about
+// devices: those "Safer searching" may not reach (safeReach). Replaced only when its own text has
+// changed (drawPart()), so a device coming or going, or being marked "Can bypass over IPv6", leaves
+// the rest of the view, its switches and its services, where they are, with the keyboard on them.
+function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }
+// The same for a device's own page: the devices "Safer searching" may not reach (the device itself,
+// or nothing). Called after every render and every soft refresh of the page (softRender(), which
+// draws only the activity list there), so the line stays current without the view being drawn again.
+function drawDeviceRules(){ drawPart('safeReach', safeReach(scopeOf(S.device))); }
 
 /* ---------- Schedules ---------- */
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -3553,6 +3628,8 @@ function render(){
   if($('namingRows')) drawNaming();       // and so for "Name your devices": its rows are kept, and brought up to date in place
   if($('blockedRows')) drawBlocked();     // and for "Blocked in the last 10 minutes": rows kept, new ones announced
   if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
+  if(S.tab === 'rules') drawHouseRules(); // and the whole house's rules: the devices Safer searching may not reach
+  if(S.tab === 'home' && S.device) drawDeviceRules();   // and so for a device's own page
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
   fillEaseSaid();                         // what the last "15 more minutes" or "Back on now" did, as text
 }
@@ -3565,12 +3642,15 @@ function softRender(){
   // as on every page.) Nor does "Blocked in the last 10 minutes": drawBlocked() replaces no row,
   // button or link, so the keyboard stays where it is. Nor does a group's page: what it says about
   // its devices is in parts of its own (drawGroup), so a device coming or going leaves its rules,
-  // their switches and their buttons where they are.
+  // their switches and their buttons where they are. Nor do the whole house's rules: the one thing
+  // there about devices is in a part of its own (drawHouseRules). A device's own page is not drawn
+  // again here at all: only its activity list (drawList()) and the devices Safer searching may not
+  // reach (drawDeviceRules()), each a part of its own, are brought up to date.
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;
   if(a && (a.id === 'addBox' || a.tagName === 'SELECT')) return;
-  if(S.tab === 'home' && S.device && $('list')) drawList();
+  if(S.tab === 'home' && S.device && $('list')){ drawList(); drawDeviceRules(); }
   else if(S.tab !== 'setup' && !document.querySelector('details[open]')) render();
 }
 // The 4-second timer passes tick=true. A tick is skipped while the last refresh is still waiting
@@ -3607,7 +3687,9 @@ async function refresh(hard, tick){
     // never on the timer. An address that won't do keeps the last good commands and shows why.
     if(S.tab === 'setup' && !tick) jobs.push(fetchFixedAddress());
     let devices = Promise.resolve();
-    if(S.tab === 'home' || S.tab === 'groups' || S.tab === 'schedules'){
+    // The Blocked list page holds the whole house's rules, whose "Safer searching" names the
+    // devices it may not reach (safeReach), so it needs the list too.
+    if(S.tab === 'home' || S.tab === 'groups' || S.tab === 'schedules' || S.tab === 'rules'){
       // The Pi lists by device: one entry, so one card, for each. ?all=1 asks for the devices
       // with no address of their own now as well (one that has left, and whose address went to
       // another device): its name, rules and history are kept under its number (d.id), and its
@@ -4070,9 +4152,17 @@ const actions = {
         intro:'It becomes a device of its own again. Do the rules go with it?',
         blocks:[{head:'What ' + p.label + ' carries now', none:'Nothing of its own: only what is set for the whole house.',
                  lines:(p.rules || []).map(t => ({text:t}))}].concat(separateHeld(p)),
+        // "Safer searching" stays on for the separated hardware address whichever is chosen (the
+        // Pi says so in its own note, and lists it in p.safe: what is on for the device and what
+        // reaches it from its group), so "no rules" must not read as none. With no rules it is
+        // kept as the separated device's own switch, which is so whether it came from the device
+        // or from the group it is not put in.
         notes:(p.notes || []).concat([(p.held || []).length
-          ? 'With the same rules, the separated device gets a copy of what ' + p.label + ' carries. With no rules, it gets none of that. Either way, what applies for now goes on applying to both until you answer "Same device?".'
-          : 'With the same rules, the separated device gets a copy of everything listed above. With no rules, only what is set for the whole house applies to it.']),
+          ? 'With the same rules, the separated device gets a copy of what ' + p.label + ' carries. With no rules, it gets none of that'
+            + ((p.safe || []).length ? ' but Safer searching (see above), as a switch of its own' : '') + '. Either way, what applies for now goes on applying to both until you answer "Same device?".'
+          : 'With the same rules, the separated device gets a copy of everything listed above. '
+            + ((p.safe || []).length ? 'With no rules, it keeps Safer searching (see above) as a switch of its own, and otherwise only what is set for the whole house applies to it.'
+                                     : 'With no rules, only what is set for the whole house applies to it.')]),
         buttons:[{label:'Separate, with the same rules', value:'copy'}, {label:'Separate, with no rules', value:'none'}]});
       if(!rules) return;
       try{ await api('/api/separate', {device:id, mac:d.mac, rules, seen:p.marker}); return refresh(true); }
@@ -4233,6 +4323,19 @@ document.addEventListener('change', async e => {
   if(e.target.id === 'ipv6SteerSwitch'){ await api('/api/ipv6-steer-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'dnsAnnounceSwitch'){ await api('/api/dns-announce-switch', {on:e.target.checked}).catch(oops); refresh(); }
   if(e.target.id === 'enforceSwitch'){ await api('/api/enforce', Object.assign(byDevice(S.device), {on:e.target.checked})).catch(oops); refresh(true); }
+  if(e.target.classList.contains('safeSwitch')){
+    // "Safer searching": the Pi's sentence is shown if it refuses. The view is drawn again after,
+    // so the keyboard is put back on the same switch, unless it has been moved meanwhile. A view
+    // whose text has not changed (a refused change) is not drawn again, so each switch is set back
+    // to what the Pi said, as drawn (defaultChecked), never left as it was clicked.
+    const {scope, what} = e.target.dataset;
+    await api('/api/safe-mode', {scope, what, on:e.target.checked}).catch(oops);
+    await refresh(true);
+    const switches = [...document.querySelectorAll('.safeSwitch')];
+    switches.forEach(x => { x.checked = x.defaultChecked; });
+    const a = document.activeElement, back = switches.find(x => x.dataset.scope === scope && x.dataset.what === what);
+    if(back && (!a || a === document.body)) back.focus();
+  }
   if(e.target.id === 'netSwitch'){ await api('/api/internet', {scope:e.target.dataset.scope, off:!e.target.checked}).catch(oops); refresh(true); }
   if(e.target.id === 'newGroupSel'){ await api('/api/new-device-group', {group:e.target.value ? +e.target.value : null}).catch(oops); e.target.blur(); refresh(true); }
   if(e.target.id === 'groupSel'){ await api('/api/device-group', Object.assign(byDevice(S.device), {group:e.target.value ? +e.target.value : null})).catch(oops); e.target.blur(); refresh(true); }

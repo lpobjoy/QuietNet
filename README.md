@@ -12,6 +12,7 @@ See what every device in your home is talking to, block the adverts and trackers
 - **Blocks whole apps and services** — Fortnite, Roblox, YouTube, Netflix, Disney+, TikTok, Snapchat, Discord and more.
 - **Rules for one device, a group, or the whole house** — make a "Kids" or "TVs" group and control them together.
 - **Internet on/off switch** for any device or group.
+- **Safer searching** — lock safe search on Google, Bing and DuckDuckGo, and YouTube's Restricted Mode, for the whole house, a group or a device, so it cannot be switched off on the device. It is the makers' own filter, and reaches only devices whose lookups reach QuietNet (not mobile data or a VPN).
 - **Schedules** — block apps, services or all internet automatically at set times (bedtime, homework, school nights), per device, group or whole house. A schedule can be bent for one night without switching it off: "15 more minutes", "An hour more" or "Not tonight", from its row, beside a group's or a device's rules, or from the top of the home page while it is on. It comes back on by itself; "Back on now" ends the time off early.
 - **Kill switch** — one button stops all internet everywhere until you turn it back on.
 - **Cut live connections** (Raspberry Pi) — optionally stop a device even mid-stream, not just new connections. See below.

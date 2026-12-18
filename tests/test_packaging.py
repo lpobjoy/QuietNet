@@ -3685,6 +3685,240 @@ class DashboardBedtimeEase(unittest.TestCase):
         self.assertNotRegex(rules, r"#[0-9a-fA-F]{3,6}\b|rgb|--[a-z-]+:")
 
 
+class DashboardSaferSearching(unittest.TestCase):
+    """"Safer searching" on the rules of the whole house, a group and a device: two switches,
+    what each does and cannot do, where an inherited one comes from, and the devices it may not
+    reach. These checks read the page's text; the page was also tried by hand (docs/TESTING.md,
+    step 121)."""
+
+    PARTS = ("safeSearching", "safeOn", "safeCovers", "safeReach", "drawHouseRules", "drawDeviceRules")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    def listener(self):
+        """The script that sends a switch's change to the Pi."""
+        start = self.page.index("  if(e.target.classList.contains('safeSwitch')){")
+        return self.page[start:self.page.index("\n  }\n", start)]
+
+    # ----- where it is
+
+    def test_the_part_is_on_the_rules_of_the_whole_house_a_group_and_a_device(self):
+        controls = self.part("controls")
+        self.assertIn("${safeSearching(scope, what, c)}", controls)
+        self.assertLess(controls.index("${safeSearching(scope, what, c)}"), controls.index('<div class="part sched-part">'))
+        for caller in ("controls(scopeOf(S.device), 'this device')", "controls('group:' + g.id, 'this group')",
+                       "controls('all', 'the whole house')"):
+            self.assertIn(caller, self.page)
+
+    def test_an_older_pi_that_sends_no_switches_gets_no_part(self):
+        self.assertIn("if(!c.safe) return '';", self.part("safeSearching"))
+
+    def test_the_part_is_headed_safer_searching(self):
+        self.assertIn('<div class="part safe-part"><h2>Safer searching</h2>', self.part("safeSearching"))
+
+    # ----- the words
+
+    def test_the_search_switch_says_what_it_does(self):
+        text = self.part("safeSearching")
+        self.assertIn("row('search', 'Safe search on Google, Bing and DuckDuckGo',", text)
+        self.assertIn("'Search results leave out explicit pictures, videos and sites, and it cannot be switched off on the device.'",
+                      text)
+
+    def test_the_youtube_switch_says_whose_judgement_it_is_and_that_it_misses_some(self):
+        text = self.part("safeSearching")
+        self.assertIn("row('youtube', 'YouTube Restricted Mode',", text)
+        self.assertIn("'YouTube hides videos it has marked unsuitable for children. That is YouTube\\'s own judgement, "
+                      "and it misses some. It also hides comments.'", text)
+
+    def test_the_card_says_which_devices_it_cannot_reach(self):
+        self.assertIn("Only reaches a device whose lookups reach QuietNet: not a phone on mobile data, not a device using "
+                      "a VPN, and not a device marked Can bypass over IPv6.", self.part("safeSearching"))
+
+    def test_the_card_names_the_search_engines_that_cannot_be_forced(self):
+        self.assertIn("Other search engines, such as Brave Search, Startpage and Ecosia, have no setting QuietNet can lock, "
+                      "so their results are not changed.", self.part("safeSearching"))
+
+    def test_nothing_new_is_offered_for_the_engines_that_cannot_be_forced(self):
+        services = json.loads(read("services.json"))
+        names = json.dumps(services).lower()
+        for engine in ("brave", "startpage", "ecosia"):
+            self.assertNotIn(engine, names)
+
+    def separate_dialog(self):
+        """The script of "Separate" beside one of a device's hardware addresses."""
+        start = self.page.index("  async separate(d){")
+        return self.page[start:self.page.index("\n  },\n", start)]
+
+    def test_the_separate_dialog_says_safer_searching_stays_as_a_switch_of_its_own_with_no_rules(self):
+        self.assertIn("? 'With no rules, it keeps Safer searching (see above) as a switch of its own, and otherwise only "
+                      "what is set for the whole house applies to it.'", self.separate_dialog())
+
+    def test_the_separate_dialog_says_safer_searching_stays_as_a_switch_of_its_own_when_rules_are_held_to_it(self):
+        self.assertIn("With no rules, it gets none of that'\n            + ((p.safe || []).length ? ' but Safer searching "
+                      "(see above), as a switch of its own' : '') + '.", self.separate_dialog())
+
+    def test_the_separate_dialog_says_only_the_whole_house_when_safer_searching_is_not_on(self):
+        self.assertIn("(p.safe || []).length ? 'With no rules, it keeps Safer searching", self.separate_dialog())
+        self.assertIn(": 'With no rules, only what is set for the whole house applies to it.')", self.separate_dialog())
+
+    # ----- the switches
+
+    def test_each_switch_carries_its_scope_and_kind(self):
+        self.assertIn('<input type="checkbox" class="safeSwitch" data-scope="${esc(scope)}" data-what="${esc(key)}"',
+                      self.part("safeSearching"))
+
+    def test_each_switch_is_named_for_what_and_whom(self):
+        self.assertIn('aria-label="${esc(title)} for ${esc(what)}"', self.part("safeSearching"))
+
+    def test_each_switch_is_a_real_checkbox_a_keyboard_can_reach(self):
+        text = self.part("safeSearching")
+        self.assertIn('<label class="switch"><input type="checkbox"', text)
+        self.assertNotIn("tabindex", text)
+
+    def test_a_switch_on_here_is_shown_on(self):
+        self.assertIn("${x.on || from ? 'checked' : ''}", self.part("safeSearching"))
+
+    def test_a_switch_on_only_elsewhere_is_shown_on_and_cannot_be_changed_here(self):
+        text = self.part("safeSearching")
+        self.assertIn("from = !!x.from && !x.on;", text)
+        self.assertIn("${from ? 'disabled' : ''}", text)
+
+    def test_a_switch_on_only_elsewhere_says_where(self):
+        self.assertIn("`On ${esc(x.from)}, so it is changed there.`", self.part("safeSearching"))
+
+    def test_a_switch_on_here_and_elsewhere_says_switching_it_off_here_leaves_it_on(self):
+        self.assertIn("`Also on ${esc(x.from)}, which still applies if it is switched off here.`", self.part("safeSearching"))
+
+    def test_a_change_is_sent_to_the_pi_with_scope_kind_and_on(self):
+        self.assertIn("await api('/api/safe-mode', {scope, what, on:e.target.checked}).catch(oops);", self.listener())
+
+    def test_a_refusal_shows_the_pis_sentence(self):
+        self.assertIn(".catch(oops)", self.listener())
+        self.assertIn("text:e.message", self.page[self.page.index("const oops ="):])
+
+    def test_the_rules_are_drawn_again_after_a_change(self):
+        self.assertIn("await refresh(true);", self.listener())
+
+    def test_a_refused_change_puts_the_switch_back_as_the_pi_said(self):
+        listener = self.listener()
+        self.assertIn("switches.forEach(x => { x.checked = x.defaultChecked; });", listener)
+        self.assertLess(listener.index("await refresh(true);"), listener.index("x.checked = x.defaultChecked"))
+
+    def test_the_keyboard_is_put_back_on_the_switch_after_a_change(self):
+        listener = self.listener()
+        self.assertIn("switches.find(x => x.dataset.scope === scope && x.dataset.what === what)", listener)
+        self.assertIn("if(back && (!a || a === document.body)) back.focus();", listener)
+
+    # ----- the devices it may not reach
+
+    def test_the_devices_named_are_found_by_the_home_pages_own_tests(self):
+        reach = self.part("safeReach")
+        self.assertIn("covered.filter(d => v6Bypass(d))", reach)
+        self.assertIn("covered.filter(d => !v6Bypass(d) && notUsingQuietNet(d))", reach)
+
+    def test_no_device_is_named_while_neither_switch_is_on(self):
+        self.assertIn("if(!safeOn(S.ctl[scope])) return '';", self.part("safeReach"))
+        self.assertIn("SAFE_KINDS.some(k => c.safe[k] && (c.safe[k].on || c.safe[k].from))", self.part("safeOn"))
+
+    def test_this_computer_and_the_router_are_never_named(self):
+        self.assertIn("safeCovers(scope).filter(d => !notCounted(d))", self.part("safeReach"))
+
+    def test_the_names_are_escaped_and_three_at_the_most(self):
+        reach = self.part("safeReach")
+        self.assertIn("${namesInLine(bypass)}", reach)
+        self.assertIn("${namesInLine(silent)}", reach)
+        self.assertIn("const shown = list.slice(0, NAMES_IN_A_LINE).map(d => esc(pickerLabel(d)))", self.part("namesInLine"))
+        self.assertIn("const NAMES_IN_A_LINE = 3;", self.page)
+
+    def test_a_device_marked_can_bypass_over_ipv6_is_named_as_such(self):
+        self.assertIn("marked Can bypass over IPv6: ${wordFor(bypass, 'its', 'their')} searches can go round QuietNet, "
+                      "so this may not reach ${wordFor(bypass, 'it', 'them')}.", self.part("safeReach"))
+
+    def test_a_device_not_using_quietnet_is_named_as_such(self):
+        self.assertIn("QuietNet has no record of ${namesInLine(silent)} asking anything in the last day, so this may not "
+                      "reach ${wordFor(silent, 'it', 'them')}.", self.part("safeReach"))
+
+    def test_the_whole_house_covers_every_device_a_group_its_members_and_a_device_itself(self):
+        covers = self.part("safeCovers")
+        self.assertIn("if(scope === 'all') return S.devices;", covers)
+        self.assertIn("return g ? groupMembers(g) : [];", covers)
+        self.assertIn("const d = cardOf(S.device);", covers)
+
+    def test_the_whole_houses_rules_page_has_the_device_list_to_name_them_by(self):
+        self.assertIn("if(S.tab === 'home' || S.tab === 'groups' || S.tab === 'schedules' || S.tab === 'rules'){", self.page)
+
+    def test_on_a_groups_page_the_devices_are_named_in_a_part_of_their_own(self):
+        self.assertIn('<div id="safeReach"></div>', self.part("safeSearching"))
+        self.assertIn("drawPart('safeReach', safeReach('group:' + g.id));", self.part("drawGroup"))
+
+    def test_the_whole_houses_rules_carry_no_device_in_the_views_own_text(self):
+        # Drawn into the view's text, a device marked "Can bypass over IPv6" (or no longer) would
+        # make render() replace the whole Blocked list page, and the keyboard would leave a switch.
+        self.assertIn('<div id="safeReach"></div>', self.part("safeSearching"))
+
+    def test_no_page_draws_the_devices_into_the_views_own_text(self):
+        # A device's page as well: there a soft refresh never draws the view again, so a line in
+        # its text would stand still until a full refresh.
+        self.assertNotIn("safeReach(scope)", self.part("safeSearching"))
+
+    def test_on_a_devices_page_the_devices_are_named_in_a_part_of_their_own(self):
+        self.assertIn("function drawDeviceRules(){ drawPart('safeReach', safeReach(scopeOf(S.device))); }", self.page)
+
+    def test_a_devices_page_names_them_after_every_render(self):
+        render = self.part("render")
+        self.assertIn("if(S.tab === 'home' && S.device) drawDeviceRules();", render)
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("drawDeviceRules();"))
+
+    def test_a_soft_refresh_of_a_devices_page_brings_the_line_up_to_date(self):
+        self.assertIn("if(S.tab === 'home' && S.device && $('list')){ drawList(); drawDeviceRules(); }",
+                      self.part("softRender"))
+
+    def test_the_whole_houses_rules_name_the_devices_in_a_part_drawn_after_every_render(self):
+        self.assertIn("function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }", self.page)
+        render = self.part("render")
+        self.assertIn("if(S.tab === 'rules') drawHouseRules();", render)
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("drawHouseRules();"))
+
+    # ----- escaping and looks
+
+    def test_every_value_in_its_parts_is_escaped(self):
+        for name in self.PARTS:
+            text = self.part(name)
+            for raw in ("${x.from}", "${scope}", "${key}", "${what}", "${d.name}", "${pickerLabel(d)}"):
+                self.assertNotIn(raw, text, (name, raw))
+
+    def test_its_parts_carry_no_inline_style_or_fixed_colour(self):
+        for name in self.PARTS:
+            self.assertNotRegex(self.part(name), r'style=|#[0-9a-fA-F]{3,6}\b', name)
+
+    def test_its_style_uses_only_colour_and_size_names_every_look_has(self):
+        css = self.page[self.page.index("<style>"):self.page.index("</style>")]
+        rules = css[css.index(".switch input:disabled{"):css.index(".safe-part>.meta{")]
+        self.assertNotRegex(rules, r"#[0-9a-fA-F]{3,6}\b|rgb|--[a-z-]+:")
+
+    def test_a_switch_that_cannot_be_changed_here_looks_it(self):
+        self.assertIn(".switch input:disabled+span{opacity:.65}", self.page)
+
+    def test_the_switch_stays_beside_its_words_on_a_phone(self):
+        self.assertIn(".safe-row{display:flex;align-items:center;gap:12px;margin:12px 0}", self.page)
+        self.assertIn(".nogap .safe-row>*", self.page)
+
+    def test_the_part_has_no_emoji_and_loads_nothing_from_elsewhere(self):
+        for name in self.PARTS:
+            text = self.part(name)
+            self.assertNotRegex(text, "[\U0001F000-\U0001FAFF☀-➿]")
+            self.assertNotIn("http", text)
+
+
 class DashboardThemes(unittest.TestCase):
     """The dashboard has three looks (calm, household, control), picked under Appearance and kept
     in the qn_theme cookie. These checks read the page; nothing is run in a browser."""

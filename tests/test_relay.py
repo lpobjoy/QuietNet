@@ -760,6 +760,19 @@ class Relaying(RelayCase):
         t.join(5)
         self.assertEqual((status, json.loads(text)), (400, refusal))
 
+    def test_safer_searching_switched_on_from_a_phone_reaches_the_pi_as_sent(self):
+        # The relay passes on every /api/ path, so the "Safer searching" switches work away from
+        # home with nothing added to the relay.
+        b = self.signed_in()
+        pid, token = self.paired_pi(b)
+        t, seen = self.pretend_pi(token, body=json.dumps({"ok": True}))
+        status, text, _ = b.post("/pi/%s/api/safe-mode" % pid, data={"scope": "group:2", "what": "youtube", "on": True},
+                                 headers=self.API)
+        t.join(5)
+        self.assertEqual((seen["method"], seen["path"], json.loads(seen["body"])),
+                         ("POST", "/api/safe-mode", {"scope": "group:2", "what": "youtube", "on": True}))
+        self.assertEqual((status, json.loads(text)), (200, {"ok": True}))
+
     def test_the_persons_yes_reaches_the_pi_with_the_block(self):
         b = self.signed_in()
         pid, token = self.paired_pi(b)
