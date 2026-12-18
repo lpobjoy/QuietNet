@@ -1408,12 +1408,12 @@ class TheDashboardPage(unittest.TestCase):
     def test_a_card_with_no_address_does_not_say_it_is_not_on_the_network_where_its_address_would_be(self):
         # Those are the words for a device the Pi calls away. A card with no address of its own
         # can be asking QuietNet all day, and once said "Not on your network now" above its figures.
-        for name in ("addressWords", "noAddressWords", "pickerLabel", "viewGroup"):
+        for name in ("addressWords", "noAddressWords", "pickerLabel", "viewGroup", "groupRow"):
             self.assertNotRegex(self.part(name), "(?i)not on your network now", name)
         self.assertEqual(self.page.count("'Not on your network now'"), 1)    # the away card's own words
 
     def test_the_group_page_words_a_device_with_no_address_as_its_card_does(self):
-        self.assertIn('<span class="addr">${d.ip ? esc(d.ip) : esc(noAddressWords())}</span>', self.part("viewGroup"))
+        self.assertIn('<span class="addr">${d.ip ? esc(d.ip) : esc(noAddressWords())}</span>', self.part("groupRow"))
 
     def test_the_open_card_follows_an_address_that_has_just_been_given_a_number(self):
         rekey = self.part("rekey")
@@ -1438,7 +1438,8 @@ class TheDashboardPage(unittest.TestCase):
 
     def test_a_device_known_only_by_its_number_says_so_on_its_card(self):
         self.assertIn("${byNumberOnly(d) ? '<span class=\"badge\">Recognised by its number</span>' : ''}",
-                      self.part("tile"))
+                      self.part("cardBadges"))
+        self.assertIn('<span class="tile-badges">${cardBadges(d, true)}</span>', self.part("tile"))
         self.assertIn("return d.kind === 'addr' && Number.isInteger(d.id);", self.part("byNumberOnly"))
 
     def test_the_router_is_called_your_router_until_it_is_named(self):
@@ -1538,9 +1539,8 @@ class TheDashboardPage(unittest.TestCase):
         self.assertEqual(self.script.count("scopeText("), 2)            # the function and its one caller
 
     def test_the_group_page_lists_devices_by_name_and_names_them_by_card(self):
-        group = self.part("viewGroup")
-        self.assertIn("byName(S.devices.filter(d => d.group === g.id))", group)
-        self.assertIn('data-act="member" data-device="${esc(keyOf(d))}" data-in="1"', group)
+        self.assertIn("function groupMembers(g){ return byName(S.devices.filter(d => d.group === g.id)); }", self.page)
+        self.assertIn('data-act="member" data-device="${esc(keyOf(d))}" data-in="1"', self.part("groupRow"))
         self.assertIn("api('/api/device-group', Object.assign(byDevice(d.device), {group:d.in ? S.group : null}))", self.page)
 
     # ----- Merge
@@ -1628,7 +1628,7 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn("api('/api/move-rules', body)", answer)
 
     def test_a_card_the_question_is_about_carries_a_same_device_badge(self):
-        self.assertIn("${askedAbout(d) ? '<span class=\"badge warn\">Same device?</span>' : ''}", self.part("tile"))
+        self.assertIn("${askedAbout(d) ? '<span class=\"badge warn\">Same device?</span>' : ''}", self.part("cardBadges"))
         self.assertIn("((S.status || {}).device_notices || []).some(n => aboutCard(n, keyOf(d)))", self.part("askedAbout"))
 
     def test_a_device_known_only_by_its_number_says_why_on_its_page(self):
