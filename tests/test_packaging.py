@@ -479,7 +479,9 @@ class DashboardNeededNames(unittest.TestCase):
 
     def test_a_question_is_careful_only_when_asked_to_be(self):
         self.assertIn("cancel='Cancel', careful=false}){", self.ask)
-        self.assertEqual(self.page.count("careful:true"), 1)
+        # Two questions are: blocking a name some device's own system needs, and allowing a name
+        # for the whole house from "Blocked in the last 10 minutes".
+        self.assertEqual(self.page.count("careful:true"), 2)
 
     def test_a_held_down_enter_never_answers_a_question(self):
         held = self.ask.index("if(e.key === 'Enter' && e.repeat){ e.preventDefault(); return; }")
@@ -1958,7 +1960,7 @@ class DashboardNameYourDevices(unittest.TestCase):
         self.assertIn('<h1 class="page-title" id="namingTitle" tabindex="-1">Name your devices</h1>', self.part("viewNaming"))
 
     def test_the_view_is_shown_on_the_devices_tab_when_no_device_is_open(self):
-        self.assertIn(": S.device ? viewDevice() : S.naming ? viewNaming() : viewHome();", self.part("render"))
+        self.assertIn(": S.device ? viewDevice() : S.naming ? viewNaming() : S.blockedOpen ? viewBlocked() : viewHome();", self.part("render"))
 
     def test_whether_the_view_is_open_is_kept_in_the_pages_state(self):
         state = self.page[self.page.index("const S = {"):]
@@ -2112,9 +2114,14 @@ class DashboardNameYourDevices(unittest.TestCase):
 
     # ----- the box, and the name as the Pi keeps it
 
+    def test_the_boxs_length_limit_is_written_in_digits_a_browser_can_read_in_any_language(self):
+        # num() writes a number as the browser's language does, and a browser takes a box's limit
+        # only in the digits 0 to 9: written with num(), the box has no limit in Arabic or Bengali.
+        self.assertEqual(re.findall(r'maxlength="\$\{num\(', self.page), [])
+
     def test_the_box_takes_as_many_characters_as_the_pi_keeps(self):
         self.assertIn("const NAME_LENGTH = 40;", self.page)
-        self.assertIn('<input type="text" class="naming-box" maxlength="${num(NAME_LENGTH)}"', self.part("namingRowFrame"))
+        self.assertIn('<input type="text" class="naming-box" maxlength="${esc(NAME_LENGTH)}"', self.part("namingRowFrame"))
         named = read("server.py")
         named = named[named.index('if path == "/api/device-name":'):]
         self.assertIn('str(body.get("name", "")).strip()[:40]', named[:named.index("return self.send_json")])
@@ -2803,6 +2810,738 @@ class Readme(unittest.TestCase):
         versions = re.findall(r"^## (\d+\.\d+)", read("CHANGELOG.md"), flags=re.M)
         self.assertEqual(versions, sorted(versions, key=lambda v: [int(x) for x in v.split(".")], reverse=True))
         self.assertGreaterEqual(len(versions), 5)
+
+
+class DashboardBlockedJustNow(unittest.TestCase):
+    """ "Blocked in the last 10 minutes": one list of what QuietNet refused for the whole house,
+    with a way to allow a name. These checks read the page's text: nothing is run in a browser, so
+    what happens under a finger, to the keyboard and in the three looks is tried by hand
+    (docs/TESTING.md, "What was blocked just now")."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+        cls.styles = cls.css[cls.css.index("/* Blocked in the last 10 minutes:"):cls.css.index(".chips{list-style")]
+        # Everything the view is made of: its own section, and the part of the script that draws it.
+        cls.section = cls.page[cls.page.index("/* ---------- Blocked in the last 10 minutes:"):cls.page.index("/* ---------- Blocked list ----------")]
+        cls.drawing = cls.page[cls.page.index('/* "Blocked in the last 10 minutes" (see the notes above BLOCKED_PERIODS).'):
+                               cls.page.index("// Merge, asked the careful way.")]
+
+    part = DashboardNameYourDevices.part
+    action = DashboardNameYourDevices.action
+    code = DashboardNameYourDevices.code
+
+    def constant(self, name):
+        """The script of one constant on the page, up to the end of its statement."""
+        start = self.page.index("const %s = " % name)
+        return self.page[start:self.page.index(";\n", start) + 1]
+
+    # ----- getting there and back
+
+    def test_the_whole_house_part_offers_the_list_beside_the_pause_button(self):
+        box = self.page[self.page.index('<div class="pause-box" id="pauseBox">'):self.page.index('<div class="kill-box"')]
+        self.assertIn('<button class="btn" id="blockedBtn" data-act="blockedrecent">', box)
+        self.assertIn("See what was blocked in the last 10 minutes</button>", box)
+        self.assertLess(box.index('id="pauseBtn"'), box.index('id="blockedBtn"'))
+
+    def test_the_button_beside_pause_is_in_the_part_of_the_page_that_is_never_drawn_again(self):
+        # The top of the home page is drawn again whenever the day's figures change, and a button
+        # there loses the keyboard with it. The Whole house part is written once, in the page itself.
+        script = self.page[self.page.index("<script>", self.page.index("</style>")):]
+        self.assertLess(self.page.index('id="blockedBtn"'), self.page.index("const S = {"))
+        self.assertNotIn("blockedBtn", script)
+        self.assertNotIn("blockedrecent", self.part("homeTop"))
+
+    def test_the_notice_shown_while_advert_blocking_is_paused_offers_the_list_too(self):
+        # The Advert blocking box, which holds the button, is hidden for as long as the pause lasts,
+        # which is just when the list is wanted. (The Kill switch box beside it stays.)
+        chrome = self.part("renderChrome")
+        self.assertIn("$('pauseBox').hidden = noPause", chrome)
+        self.assertIn('<button class="btn" data-act="resume">Turn advert blocking back on now</button>\n'
+                      '      <button class="btn" data-act="blockedrecent">See what was blocked in the last 10 minutes</button></div>`;', chrome)
+
+    def test_while_the_kill_switch_is_on_or_the_filter_did_not_start_only_the_set_up_page_offers_the_list(self):
+        # A limit that is written down (known issue 115, the changelog, "What was blocked just now"
+        # in docs/ARCHITECTURE.md): the box that holds the button is hidden then too, and of the
+        # notices only the paused one carries it. If a notice is given the button, change those words.
+        chrome = self.part("renderChrome")
+        self.assertIn("const noPause = st.paused_for > 0 || !st.dns_ok || !!st.kill,", chrome)
+        self.assertEqual(chrome.count('data-act="blockedrecent"'), 1)
+        self.assertLess(chrome.index("<b>Advert blocking is paused</b>"), chrome.index('data-act="blockedrecent"'))
+        self.assertLess(chrome.index("<b>The kill switch is ON.</b>"), chrome.index("<b>Advert blocking is paused</b>"))
+
+    def test_the_advice_on_the_set_up_page_points_at_the_list(self):
+        setup = self.part("viewSetup")
+        self.assertIn('<p><b>Something stopped working?</b> <button class="btn link" data-act="blockedrecent">'
+                      "See what was blocked in the last 10 minutes</button> lists it for every device in the house", setup)
+        self.assertNotIn("look at the device's list for something recently blocked", self.page)
+
+    def test_the_view_is_shown_on_the_devices_tab_when_no_device_and_no_naming_list_is_open(self):
+        self.assertIn(": S.device ? viewDevice() : S.naming ? viewNaming() : S.blockedOpen ? viewBlocked() : viewHome();", self.part("render"))
+
+    def test_whether_the_view_is_open_and_its_period_are_kept_in_the_pages_state(self):
+        state = self.page[self.page.index("const S = {"):]
+        self.assertIn("blockedOpen:false, blockedMinutes:10, blocked:null, blockedState:'asking',", state[:state.index("};")])
+
+    def test_opening_the_view_goes_to_the_devices_tab_and_starts_on_the_last_ten_minutes(self):
+        opened = self.action("blockedrecent")
+        self.assertIn("S.tab = 'home'; S.device = null; S.naming = false; S.group = null; S.svcOpen = false; S.edit = null;", opened)
+        self.assertIn("S.blockedOpen = true; S.blockedMinutes = BLOCKED_PERIODS[0][0];", opened)
+
+    def test_opening_the_view_draws_it_at_once_and_then_asks_the_pi(self):
+        opened = self.action("blockedrecent")
+        self.assertLess(opened.index("forgetBlocked();"), opened.index("render();"))
+        self.assertLess(opened.index("render();"), opened.index("refresh(true);"))
+
+    def test_opening_the_view_puts_the_keyboard_on_its_heading(self):
+        self.assertIn("if($('blockedTitle')) $('blockedTitle').focus();", self.action("blockedrecent"))
+        self.assertIn('<h1 class="page-title" id="blockedTitle" tabindex="-1">Blocked in the last 10 minutes</h1>', self.part("viewBlocked"))
+
+    def test_there_is_a_way_back_above_the_rows_and_another_below_them(self):
+        frame = self.part("viewBlocked")
+        self.assertEqual(frame.count('data-act="blockedback"'), 2)
+        self.assertLess(frame.index('data-act="blockedback"'), frame.index('id="blockedRows"'))
+        self.assertLess(frame.index('id="blockedRows"'), frame.rindex('data-act="blockedback"'))
+
+    def test_the_way_back_puts_the_keyboard_on_the_count_above_the_list_of_devices(self):
+        back = self.action("blockedback")
+        self.assertIn("S.blockedOpen = false;", back)
+        self.assertLess(back.index("render();"), back.index("if($('findCount')) $('findCount').focus();"))
+
+    def test_going_to_another_tab_leaves_the_view(self):
+        tab = re.search(r"^  tab\(d\)\{.*$", self.page, re.M).group()
+        self.assertIn("S.blockedOpen = false;", tab)
+
+    def test_opening_the_looks_page_leaves_the_view(self):
+        self.assertIn("S.tab = 'setup'; S.device = null; S.naming = false; S.blockedOpen = false;", self.action("appearance"))
+
+    def test_opening_the_naming_list_leaves_the_view(self):
+        self.assertIn("S.naming = true; S.device = null; S.blockedOpen = false;", self.action("naming"))
+
+    def test_a_device_opened_from_a_row_has_a_way_back_to_the_list(self):
+        self.assertIn("data-act=\"back\">${ICON.back}${S.blockedOpen ? 'Back to what was blocked' : 'All devices'}</button>", self.part("viewDevice"))
+        self.assertIn("  back(){ S.device = null; if(S.blockedOpen) backToBlocked(); refresh(true); },", self.page)
+
+    def test_coming_back_from_a_device_builds_the_list_afresh_and_draws_its_frame_at_once(self):
+        back = self.code("backToBlocked")
+        self.assertLess(back.index("forgetBlocked();"), back.index("render();"))
+
+    def test_coming_back_from_a_device_puts_the_keyboard_on_the_lists_heading(self):
+        # The link that was pressed has gone with the old rows: without this the keyboard is left
+        # on nothing, and a keyboard or screen-reader user starts again from the top of the page.
+        back = self.code("backToBlocked")
+        self.assertLess(back.index("render();"), back.index("if($('blockedTitle')) $('blockedTitle').focus();"))
+
+    # ----- the two periods
+
+    def test_only_the_last_ten_minutes_and_the_last_hour_are_offered(self):
+        self.assertEqual(self.constant("BLOCKED_PERIODS"),
+                         "const BLOCKED_PERIODS = [[10, 'Last 10 minutes', 'the last 10 minutes'], [60, 'Last hour', 'the last hour']];")
+
+    def test_each_period_is_a_button_that_says_whether_it_is_the_one_chosen(self):
+        frame = self.part("viewBlocked")
+        self.assertIn('<button class="chip" data-act="blockedperiod" data-m="${esc(p[0])}" aria-pressed="false">${esc(p[1])}</button>', frame)
+        self.assertIn('<div class="controls" role="group" aria-labelledby="blockedShow"><span class="meta" id="blockedShow">Show</span>', frame)
+        draw = self.part("drawBlocked")
+        self.assertIn("b.classList.toggle('on', on);", draw)
+        self.assertIn("b.setAttribute('aria-pressed', on ? 'true' : 'false');", draw)
+
+    def test_a_choices_minutes_are_written_in_digits_the_script_can_read_back_in_any_language(self):
+        # num() writes a number as the browser's language does. In Arabic, Persian, Marathi or
+        # Bengali digits "+b.dataset.m" is no number: neither choice was marked as chosen and
+        # "Last hour" did nothing. The minutes are one of the page's own constants; esc() writes
+        # them as they are.
+        self.assertIn('data-act="blockedperiod" data-m="${esc(p[0])}"', self.part("viewBlocked"))
+        self.assertIn("const on = +b.dataset.m === period[0];", self.part("drawBlocked"))
+        self.assertIn("const minutes = +d.m;", self.action("blockedperiod"))
+
+    def test_no_value_the_script_reads_back_from_the_page_is_written_as_the_browsers_language_writes_numbers(self):
+        # The same slip anywhere: a data attribute is there to be read back by the script, so none
+        # is written with num().
+        self.assertEqual(re.findall(r'data-[a-z-]+="\$\{num\(', self.page), [])
+
+    def test_a_period_that_is_not_one_of_the_two_is_ignored(self):
+        self.assertIn("if(!BLOCKED_PERIODS.some(p => p[0] === minutes) || minutes === S.blockedMinutes) return;", self.action("blockedperiod"))
+
+    def test_choosing_the_other_period_draws_the_list_afresh_and_asks_the_pi(self):
+        chosen = self.action("blockedperiod")
+        self.assertLess(chosen.index("S.blockedMinutes = minutes;"), chosen.index("forgetBlocked();"))
+        self.assertLess(chosen.index("forgetBlocked();"), chosen.index("drawBlocked();"))
+        self.assertLess(chosen.index("drawBlocked();"), chosen.index("refresh();"))
+
+    def test_choosing_a_period_does_not_replace_the_button_pressed(self):
+        # The frame is kept, so the keyboard stays on the choice.
+        chosen = self.action("blockedperiod")
+        self.assertNotIn("render()", chosen)
+        self.assertNotIn("lastView", chosen)
+
+    def test_the_heading_says_which_period_is_shown(self):
+        self.assertIn("sayIn($('blockedTitle'), 'Blocked in ' + period[2]);", self.part("drawBlocked"))
+
+    def test_the_pi_is_asked_for_the_period_chosen(self):
+        self.assertIn("answer = await api('/api/blocked-recent?minutes=' + encodeURIComponent(minutes));", self.part("fetchBlocked"))
+
+    def test_a_devices_own_page_offers_the_last_ten_minutes(self):
+        device = self.part("viewDevice")
+        self.assertIn('<option value="0.1667">Last 10 minutes</option><option value="1">Last hour</option>', device)
+
+    # ----- how often the Pi is asked
+
+    def test_the_timer_asks_the_pi_for_the_list_no_more_often_than_every_ten_seconds(self):
+        self.assertEqual(self.constant("BLOCKED_EVERY"), "const BLOCKED_EVERY = 10000;")
+        self.assertIn("return !(tick && (S.blockedState === 'old' || Date.now() - S.blockedAt < BLOCKED_EVERY));", self.part("blockedDue"))
+
+    def test_the_list_is_asked_for_only_while_the_view_is_the_one_shown(self):
+        self.assertIn("if(S.tab !== 'home' || !S.blockedOpen || S.device) return false;", self.part("blockedDue"))
+
+    def test_anything_the_person_does_asks_at_once(self):
+        # blockedDue is false only on the timer (`tick`).
+        self.assertIn("return !(tick && ", self.part("blockedDue"))
+        self.assertIn("if(blockedDue(tick)) jobs.push(fetchBlocked());", self.part("refresh"))
+
+    def test_an_older_pi_is_not_asked_again_on_the_timer(self):
+        self.assertIn("tick && (S.blockedState === 'old' ||", self.part("blockedDue"))
+
+    def test_asking_for_the_list_never_fails_the_refresh(self):
+        fetch = self.part("fetchBlocked")
+        self.assertIn("}catch(e){ failed = e; }", fetch)
+        self.assertNotIn("throw", self.code("fetchBlocked"))
+
+    def test_a_late_answer_for_another_period_or_an_older_ask_is_dropped(self):
+        fetch = self.part("fetchBlocked")
+        self.assertIn("const minutes = S.blockedMinutes, seq = ++S.blockedSeq;", fetch)
+        self.assertIn("if(!S.blockedOpen || S.blockedMinutes !== minutes || seq < S.blockedSeen) return;", fetch)
+        self.assertLess(fetch.index("await api("), fetch.index("seq < S.blockedSeen"))
+
+    def test_the_time_since_a_lookup_goes_by_the_pis_clock(self):
+        self.assertIn("S.blockedSkew = Number.isFinite(S.blocked.now) ? S.blocked.now - Date.now() / 1000 : 0;", self.part("fetchBlocked"))
+        self.assertIn("function blockedNow(){ return Date.now() / 1000 + S.blockedSkew; }", self.page)
+
+    def test_the_times_are_worded_again_on_every_refresh_without_asking_the_pi(self):
+        self.assertIn("if($('blockedRows')) drawBlocked();", self.part("render"))
+        self.assertNotIn("api(", self.code("drawBlocked"))
+        self.assertNotIn("refresh(", self.code("drawBlocked"))
+
+    # ----- the rows: put on the page once, never moved
+
+    def test_the_frame_reads_nothing_that_changes(self):
+        frame = self.code("viewBlocked")
+        self.assertNotRegex(frame, r"\bS\.")
+        self.assertNotIn("Date", frame)
+
+    def test_a_row_is_put_on_the_page_once_with_only_its_key_in_it(self):
+        row = self.part("blockedRowFrame")
+        self.assertEqual(re.findall(r"\$\{([^}]*)\}", row), ["esc(key)", "esc(key)"])
+
+    def test_a_row_is_known_by_its_device_and_the_name_looked_up(self):
+        self.assertIn("function blockedKey(x){ return blockedDevKey(x) + '|' + x.d; }", self.page)
+        self.assertIn("function blockedDevKey(x){ return Number.isInteger(x.device) ? 'd' + x.device : 'a' + String(x.address || ''); }", self.page)
+        self.assertIn("view.rows.set(key, row);", self.part("addBlockedRow"))
+
+    def test_rows_go_straight_onto_the_page_only_while_it_holds_none(self):
+        self.assertIn("if(!rows.size) got.forEach(x => { if(!rows.has(blockedKey(x))) addBlockedRow(list, view, x, false); });",
+                      self.part("drawBlocked"))
+
+    def test_a_refresh_never_adds_moves_or_takes_away_a_row(self):
+        for name in ("drawBlocked", "drawBlockedRow", "forgetBlockedRow", "followBlockedRows", "sayIn", "blockedIn", "blockedRowOf"):
+            code = self.code(name)
+            for way in ("insertAdjacentHTML(", "removeChild(", ".remove(", "insertBefore(", "appendChild(", "replaceChild(",
+                        "replaceWith(", "outerHTML", "list.innerHTML", "el.innerHTML", ".sort("):
+                if not (name == "drawBlocked" and way == "insertAdjacentHTML("):
+                    self.assertNotIn(way, code, "%s: %s" % (name, way))
+        self.assertNotIn("insertAdjacentHTML(", self.code("drawBlocked"))
+        self.assertEqual(self.drawing.count("insertAdjacentHTML("), 1)
+        # The two places a row is added: the first rows of an empty list, and "Show them".
+        self.assertEqual(len(re.findall(r"(?<!function )addBlockedRow\(", self.page)), 2)
+        self.assertIn("addBlockedRow(list, view, x, true)", self.part("showMoreBlocked"))
+
+    def test_rows_are_taken_off_the_page_only_when_the_person_starts_the_view_afresh(self):
+        self.assertIn("if(list){ list.innerHTML = ''; blockedLists.delete(list); }", self.part("forgetBlocked"))
+        callers = [m.start() for m in re.finditer(r"forgetBlocked\(\);", self.page)]
+        self.assertEqual(len(callers), 4)
+        for name in ("blockedrecent", "blockedback", "blockedperiod"):
+            self.assertIn("forgetBlocked();", self.action(name))
+        self.assertIn("forgetBlocked();", self.part("backToBlocked"))
+        for name in ("drawBlocked", "drawBlockedRow", "forgetBlockedRow", "fetchBlocked", "refresh", "render", "softRender"):
+            self.assertNotIn("forgetBlocked(", self.code(name), name)
+
+    def test_what_a_row_says_is_set_as_text_and_only_when_it_differs(self):
+        self.assertIn("function sayIn(el, text){ if(el && el.textContent !== text) el.textContent = text; }", self.page)
+        row = self.code("drawBlockedRow")
+        self.assertNotIn("innerHTML", row)
+        self.assertNotIn("drawInto", row)
+        for what in ("sayIn(row.name, ", "sayIn(row.needed, ", "sayIn(row.who, ", "sayIn(row.where, ", "sayIn(row.times, ", "sayIn(row.why, ", "sayIn(row.said, "):
+            self.assertIn(what, row)
+
+    def test_the_looked_up_name_never_reaches_the_page_as_html(self):
+        # It is chosen by whatever is on the network. In the drawing it is only ever text or an
+        # attribute's value; the one place it goes into HTML is the row's key, escaped.
+        for name in ("drawBlocked", "drawBlockedRow", "forgetBlockedRow", "addBlockedRow", "showMoreBlocked", "followBlockedRows", "allowBlocked"):
+            self.assertNotIn("innerHTML", self.code(name), name)
+        self.assertIn('<li class="item" data-key="${esc(key)}">', self.part("blockedRowFrame"))
+        self.assertIn('data-act="blockedallow" data-key="${esc(key)}" hidden>', self.part("blockedRowFrame"))
+
+    def test_the_question_before_allowing_is_shown_as_text(self):
+        # ask() escapes its title and its text.
+        self.assertIn("<h2>${esc(title)}</h2><p class=\"muted\">${esc(text || '')}</p>", self.part("ask"))
+
+    def test_every_number_in_the_words_goes_through_num(self):
+        self.assertIn("return num(n) + ' times' + (when ? ', last ' + when : '');", self.part("timesWords"))
+        self.assertIn("if(m < 60) return num(m) + (m === 1 ? ' minute ago' : ' minutes ago');", self.part("agoWords"))
+        self.assertIn("return num(h) + (h === 1 ? ' hour ago' : ' hours ago');", self.part("agoWords"))
+        cut = self.part("blockedCutWords")
+        self.assertIn("+ num(back) + (back === 1 ? ' minute' : ' minutes')", cut)
+        self.assertIn("'Only the ' + num(blockedRows(a).length) + ' most recently blocked are listed; '", cut)
+        self.assertIn("+ num(a.left_out) + ' more '", cut)
+
+    def test_what_stands_in_for_an_empty_list_escapes_what_it_was_given(self):
+        empty = self.part("blockedEmpty")
+        self.assertIn("<p><b>${esc(S.blockedWhy)}</b></p>", empty)
+        self.assertIn("<p><b>Nothing was blocked in ${esc(p[2])}.</b></p>", empty)
+        self.assertEqual(sorted(set(re.findall(r"\$\{([^}]*)\}", empty)) - {"esc(S.blockedWhy)", "esc(p[2])"}),
+                         ["p[0] < 60 ? 'If something stopped working longer ago than that, choose \"Last hour\" above.'\n"
+                          "      : 'To look further back, open the device on the Devices page: its own list goes back up to 7 days.'"])
+
+    # ----- what a row says
+
+    def test_a_row_says_how_many_times_and_how_long_ago(self):
+        times = self.part("timesWords")
+        self.assertIn("if(n <= 1) return 'Once' + (when ? ', ' + when : '');", times)
+        self.assertIn("return num(n) + ' times' + (when ? ', last ' + when : '');", times)
+        self.assertIn("if(!(m >= 1)) return 'less than a minute ago';", self.part("agoWords"))
+
+    def test_a_rows_count_and_time_are_put_on_the_page_at_every_draw(self):
+        self.assertIn("sayIn(row.times, timesWords(d));", self.code("drawBlockedRow"))
+
+    def test_a_rows_reason_is_put_on_the_page_at_every_draw(self):
+        self.assertIn("sayIn(row.why, blockedReason(d));", self.code("drawBlockedRow"))
+
+    def test_a_row_shows_its_device_by_the_name_its_card_has_as_a_link_to_its_page(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("const d = row.x, key = blockedDevKey(d), card = cardOf(key);", row)
+        self.assertIn("const label = pickerLabel(card);", row)
+        self.assertIn("if(row.who.dataset.device !== key) row.who.dataset.device = key;", row)
+        self.assertIn('<button class="btn link blocked-who" data-act="open" hidden></button>', self.part("blockedRowFrame"))
+        self.assertIn("row.who.setAttribute('aria-label', 'Go to the page for ' + label);", row)
+
+    def test_a_device_the_page_does_not_hold_is_shown_by_its_address_and_is_no_link(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("row.who.hidden = !card;", row)
+        self.assertIn("row.where.hidden = !!card;", row)
+        self.assertIn("}else sayIn(row.where, d.address ? String(d.address) : 'A device QuietNet does not list');", row)
+
+    def test_a_row_says_who_needs_the_name_where_that_is_known(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("sayIn(row.needed, d.needed ? 'Needed by ' + d.needed : '');", row)
+        self.assertIn("row.needed.hidden = !d.needed;", row)
+
+    def test_each_reason_is_said_in_plain_words(self):
+        reason = self.part("blockedReason")
+        for words in ("if(x.why === 'list') return 'Blocked automatically: it is on the advert and tracker list.';",
+                      "if(x.why === 'you') return 'Blocked by you.';",
+                      "if(x.why === 'service') return 'Part of a blocked service' + (what ? ' (' + what + ')' : '')",
+                      "if(x.why === 'schedule') return 'Blocked by a schedule that is in force now' + (what ? ' (' + what + ')' : '')",
+                      "if(x.why === 'off') return 'The internet is switched off for this device or its group. Open the device to switch it back on.';",
+                      "if(x.why === 'kill') return 'The kill switch is on, so every device is refused everything."):
+            self.assertIn(words, reason)
+
+    def test_a_rule_that_cannot_be_lifted_from_here_says_where_it_is_set(self):
+        reason = self.part("blockedReason")
+        self.assertIn("open the device to see where, and to change it.", reason)
+        self.assertIn("Schedules are changed on the Schedules page.", reason)
+        self.assertIn("Turn the internet back on at the top of this page.", reason)
+
+    def test_a_reason_this_page_does_not_know_is_just_blocked(self):
+        self.assertTrue(self.part("blockedReason").rstrip().endswith("return 'Blocked. Open the device to see what is set for it.';\n}"))
+
+    def test_a_row_that_would_not_be_blocked_now_says_so(self):
+        reason = self.part("blockedReason")
+        self.assertIn("if(x.b !== true) return x.why === 'allowed'", reason)
+        self.assertIn("? 'It was blocked then. You have allowed it since, so it is not blocked now.'", reason)
+        self.assertIn(": 'It was blocked then, but would not be now: a schedule has ended, or a switch or a block has been changed since.';", reason)
+        self.assertLess(reason.index("if(x.b !== true)"), reason.index("x.why === 'list'"))
+
+    def test_the_view_says_the_reason_is_the_one_that_applies_now(self):
+        self.assertIn("The reason on a row is the one that applies now: QuietNet keeps no record of why a lookup was refused at\n"
+                      "    the time.", self.part("viewBlocked"))
+
+    def test_the_view_says_what_is_left_out_of_the_list(self):
+        self.assertIn("Left out\n    are the few addresses that phones and browsers ask about only to see whether to use another DNS service, and other\n"
+                      "    DNS services a device is kept away from", self.part("viewBlocked"))
+
+    def test_the_view_says_it_keeps_nothing_and_that_forgetting_history_empties_it(self):
+        self.assertIn("Nothing is kept for it or sent anywhere, and forgetting history empties it.", self.part("viewBlocked"))
+
+    # ----- allowing a name
+
+    def test_only_a_name_blocked_now_by_the_advert_list_or_by_the_owner_can_be_allowed(self):
+        self.assertIn("function canAllow(x){ return x.b === true && (x.why === 'list' || x.why === 'you'); }", self.page)
+
+    def test_the_allow_button_is_shown_only_where_the_name_can_be_allowed(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("offer = !row.allowed && canAllow(d);", row)
+        self.assertIn("row.allow.hidden = !offer;", row)
+        self.assertIn('data-act="blockedallow" data-key="${esc(key)}" hidden>Allow for the whole house</button>', self.part("blockedRowFrame"))
+
+    def test_the_allow_button_says_it_is_for_the_whole_house_and_names_the_address(self):
+        self.assertIn("const label = 'Allow for the whole house: ' + d.d,", self.part("drawBlockedRow"))
+        self.assertIn("if(row.allow.getAttribute('aria-label') !== label) row.allow.setAttribute('aria-label', label);", self.part("drawBlockedRow"))
+
+    def test_the_view_says_that_allowing_is_for_the_whole_house(self):
+        self.assertIn("that allows it\n    for the whole house, not only for the device on the row.", self.part("viewBlocked"))
+
+    def test_allowing_is_asked_first_with_cancel_under_the_enter_key(self):
+        allow = self.part("allowBlocked")
+        self.assertIn("const yes = await ask({title:'Allow this address for the whole house?', ok:'Allow for the whole house', careful:true,", allow)
+        self.assertLess(allow.index("await ask("), allow.index("api('/api/unblock'"))
+        self.assertIn("if(!yes){ row.allow.focus(); return; }", allow)
+
+    def test_the_question_says_it_is_for_every_device_and_how_to_undo_it(self):
+        allow = self.part("allowBlocked")
+        self.assertIn("Allowing it takes your block on this address away for every device in the house, not only for ' + who + '.", allow)
+        self.assertIn("To undo it, block the address again on the Blocked list page.'", allow)
+        self.assertIn("Allowing it lets every device in the house reach it from now on, not only ' + who + '. To undo it, remove it from \"Always allowed\" on the Blocked list page.'", allow)
+
+    def test_allowing_uses_the_call_that_unblock_on_a_device_page_uses(self):
+        self.assertIn("try{ done = await api('/api/unblock', {domain:name}); }catch(e){ failed = e; }", self.part("allowBlocked"))
+        self.assertIn("api('/api/unblock', {domain:d.d})", self.page)
+        self.assertEqual(self.section.count("api('/api/") + self.drawing.count("api('/api/"), 2)
+
+    def test_nothing_is_sent_for_a_row_that_cannot_be_allowed(self):
+        self.assertIn("if(!row || row.busy || row.allowed || row.gone || !canAllow(row.x)) return;", self.part("allowBlocked"))
+
+    def test_the_question_does_not_promise_that_a_block_on_a_wider_address_is_taken_away(self):
+        # The Pi says only "blocked by you": the page cannot tell a block on this address from one
+        # on a wider address, which Unblock does not lift.
+        allow = self.part("allowBlocked")
+        self.assertIn("' is blocked by you. Allowing it takes your block on this address away", allow)
+        self.assertIn("If your block is on a wider address that covers this one, nothing is changed and the row will say so.", allow)
+        self.assertNotIn("was blocked by you", allow)
+
+    def test_once_quietnet_has_taken_an_allow_the_row_says_so_and_does_not_yet_say_allowed(self):
+        # Unblock answers "done" even when it changed nothing, so its answer alone proves nothing.
+        allow = self.part("allowBlocked")
+        self.assertIn("row.allowed = true; row.allowedAt = S.blockedSeq; row.after = '';", allow)
+        self.assertNotIn("Allowed for the whole house", allow)
+        self.assertTrue(self.part("allowedWords").rstrip().endswith("return after === 'unseen' ? BLOCKED_UNSEEN : BLOCKED_CHECKING;\n}"))
+        self.assertEqual(self.constant("BLOCKED_CHECKING"),
+                         "const BLOCKED_CHECKING = 'QuietNet has taken the change. Checking that the address is no longer blocked…';")
+
+    def test_the_list_is_asked_for_at_once_after_allowing(self):
+        # What the row says next comes from that answer, so it must not wait for the timer.
+        self.assertTrue(self.code("allowBlocked").rstrip().endswith("(failed ? row.allow : row.said).focus();\n  refresh();\n}"))
+
+    def test_what_allow_did_is_judged_only_from_a_list_asked_for_after_it(self):
+        row = self.code("drawBlockedRow")
+        self.assertIn("if(row.allowed && S.blockedGotSeq > row.allowedAt){\n    if(x) row.after = afterAllow(x);", row)
+        self.assertIn("row.allowedAt = S.blockedSeq;", self.part("allowBlocked"))
+
+    def test_a_read_of_the_list_that_failed_never_makes_a_row_say_it_is_still_blocked(self):
+        # A failed read leaves the list from before the Allow, which has the name blocked. Only an
+        # answer that arrived moves S.blockedGotSeq on; S.blockedSeen moves on for a failure too.
+        fetch = self.code("fetchBlocked")
+        self.assertEqual(fetch.count("S.blockedGotSeq = seq;"), 1)
+        self.assertLess(fetch.index("}else{"), fetch.index("S.blockedGotSeq = seq;"))
+        self.assertLess(fetch.index("S.blocked = answer"), fetch.index("S.blockedGotSeq = seq;"))
+        self.assertNotIn("blockedSeen", self.code("drawBlockedRow"))
+        state = self.page[self.page.index("const S = {"):]
+        self.assertIn("blockedSeen:0, blockedGotSeq:0,", state[:state.index("};")])
+
+    def test_a_row_says_allowed_only_when_an_answer_shows_the_name_is_no_longer_blocked(self):
+        self.assertIn("if(x.b !== true) return 'allowed';", self.part("afterAllow"))
+        self.assertIn("if(after === 'allowed') return 'Allowed for the whole house: ' + took + '. A device may go on being refused it for up to a minute.';",
+                      self.part("allowedWords"))
+        self.assertIn("row.done.hidden = row.after !== 'allowed';", self.part("drawBlockedRow"))
+        self.assertIn('<span class="badge accent blocked-done" hidden>Allowed</span>', self.part("blockedRowFrame"))
+
+    def test_an_allowed_row_names_the_address_quietnet_said_it_allowed(self):
+        # The Pi leaves "www." off the front: Allow on www.example.com allows example.com.
+        self.assertIn("row.took = String((done && done.domain) || name);", self.part("allowBlocked"))
+        self.assertIn("row.allowed ? allowedWords(row.after, row.took) :", self.part("drawBlockedRow"))
+
+    def test_an_allowed_row_stays_where_it_is(self):
+        allow = self.code("allowBlocked")
+        self.assertNotIn("forgetBlocked(", allow)
+        self.assertNotIn("render(", allow)
+
+    def test_a_failure_to_allow_is_said_on_the_row_and_the_button_stays(self):
+        allow = self.part("allowBlocked")
+        self.assertIn("if(failed) row.note = {text:'Not allowed. ' + whyNotSaved(failed) + ' Nothing was changed: press the button to try again.', bad:true};", allow)
+        self.assertIn("(failed ? row.allow : row.said).focus();", allow)
+        row = self.part("drawBlockedRow")
+        self.assertIn(": row.note ? row.note.text : '';", row)
+        self.assertIn(": !!row.note && row.note.bad;", row)
+        self.assertIn("row.said.classList.toggle('err-text', !!said && !row.busy && bad);", row)
+
+    def test_a_name_still_blocked_by_the_owner_after_allowing_is_said_to_be_under_a_wider_block(self):
+        # Unblock lifts a block on the address itself; one that is still there is on a wider one.
+        # Nothing was changed, so the row must not say the address was allowed.
+        self.assertIn("if(x.why === 'you') return 'you';", self.part("afterAllow"))
+        self.assertIn("if(after === 'you') return BLOCKED_STILL_YOURS;", self.part("allowedWords"))
+        words = self.constant("BLOCKED_STILL_YOURS")
+        self.assertIn("'Still blocked by you: your block is on a wider address that covers this one, and allowing this one '", words)
+        self.assertIn("'does not lift it. Unblock the wider address on the Blocked list page.'", words)
+        self.assertNotIn("allowed", words.replace("allowing", ""))
+
+    def test_a_www_name_still_blocked_by_the_advert_list_after_allowing_is_said_to_be_one_quietnet_cannot_allow(self):
+        # Unblock leaves "www." off, so a list that holds the name only with it goes on blocking it
+        # (known issue 115). The row must not point at a block of the owner's that is not there.
+        self.assertIn("return x.why === 'list' && /^www\\./i.test(String(x.d)) ? 'www' : 'other';", self.part("afterAllow"))
+        self.assertIn("if(after === 'www') return BLOCKED_STILL_WWW;", self.part("allowedWords"))
+        words = self.constant("BLOCKED_STILL_WWW")
+        self.assertIn("'Still blocked by the advert list: the list holds this address only as written here, starting with '", words)
+        self.assertIn("QuietNet cannot allow such an address yet, from this page or from a device\\'s page.", words)
+        self.assertIn("'Pausing advert blocking lets it through for 10 minutes.'", words)
+        self.assertNotIn("wider", words)
+
+    def test_a_name_still_blocked_for_another_reason_after_allowing_points_at_the_reason(self):
+        self.assertIn("if(after === 'other') return BLOCKED_STILL;", self.part("allowedWords"))
+        self.assertEqual(self.constant("BLOCKED_STILL"),
+                         "const BLOCKED_STILL = 'It was allowed, but QuietNet still blocks it for this device: see the reason above.';")
+
+    def test_a_row_that_left_the_list_after_allowing_says_it_cannot_show_whether_it_worked(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("else if(!row.after) row.after = 'unseen';", row)
+        self.assertIn("'QuietNet has taken the change, but this lookup has left the list, so this row cannot show whether the '",
+                      self.constant("BLOCKED_UNSEEN"))
+
+    def test_a_row_still_blocked_after_allowing_is_in_the_colour_of_a_fault_and_one_allowed_is_not(self):
+        self.assertIn("const bad = row.allowed ? ['you', 'www', 'other'].includes(row.after) :", self.part("drawBlockedRow"))
+
+    def test_the_button_cannot_be_pressed_twice_while_it_is_being_allowed(self):
+        self.assertIn("row.allow.disabled = row.busy;", self.part("drawBlockedRow"))
+        self.assertLess(self.part("allowBlocked").index("row.busy = true;"), self.part("allowBlocked").index("api('/api/unblock'"))
+
+    def test_the_keyboard_is_not_left_on_an_allow_button_that_has_gone(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("if(!offer && document.activeElement === row.allow) $('blockedNews').focus();", row)
+        self.assertLess(row.index("$('blockedNews').focus();"), row.index("row.allow.hidden = !offer;"))
+
+    # ----- rows that arrive, change and go while the view is open
+
+    def test_rows_that_appear_later_are_counted_above_the_list_and_not_put_in(self):
+        self.assertIn("view.waiting = got.filter(x => !rows.has(blockedKey(x)));", self.part("drawBlocked"))
+        self.assertIn("if(n) return cut + num(n) + ' more since this list was drawn.';", self.part("blockedNews"))
+        self.assertIn('<button class="btn" id="blockedMore" data-act="blockedmore" hidden>Show them</button>', self.part("viewBlocked"))
+        self.assertIn("more.hidden = !view.waiting.length;", self.part("drawBlocked"))
+
+    def test_show_them_puts_the_new_rows_at_the_top_newest_first(self):
+        show = self.part("showMoreBlocked")
+        self.assertIn("fresh.slice().reverse().forEach(x => { if(!view.rows.has(blockedKey(x))) addBlockedRow(list, view, x, true); });", show)
+        self.assertIn("list.insertAdjacentHTML(atTop ? 'afterbegin' : 'beforeend', blockedRowFrame(key));", self.part("addBlockedRow"))
+        self.assertIn("  blockedmore(){ showMoreBlocked(); },", self.page)
+
+    def test_show_them_moves_the_keyboard_to_the_line_that_says_how_many_were_added(self):
+        show = self.part("showMoreBlocked")
+        self.assertLess(show.index("drawBlocked();"), show.index("$('blockedNews').focus();"))
+        self.assertIn("return cut + num(view.added) + ' added at the top of the list.';", self.part("blockedNews"))
+        self.assertIn('<span id="blockedNews" role="status" tabindex="-1"></span>', self.part("viewBlocked"))
+
+    def test_the_keyboard_is_not_left_on_show_them_when_it_goes(self):
+        draw = self.part("drawBlocked")
+        self.assertIn("if(!view.waiting.length && document.activeElement === more) news.focus();", draw)
+        self.assertLess(draw.index("document.activeElement === more"), draw.index("more.hidden = "))
+
+    def test_a_row_the_pi_no_longer_lists_keeps_what_it_last_said(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("if(x) row.x = x;", row)
+        self.assertIn("[...rows.values()].forEach(row => drawBlockedRow(view, row, listed.get(row.key), answer));", self.part("drawBlocked"))
+
+    def test_a_row_whose_history_was_forgotten_says_so_and_is_never_written_to_again(self):
+        row = self.part("drawBlockedRow")
+        self.assertIn("if(!row.gone && !x && blockedForgotten(row.x, answer)) forgetBlockedRow(view, row);\n  if(row.gone) return;", row)
+        self.assertLess(row.index("if(row.gone) return;"), row.index("sayIn("))
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("row.why.textContent = BLOCKED_GONE;", forget)
+        self.assertIn("QuietNet no longer lists this lookup. Its history may have been forgotten.", self.constant("BLOCKED_GONE"))
+
+    def test_a_forgotten_rows_name_device_and_count_are_taken_out_of_the_page(self):
+        # Out of the page, not only out of sight: a hidden element still holds its text.
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("[row.name, row.needed, row.who, row.where, row.times, row.said].forEach(el => { el.textContent = ''; });", forget)
+        self.assertIn("row.needed.hidden = row.dev.hidden = row.allow.hidden = row.done.hidden = true;", forget)
+        self.assertIn("delete row.who.dataset.device;", forget)
+
+    def test_a_forgotten_rows_name_is_taken_out_of_its_key_and_its_buttons_label(self):
+        # The row's key and the Allow button's label each held the looked-up name.
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("row.key = 'gone' + (++view.gone);", forget)
+        self.assertIn("[row.el, row.allow].forEach(el => { el.dataset.key = row.key; });", forget)
+        self.assertIn("[row.allow, row.who].forEach(el => el.removeAttribute('aria-label'));", forget)
+        self.assertLess(forget.index("row.key = 'gone'"), forget.index("el.dataset.key = row.key;"))
+
+    def test_a_forgotten_row_is_no_longer_remembered_by_its_name(self):
+        forget = self.part("forgetBlockedRow")
+        self.assertLess(forget.index("view.rows.delete(row.key);"), forget.index("row.key = 'gone'"))
+        self.assertLess(forget.index("row.key = 'gone'"), forget.index("view.rows.set(row.key, row);"))
+        self.assertIn("row.x = {}; row.gone = true; row.note = null; row.took = '';", forget)
+        self.assertIn("{rows:new Map(), waiting:[], added:0, addedFor:null, gone:0}", self.part("blockedIn"))
+
+    def test_a_forgotten_row_keeps_its_place(self):
+        forget = self.code("forgetBlockedRow")
+        for way in ("removeChild(", ".remove(", "insertBefore(", "appendChild(", "innerHTML", "insertAdjacentHTML("):
+            self.assertNotIn(way, forget)
+        self.assertNotIn("view.rows.clear", forget)
+
+    def test_the_keyboard_is_not_left_in_a_row_that_is_forgotten(self):
+        forget = self.part("forgetBlockedRow")
+        self.assertIn("if(at === row.allow || at === row.who) $('blockedNews').focus();", forget)
+        self.assertLess(forget.index("$('blockedNews').focus();"), forget.index("row.dev.hidden"))
+
+    def test_nothing_is_sent_or_said_for_a_row_forgotten_while_it_was_being_allowed(self):
+        allow = self.part("allowBlocked")
+        self.assertEqual(allow.count("if(row.gone || !document.contains(row.el)) return;"), 2)
+        self.assertLess(allow.index("await ask("), allow.index("if(row.gone || !document.contains(row.el)) return;"))
+        self.assertLess(allow.index("api('/api/unblock'"), allow.rindex("if(row.gone || !document.contains(row.el)) return;"))
+        self.assertLess(allow.rindex("if(row.gone || !document.contains(row.el)) return;"), allow.index("row.took = "))
+
+    def test_a_forgotten_row_follows_no_other_lookup(self):
+        self.assertIn("if(row.gone || held.has(row.key)) return;", self.part("followBlockedRows"))
+
+    def test_a_row_is_taken_as_forgotten_only_when_it_is_still_well_inside_the_period(self):
+        gone = self.part("blockedForgotten")
+        self.assertIn("if(!a || a.cut === true || !Number.isFinite(a.now) || !Number.isFinite(a.minutes)) return false;", gone)
+        self.assertIn("return Number(x.last) > a.now - a.minutes * 60 + BLOCKED_MARGIN;", gone)
+
+    def test_a_row_listed_by_address_stays_put_when_its_lookups_are_filed_against_a_device(self):
+        follow = self.part("followBlockedRows")
+        self.assertIn("const now = got.find(x => x.d === row.x.d && String(x.address || '') === String(row.x.address || '') && !view.rows.has(blockedKey(x)));", follow)
+        self.assertIn("row.el.dataset.key = row.key; row.allow.dataset.key = row.key;", follow)
+        self.assertIn("else followBlockedRows(view, got);", self.part("drawBlocked"))
+
+    # ----- empty, cut short, an older Pi, a Pi that is not answering
+
+    def test_the_list_is_shown_once_it_holds_a_row(self):
+        self.assertIn("  list.hidden = !rows.size;\n", self.code("drawBlocked"))
+        self.assertIn('id="blockedRows" aria-labelledby="blockedTitle" hidden></ul>', self.part("viewBlocked"))
+
+    def test_the_line_above_the_list_is_filled_in_at_every_draw(self):
+        draw = self.code("drawBlocked")
+        self.assertIn("const news = $('blockedNews'),", draw)
+        self.assertIn("  sayIn(news, blockedNews(view));\n", draw)
+
+    def test_what_stands_in_for_an_empty_list_is_put_on_the_page(self):
+        draw = self.code("drawBlocked")
+        self.assertIn("none = $('blockedNone'), words = blockedEmpty(view);", draw)
+        self.assertIn("  drawInto(none, words);\n", draw)
+
+    def test_what_stands_in_for_an_empty_list_is_shown_only_when_there_is_something_to_say(self):
+        self.assertIn("  none.hidden = !words;\n", self.code("drawBlocked"))
+        self.assertIn('<div class="card empty" id="blockedNone" role="status" hidden></div>', self.part("viewBlocked"))
+
+    def test_the_notes_below_the_list_are_drawn_at_every_draw(self):
+        self.assertIn("  drawPart('blockedFoot', blockedFoot());\n", self.code("drawBlocked"))
+
+    def test_the_view_is_drawn_when_an_ask_ends_whether_it_was_answered_or_not(self):
+        # A refresh whose other calls failed draws nothing, so without this a Pi that is not
+        # answering would leave "Asking QuietNet…" on the page for ever.
+        self.assertTrue(self.code("fetchBlocked").rstrip().endswith("\n  }\n  drawBlocked();\n}"))
+
+    def test_when_the_list_arrived_is_noted_so_that_its_age_can_be_said(self):
+        fetch = self.code("fetchBlocked")
+        self.assertIn("    S.blockedGot = Date.now();\n", fetch)
+        self.assertLess(fetch.index("}else{"), fetch.index("S.blockedGot = Date.now();"))
+
+    def test_nothing_blocked_in_the_period_says_so(self):
+        self.assertIn("<p><b>Nothing was blocked in ${esc(p[2])}.</b></p>", self.part("blockedEmpty"))
+        self.assertIn("if(view.rows.size) return '';", self.part("blockedEmpty"))
+
+    def test_an_older_pi_is_said_to_need_updating_and_not_to_have_failed(self):
+        self.assertIn("S.blockedState = failed.status === 404 ? 'old' : 'silent';", self.part("fetchBlocked"))
+        empty = self.part("blockedEmpty")
+        self.assertIn("if(S.blockedState === 'old') return `<p><b>This QuietNet needs updating before it can show this list.</b></p>", empty)
+        self.assertIn("Nothing is wrong, and nothing has been changed.", empty)
+
+    def test_a_pi_that_does_not_answer_is_said_in_plain_words(self):
+        self.assertIn("S.blockedWhy = whyNotSaved(failed);", self.part("fetchBlocked"))
+        self.assertIn("if(!S.blocked) return S.blockedState === 'silent' ? `<p><b>${esc(S.blockedWhy)}</b></p><p>This page asks again by itself every few seconds.</p>` : '';",
+                      self.part("blockedEmpty"))
+
+    def test_a_pi_that_stops_answering_leaves_the_list_and_says_how_old_it_is(self):
+        self.assertIn("if(S.blockedState === 'silent') return S.blockedWhy + ' This list is as it was ' + agoWords((Date.now() - S.blockedGot) / 1000) + '.';",
+                      self.part("blockedNews"))
+        failed = self.part("fetchBlocked")
+        self.assertNotIn("S.blocked = null", failed)
+
+    def test_a_list_cut_short_says_so_below_the_rows(self):
+        foot = self.part("blockedFoot")
+        self.assertIn("(a.cut === true ? `<div class=\"notice warn\">${blockedCutWords(a)}</div>` : '')", foot)
+        self.assertIn("return '<b>This list was cut short.</b> ' + (out.length ? out.join(' ') : 'Only the most recent are listed.');", self.part("blockedCutWords"))
+        frame = self.part("viewBlocked")
+        self.assertLess(frame.index('id="blockedRows"'), frame.index('<div id="blockedFoot"></div>'))
+        self.assertIn("const cut = S.blocked.cut === true ? 'Cut short: see below the list. ' : '', n = view.waiting.length;", self.part("blockedNews"))
+
+    def test_a_pause_is_explained_below_the_rows(self):
+        self.assertIn("(st.paused_for > 0 ? `<div class=\"notice info\"><b>Advert blocking is paused just now.</b>", self.part("blockedFoot"))
+
+    def test_nothing_that_changes_is_drawn_above_the_rows_but_the_one_line_that_keeps_its_room(self):
+        frame = self.part("viewBlocked")
+        above = frame[:frame.index('id="blockedRows"')]
+        self.assertEqual(re.findall(r'id="([A-Za-z]+)"', above), ["blockedTitle", "blockedShow", "blockedNews", "blockedMore"])
+        self.assertIn('<p class="row meta blocked-news">', above)
+        self.assertIn(".blocked-news{min-height:44px;", self.styles)
+
+    # ----- a page behind an older Pi, and an answer with parts missing
+
+    def test_an_answer_with_no_rows_or_rows_that_are_not_rows_draws_nothing(self):
+        self.assertIn("return (a && Array.isArray(a.rows) ? a.rows : []).filter(x => x && typeof x.d === 'string' && x.d);", self.part("blockedRows"))
+        self.assertIn("S.blocked = answer && typeof answer === 'object' ? answer : {};", self.part("fetchBlocked"))
+
+    def test_a_row_with_no_count_no_time_and_no_reason_still_draws(self):
+        self.assertIn("const n = Number(x.n) || 0, when = Number(x.last) > 0 ? agoWords(blockedNow() - Number(x.last)) : '';", self.part("timesWords"))
+        self.assertIn("const what = x.svc ? String(x.svc) : '';", self.part("blockedReason"))
+
+    def test_a_row_is_never_offered_for_allowing_unless_the_pi_says_it_is_blocked_now(self):
+        # A missing `b` is not taken as blocked.
+        self.assertIn("x.b === true &&", self.part("canAllow"))
+        self.assertIn("if(x.b !== true)", self.part("blockedReason"))
+
+    # ----- the page's rules
+
+    def test_the_rows_are_a_list_named_by_the_views_heading(self):
+        self.assertIn('<ul class="card flush list blocked-list" id="blockedRows" aria-labelledby="blockedTitle" hidden></ul>', self.part("viewBlocked"))
+
+    def test_what_a_row_says_after_allowing_is_announced(self):
+        self.assertIn('<p class="meta blocked-said" role="status" tabindex="-1"></p></li>', self.part("blockedRowFrame"))
+        self.assertIn('<div class="card empty" id="blockedNone" role="status" hidden></div>', self.part("viewBlocked"))
+
+    def test_the_view_uses_no_inline_styles_and_no_fixed_colours(self):
+        for text in (self.section, self.drawing):
+            self.assertNotIn("style=", text)
+            self.assertNotRegex(text, r"#[0-9A-Fa-f]{3,8}\b")
+            self.assertNotIn("rgb(", text)
+        self.assertNotRegex(self.styles, r"#[0-9A-Fa-f]{3,8}\b")
+        self.assertNotIn("rgb", self.styles)
+
+    def test_the_views_styles_use_only_names_every_look_already_has(self):
+        used = set(re.findall(r"var\((--[a-z0-9-]+)\)", self.styles))
+        self.assertEqual(used, {"--gap"})
+        self.assertEqual(self.css.count("--gap:"), 3)           # set in each of the three looks
+
+    def test_a_long_name_with_no_space_in_it_wraps_on_a_phone(self):
+        self.assertIn(".blocked-list .item .info{flex-basis:240px;overflow-wrap:anywhere}", self.styles)
+        self.assertIn(".blocked-said{margin:6px 0 0;overflow-wrap:anywhere}", self.styles)
+        self.assertIn(".blocked-list .btn.link{white-space:normal;", self.styles)
+        self.assertIn("overflow-wrap:anywhere", self.styles[self.styles.index(".blocked-list .btn.link{"):])
+
+    def test_the_two_whole_house_buttons_may_wrap_one_under_the_other(self):
+        self.assertIn(".house-acts{display:flex;flex-wrap:wrap;gap:8px}", self.styles)
+        self.assertIn('<div class="house-acts">', self.page)
+        self.assertEqual(self.css.count(".nogap .house-acts>"), 3)      # spaced where the browser has no 'gap'
+
+    def test_on_a_phone_the_line_above_the_list_has_room_for_its_words_and_its_button(self):
+        self.assertIn("@media (max-width:480px){\n  .blocked-news{min-height:100px;align-content:flex-start}\n}", self.styles)
+
+    def test_the_view_has_no_emoji_and_loads_nothing_from_elsewhere(self):
+        for text in (self.section, self.drawing, self.styles):
+            self.assertNotRegex(text, "[\U0001F000-\U0001FAFF☀-➿]")
+            self.assertNotIn("http", text)
+            self.assertNotIn("url(", text)
+
+    def test_the_notes_for_editors_describe_the_view(self):
+        notes = self.page[self.page.index("<script>", self.page.index("</style>")):self.page.index("const S = {")]
+        self.assertIn('"Blocked in the last 10 minutes" (S.blockedOpen) is drawn the same way: viewBlocked() is a', notes)
 
 
 if __name__ == "__main__":
