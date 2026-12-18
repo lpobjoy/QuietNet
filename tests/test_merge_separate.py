@@ -1337,7 +1337,7 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn("const cardOf = key => S.devices.find(d => keyOf(d) === key);", self.page)
 
     def test_cards_carry_the_device_not_an_address(self):
-        self.assertIn('<button class="tile" data-act="open" data-device="${esc(keyOf(d))}">', self.part("viewHome"))
+        self.assertIn('<button class="tile" data-act="open" data-device="${esc(keyOf(d))}">', self.part("tile"))
         self.assertIn("open(d){ S.device = d.device;", self.page)
         self.assertNotIn('data-act="open" data-ip=', self.page)
 
@@ -1365,7 +1365,7 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn("(d.addresses || []).filter(a => a.now && a.address !== ip)", words)
         self.assertIn("' IPv6 address' + (v6 === 1 ? '' : 'es')", words)
         self.assertIn("num(v6)", words)
-        self.assertIn('<span class="meta addr">${addressWords(d, !!(d.hint && d.name))}</span>', self.part("viewHome"))
+        self.assertIn('<span class="meta addr">${addressWords(d, !!(d.hint && d.name))}</span>', self.part("tile"))
 
     def test_the_card_shows_every_hardware_address_escaped(self):
         self.assertIn("macsOf(d).map(esc).join(', ')", self.part("addressWords"))
@@ -1373,7 +1373,7 @@ class TheDashboardPage(unittest.TestCase):
 
     def test_a_device_known_only_by_its_number_says_so_on_its_card(self):
         self.assertIn("${byNumberOnly(d) ? '<span class=\"badge\">Recognised by its number</span>' : ''}",
-                      self.part("viewHome"))
+                      self.part("tile"))
         self.assertIn("return d.kind === 'addr' && Number.isInteger(d.id);", self.part("byNumberOnly"))
 
     def test_the_router_is_called_your_router_until_it_is_named(self):
@@ -1409,7 +1409,9 @@ class TheDashboardPage(unittest.TestCase):
         self.assertEqual(self.page.count("api('/api/devices?all=1')"), 1)       # the one place the list comes in
 
     def test_the_home_page_draws_its_cards_in_that_order(self):
-        self.assertIn("const tiles = S.devices.map(d => `", self.part("viewHome"))
+        # The cards shown are picked out of the list as it is held, never sorted again, and drawn in turn.
+        self.assertIn("return S.devices.filter(d => passesFilters(d) && matchesSearch(d, words));", self.part("shownDevices"))
+        self.assertIn("${shown.map(tile).join('')}", self.part("homeTiles"))
 
     def test_named_devices_come_first_by_name(self):
         order = self.part("inSteadyOrder")
@@ -1561,7 +1563,7 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn("api('/api/move-rules', body)", answer)
 
     def test_a_card_the_question_is_about_carries_a_same_device_badge(self):
-        self.assertIn("${askedAbout(d) ? '<span class=\"badge warn\">Same device?</span>' : ''}", self.part("viewHome"))
+        self.assertIn("${askedAbout(d) ? '<span class=\"badge warn\">Same device?</span>' : ''}", self.part("tile"))
         self.assertIn("((S.status || {}).device_notices || []).some(n => aboutCard(n, keyOf(d)))", self.part("askedAbout"))
 
     def test_a_device_known_only_by_its_number_says_why_on_its_page(self):

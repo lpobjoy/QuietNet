@@ -225,6 +225,16 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 .chip:hover{border-color:var(--field-line)}
 .chip.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
 .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
+/* Find a device: the search box and three filters above the device list. They are drawn once and
+   kept (see drawHome in the script), so nothing here may depend on being drawn again. */
+.finder .controls{margin:0}
+.finder label{font-weight:600}
+.finder input[type=search]{flex:1 1 220px}
+.chip-n{font-variant-numeric:tabular-nums;font-weight:600;margin-left:2px}
+.finder-count{min-height:44px;margin:0 0 4px}
+/* What was typed, shown back when nothing matches. It may be one long run with no space in it (a
+   whole IPv6 address); without this it would push the page wider than a phone's screen. */
+.looked-for{overflow-wrap:anywhere}
 .daychips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
 
 .chips{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
@@ -390,6 +400,8 @@ details li{margin:4px 0}
 [data-theme="calm"] #view{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px}
 [data-theme="calm"] #view .card{background:none;border:0;border-top:1px solid var(--line-2);border-radius:0;padding:16px 0;margin:0;box-shadow:none}
 [data-theme="calm"] #view .card:first-child{border-top:0;padding-top:0}
+/* The home page's list and its foot are parts of their own, so a card that opens one is not the first on the page. */
+[data-theme="calm"] #homeTiles .card:first-child,[data-theme="calm"] #homeFoot .card:first-child{border-top:1px solid var(--line-2);padding-top:16px}
 [data-theme="calm"] #view .card.list,[data-theme="calm"] .members .list,[data-theme="calm"] .rows{border:1px solid var(--line);border-radius:8px;padding:0;margin:0 0 12px;overflow:hidden}
 [data-theme="calm"] .tiles{background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:0 0 12px}
 [data-theme="calm"] .tile{display:grid;grid-template-columns:36px minmax(0,1fr) auto 16px;gap:4px 14px;align-items:center;min-height:64px;padding:12px 16px;
@@ -669,6 +681,9 @@ details li{margin:4px 0}
    - Each view...() function returns the HTML text for one screen, built from S. render() picks the
      right one and puts it on the page. softRender() does the same on the 4-second timer, but leaves
      the page alone while someone is typing or has a list open.
+   - The home page is the exception: viewHome() is a frame that never changes, holding the search
+     box and the three filters, and drawHome() fills the parts around them. So the box is put on
+     the page once and is never drawn again while someone types in it (see "Find a device").
    - refresh() fetches only what the open tab needs, then renders.
    - Buttons carry data-act="name"; one click listener at the bottom looks the name up in `actions`.
      To add a button: give it data-act (plus any data-... values it needs) and add a function to `actions`.
@@ -698,7 +713,7 @@ details li{margin:4px 0}
 const S = {tab:'home', device:null, hours:24, filter:'all', search:'', sort:'n', open:new Set(),
            status:null, devices:[], activity:[], activityKey:'', activityMark:'', rules:null,
            services:[], groups:[], ctl:{}, group:null, svcOpen:false, schedules:[], edit:null, cloud:null,
-           fixed:null, fixedWant:'', fixedError:''};
+           fixed:null, fixedWant:'', fixedError:'', homeSearch:'', homeOnly:new Set()};
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num = n => Number(n || 0).toLocaleString();
@@ -1054,23 +1069,181 @@ function controls(scope, what){
     <p class="part foot meta">Blocks, schedules and the kill switch take a couple of minutes to bite.</p></section>`;
 }
 
-/* ---------- Devices (home) ---------- */
+/* ---------- Find a device: the search box and three filters above the device list ----------
+   Everything here works on S.devices, the list the page already holds: nothing is asked of the Pi
+   as someone types. What was typed (S.homeSearch) and which filters are on (S.homeOnly) live in S
+   alone, so they last through a refresh and a visit to a device's page, and are gone when the page
+   is loaded again. An older Pi, reached through a newer relay's page, may leave any field out, so
+   every field is read as one that may be missing. */
+
+// Has a lookup from this device reached QuietNet? d.last is when its last one did; 0 or missing
+// means none has. A card's "Not using QuietNet yet", the device page's notice and the filter all
+// ask this one question, so the three can never disagree.
+function usesQuietNet(d){ return !!d.last; }
+// Could this device be put in a group, and has it not been? This computer and the router are left
+// out: this computer is never held to a household rule, and a group's rules on the router would
+// fall on every device whose lookups the router passes on. Neither is a device to file under "Kids".
+function inNoGroup(d){ return !d.group && !d.this_computer && d.kind !== 'hub'; }
+// The three filters: the name each is kept under in S.homeOnly, the words on its button, and the
+// test a card passes to be shown while it is on.
+//  - "No name": nobody has named it and no name was found for it (hasAName). This computer and the
+//    router are never among these: each is always shown under a name.
+//  - "Not using QuietNet": every card that says "Not using QuietNet yet" (usesQuietNet), this
+//    computer's and the router's too when theirs say so. The number on the button is then the
+//    number of cards that carry those words, whether or not the device is on the network now.
+//  - "In no group": see inNoGroup.
+// The number on each button counts the whole list, whatever is typed and whichever others are on.
+const HOME_FILTERS = [
+  ['noname', 'No name', d => !hasAName(d)],
+  ['notusing', 'Not using QuietNet', d => !usesQuietNet(d)],
+  ['nogroup', 'In no group', d => inNoGroup(d)]];
+// Does this card pass every filter that is on? With none on, every card does.
+function passesFilters(d){ return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || f[2](d)); }
+// A hardware address as its digits alone, in small letters: "A4-83-E7-00-11-22" and
+// "a4:83:e7:00:11:22" both give "a483e7001122".
+function hardwareDigits(mac){ return String(mac || '').toLowerCase().replace(/[^0-9a-f]/g, ''); }
+// Every address the Pi lists for a device (d.addresses), as text: those it has now and those it
+// had in the last day (a.now false), which its card neither shows nor counts but its page lists
+// as "Last seen here". Those are searched too, so a device that has moved to another address is
+// still found by the one it had this morning. The Pi lists an address with one device only (the
+// one there now, else the last seen there), so once another device has it, it finds that device
+// and no longer this one. An older Pi may list none.
+function listedAddresses(d){
+  return (Array.isArray(d.addresses) ? d.addresses : []).map(a => a && a.address).filter(Boolean).map(String);
+}
+// Is this one of a device's IPv6 addresses that its card does not show? A card shows the address the
+// device is listed under (d.ip) and only counts the rest that it has now ("and 2 IPv6 addresses");
+// one it had earlier in the day is not even counted, and is treated here like the others.
+function countedIPv6(d, address){ return address.includes(':') && address !== String(d.ip || ''); }
+// Everything a card is searched by whatever is typed, in small letters, one thing to a line: the
+// name it is shown under, the name its owner gave it, the name found for it and what it probably
+// is, who made it, the address it is listed under and every other address the Pi lists for it
+// (but not the IPv6 addresses the card only counts: see countedText), each hardware address
+// written with colons and again with dashes, and the name of its group. One thing to a line, so
+// that what was typed is never found across the end of one and the start of the next.
+function searchText(d){
+  const group = d.group ? (S.groups.find(g => g.id === d.group) || {}).name : '';
+  const addresses = listedAddresses(d).filter(a => !countedIPv6(d, a));
+  const pairs = macsOf(d).map(m => hardwareDigits(m).match(/[0-9a-f]{2}/g) || []);
+  return [deviceName(d), d.name, d.hint, d.hint_detail, d.maker, d.ip, group]
+    .concat(addresses, macsOf(d), pairs.map(p => p.join(':')), pairs.map(p => p.join('-')))
+    .filter(Boolean).map(String).join('\n').toLowerCase();
+}
+// The IPv6 addresses a card only counts, in small letters, one to a line. They are searched too,
+// so that an address copied from a device's page finds its card, but only by a word that reads as
+// part of an address (addressWord): a house with IPv6 lists a hundred or so of them, long runs of
+// digits and the letters a to f that nobody sees on the cards, and "bed" or "dad" would otherwise
+// bring up a card with nothing on it to say why.
+function countedText(d){ return listedAddresses(d).filter(a => countedIPv6(d, a)).join('\n').toLowerCase(); }
+// Does a typed word read as part of an address, not as an everyday word? It does when it has a
+// colon in it or is four characters or longer: the same length at which a word is first tried as
+// a hardware address (typedHardware).
+function addressWord(word){ return word.includes(':') || word.length >= 4; }
+// What was typed, as words in small letters. Each word is looked for by itself, so "sam ipad"
+// finds "Sam's iPad" and "amazon echo" finds an Echo whose maker is Amazon.
+function searchWords(typed){ return String(typed || '').toLowerCase().split(/\s+/).filter(Boolean); }
+// A typed word read as part of a hardware address written with nothing between its pairs
+// ("a483e7"): its digits, or '' when it could not be one. It may hold only digits, the letters a to
+// f, colons and dashes, and must have four digits or more: without that limit, everyday words made
+// of those letters ("bed", "dad", "cab") would turn up hardware addresses all over the list.
+function typedHardware(word){
+  if(!/^[0-9a-f:-]+$/.test(word)) return '';
+  const digits = word.replace(/[:-]/g, '');
+  return digits.length >= 4 ? digits : '';
+}
+// Is every word that was typed found somewhere in what the card is searched by? Capitals do not
+// count (both sides are in small letters). A word is tried as it stands; then, if it reads as part
+// of an address, in the IPv6 addresses the card only counts; then as a hardware address with
+// nothing between its pairs, so one typed with colons, with dashes or with neither finds its
+// device. With nothing typed, every card matches.
+function matchesSearch(d, words){
+  if(!words.length) return true;
+  const text = searchText(d), counted = countedText(d), bare = macsOf(d).map(hardwareDigits);
+  return words.every(w => text.includes(w) || (addressWord(w) && counted.includes(w))
+    || (!!typedHardware(w) && bare.some(m => m.includes(typedHardware(w)))));
+}
+// Is the list narrowed at all: has something been typed, or is a filter on?
+function narrowed(){ return searchWords(S.homeSearch).length > 0 || S.homeOnly.size > 0; }
+// The cards to show: those that pass the filters and match what was typed, in the order the list
+// is already held in (inSteadyOrder), which no search or filter changes.
+function shownDevices(){
+  const words = searchWords(S.homeSearch);
+  return S.devices.filter(d => passesFilters(d) && matchesSearch(d, words));
+}
+// The line under the box: "67 devices", or "12 of 67 devices" while the list is narrowed. Plain
+// text for the page to set as text, never as HTML.
+function countWords(shown, all){
+  const whole = all === 1 ? '1 device' : num(all) + ' devices';
+  return narrowed() ? num(shown) + ' of ' + whole : whole;
+}
+// What the list says when the search and the filters leave no card: what was looked for (escaped:
+// a person typed it), where the search looks, and a button that goes back to the whole list. The
+// line that shows the typed text back is of class looked-for, which lets a long run with no space
+// in it (a whole IPv6 address, a pasted web address) break to fit the card.
+function nothingMatches(){
+  const typed = S.homeSearch.trim(), on = S.homeOnly.size;
+  const filters = on === 1 ? 'the filter that is on' : 'the filters that are on';
+  const what = typed ? `No device matches "${esc(typed)}"${on ? ' with ' + filters : ''}.` : `No device fits ${filters}.`;
+  return `<div class="card empty"><p class="looked-for"><b>${what}</b></p>
+    ${typed ? '<p>What you type is looked for in each device\'s name, addresses, hardware addresses, maker and group.</p>' : ''}
+    <button class="btn primary" data-act="findclear">Show all devices</button></div>`;
+}
+
+/* ---------- Devices (home) ----------
+   The page is drawn in parts so that the search box survives the 4-second refresh. viewHome() is
+   the frame: it reads nothing from S, so its text never changes and render() puts it on the page
+   once and then leaves it alone. In it are the search box, the three filter buttons and the count,
+   which are never drawn again while the home page is open: only their marks and numbers are set
+   (drawTiles). Around them are three parts that drawHome() fills and replaces whenever their text
+   changes, on every refresh as before: the notices, switches and heading above (homeTop), the list
+   of cards (homeTiles) and the makers' card below (homeFoot). Typing and the filters redraw the
+   list and the count alone. */
 function viewHome(){
-  const st = S.status || {today:{}};
-  const today = st.today || {};
-  const pct = today.total ? Math.round(100 * today.blocked / today.total) : 0;
-  const tiles = S.devices.map(d => `
+  const chip = f => `<button class="chip" data-act="homeonly" data-f="${esc(f[0])}" aria-pressed="false">${esc(f[1])} <span class="chip-n"></span></button>`;
+  return `<div id="homeTop"></div>
+  <div class="finder" id="finder" hidden>
+    <div class="controls" role="search">
+      <label for="findBox">Search your devices</label>
+      <input type="search" id="findBox" placeholder="Name, address or maker" autocomplete="off" autocapitalize="none"
+        autocorrect="off" spellcheck="false" aria-describedby="findCount">
+      <div class="controls" role="group" aria-labelledby="onlyLabel"><span class="meta" id="onlyLabel">Show only</span>${HOME_FILTERS.map(chip).join('')}</div>
+    </div>
+    <p class="row meta finder-count"><span id="findCount" role="status" tabindex="-1"></span>
+      <button class="btn link" id="findClear" data-act="findclear" hidden>Show all devices</button></p>
+  </div>
+  <div id="homeTiles"></div>
+  <div id="homeFoot"></div>`;
+}
+// One device's card on the home page. Every value is escaped.
+function tile(d){
+  return `
     <button class="tile" data-act="open" data-device="${esc(keyOf(d))}">
       ${avatar(d)}
       <span class="tile-main"><span class="name">${esc(deviceName(d))}</span>
         <span class="meta addr">${addressWords(d, !!(d.hint && d.name))}</span>
         ${suggestionLines(d, true)}${sameAsLine(d)}</span>
-      <span class="tile-figs">${d.last
+      <span class="tile-figs">${usesQuietNet(d)
         ? `${num(d.n)} requests today · <b>${num(d.nb)} blocked</b> · active ${esc(ago(d.last))}`
         : '<span class="muted">Not using QuietNet yet</span>'}</span>
       <span class="tile-badges">${d.off ? '<span class="badge danger">Internet off</span>' : ''}${d.enforced ? '<span class="badge accent">Live-enforced</span>' : ''}${d.paused ? '<span class="badge warn">Rules paused</span>' : ''}${d.other_dns ? '<span class="badge warn">Tried another DNS service</span>' : ''}${v6Bypass(d) ? '<span class="badge warn">Can bypass over IPv6</span>' : ''}${byNumberOnly(d) ? '<span class="badge">Recognised by its number</span>' : ''}${askedAbout(d) ? '<span class="badge warn">Same device?</span>' : ''}${d.group ? `<span class="badge">${esc(groupName(d.group))}</span>` : ''}</span>
       ${ICON.go}
-    </button>`).join('');
+    </button>`;
+}
+// The list of cards: the devices given (shownDevices), or what to do when QuietNet knows of no
+// device at all, or what was looked for when the search and the filters leave none.
+function homeTiles(shown){
+  if(!S.devices.length) return `<div class="card empty">
+    <p><b>No devices yet.</b></p><p>QuietNet can only see devices that have been pointed at it.</p>
+    <button class="btn primary" data-act="tab" data-tab="setup">Show me how to set up a device</button></div>`;
+  if(!shown.length) return nothingMatches();
+  return `<div class="thead" aria-hidden="true"><span>Device</span><span>Today</span><span></span></div><div class="tiles">${shown.map(tile).join('')}</div>`;
+}
+// Everything on the home page above the search box: the notices, the household's switches and the
+// day's figures, and the heading of the device list with its "Find devices" button.
+function homeTop(){
+  const st = S.status || {today:{}};
+  const today = st.today || {};
+  const pct = today.total ? Math.round(100 * today.blocked / today.total) : 0;
   const scanning = st.scan && st.scan.state === 'scanning';
   return `
   ${v6Warning(true)}
@@ -1100,11 +1273,11 @@ function viewHome(){
       talking to, or to block things for it.</p></div>
     <button class="btn" data-act="scan" ${scanning ? 'disabled' : ''}>${scanning ? 'Looking… (about 10 seconds)' : 'Find devices on my network'}</button></div>
   ${st.scan && st.scan.capped ? `<p class="meta">Your network is large, so only the ${num(st.scan.addresses)} addresses nearest this computer ${scanning ? 'are being' : 'were'} checked.
-    Devices further away appear here once they use QuietNet.</p>` : ''}
-  ${tiles ? `<div class="thead" aria-hidden="true"><span>Device</span><span>Today</span><span></span></div><div class="tiles">${tiles}</div>` : `<div class="card empty">
-    <p><b>No devices yet.</b></p><p>QuietNet can only see devices that have been pointed at it.</p>
-    <button class="btn primary" data-act="tab" data-tab="setup">Show me how to set up a device</button></div>`}
-  ${makersCard(st)}`;
+    Devices further away appear here once they use QuietNet.</p>` : ''}`;
+}
+// The foot of the home page, below the list of cards: the makers' card.
+function homeFoot(){
+  return makersCard(S.status || {});
 }
 
 // The optional register of who made which hardware addresses (st.makers: installed, count,
@@ -1606,7 +1779,7 @@ function viewDevice(){
     <select id="groupSel"><option value="">None</option>${S.groups.map(g =>
       `<option value="${esc(g.id)}" ${d.group === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
     ${S.groups.length ? '' : '<button class="btn link" data-act="tab" data-tab="groups">Create a group</button>'}</div>
-  ${d.last ? '' : `<div class="notice warn"><b>This device isn't using QuietNet yet</b>, so nothing can be seen or blocked for it.
+  ${usesQuietNet(d) ? '' : `<div class="notice warn"><b>This device isn't using QuietNet yet</b>, so nothing can be seen or blocked for it.
     <button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button></div>`}
   ${deviceWarning(d)}
   ${movedNotices(S.device)}
@@ -2015,15 +2188,55 @@ function viewSetup(){
 /* ---------- drawing & refreshing ---------- */
 let lastView = '';
 function drawList(){ const h = activityList(), el = $('list'); if(el && el.dataset.h !== h){ el.innerHTML = h; el.dataset.h = h; } }
+// The home page's parts (see "Devices (home)"). A part is replaced only when its text has changed.
+// The text last put into each is remembered against the element itself, so a frame that has just
+// been put on the page afresh, whose parts are new and empty, is always filled.
+const drawnIn = new WeakMap();
+function drawPart(id, h){ const el = $(id); if(el && drawnIn.get(el) !== h){ el.innerHTML = h; drawnIn.set(el, h); } }
+// Draw the list of cards, and bring the kept controls above it up to date without drawing them
+// again: the count, each filter button's mark (aria-pressed, and the class the looks colour it by)
+// and its number, and whether "Show all devices" is offered. The box's own text is set only when it
+// differs from what is held (a frame just put on the page, or a search just cleared): setting it
+// while someone types would move the caret. Called on every refresh, on every key typed in the box
+// and on every press of a filter; it reads S.devices and asks the Pi nothing.
+function drawTiles(){
+  const box = $('findBox');
+  if(!box) return;
+  const shown = shownDevices(), count = $('findCount'), words = countWords(shown.length, S.devices.length);
+  drawPart('homeTiles', homeTiles(shown));
+  $('finder').hidden = !S.devices.length;
+  if(box.value !== S.homeSearch) box.value = S.homeSearch;
+  if(count.textContent !== words) count.textContent = words;
+  $('findClear').hidden = !narrowed();
+  document.querySelectorAll('#finder .chip').forEach(b => {
+    const f = HOME_FILTERS.find(x => x[0] === b.dataset.f), n = b.querySelector('.chip-n');
+    if(!f || !n) return;
+    const on = S.homeOnly.has(f[0]), total = num(S.devices.filter(f[2]).length);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    if(n.textContent !== total) n.textContent = total;
+  });
+}
+// Fill the home page's frame: the part above the search box, the list with the kept controls, and
+// the foot. Every part is still brought up to date on every refresh; only the box and the buttons
+// themselves are left as they are.
+function drawHome(){
+  drawPart('homeTop', homeTop());
+  drawTiles();
+  drawPart('homeFoot', homeFoot());
+}
 function render(){
   renderChrome();
   const v = S.tab === 'rules' ? viewRules() : S.tab === 'setup' ? viewSetup()
     : S.tab === 'groups' ? (S.group ? viewGroup() : viewGroups()) : S.tab === 'schedules' ? viewSchedules() : S.device ? viewDevice() : viewHome();
   if(v !== lastView){ $('view').innerHTML = v; lastView = v; }
+  if($('homeTiles')) drawHome();          // the home page's frame is on the page: fill its parts
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
 }
 function softRender(){
-  // Refresh without disturbing anything the person is typing into or reading.
+  // Refresh without disturbing anything the person is typing into or reading. The home page needs
+  // no test of its own here: its search box is in the frame, which render() never replaces while
+  // the page stays open, so a refresh while someone types there redraws only the parts around it.
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;
@@ -2301,6 +2514,22 @@ const actions = {
   open(d){ S.device = d.device; S.activity = []; S.activityKey = ''; S.open.clear(); S.search = ''; S.filter = 'all'; S.svcOpen = false; refresh(true); },
   back(){ S.device = null; refresh(true); },
   filter(d){ S.filter = d.f; render(); },
+  // Turn one of the home page's three filters on or off (data-f names it). Only the list, the count
+  // and the buttons' marks are redrawn, so the button pressed stays put with the keyboard still on it.
+  homeonly(d){
+    if(!HOME_FILTERS.some(f => f[0] === d.f)) return;
+    S.homeOnly.has(d.f) ? S.homeOnly.delete(d.f) : S.homeOnly.add(d.f);
+    drawTiles();
+  },
+  // "Show all devices": forget what was typed and switch every filter off. The button pressed is
+  // then hidden, or drawn over with the list, so the keyboard is put on the count line just above
+  // the list: Tab goes on into the cards from there. Not into the box, which on a phone would
+  // bring the keyboard up over the list that was just asked for.
+  findclear(){
+    S.homeSearch = ''; S.homeOnly.clear();
+    drawTiles();
+    if($('findCount')) $('findCount').focus();
+  },
   expand(d){ S.open.has(d.b) ? S.open.delete(d.b) : S.open.add(d.b); drawList(); },
   async block(d){
     // A needed name skips this general question: the server asks a fuller one (see blockAddress).
@@ -2392,9 +2621,19 @@ document.addEventListener('input', e => {
     if(e.target.type === 'time') $('sHint').innerHTML = overnightHint(S.edit);
   }
   if(e.target.id === 'search'){ S.search = e.target.value; drawList(); }
+  // The home page's search box: narrow the list at once, from the devices the page already holds.
+  if(e.target.id === 'findBox'){ S.homeSearch = e.target.value; drawTiles(); }
 });
 // A held-down Enter sends the typed name once, not once for every repeat of the key.
 document.addEventListener('keydown', e => { if(e.key === 'Enter' && !e.repeat && e.target.id === 'addBox') actions.add(); });
+// Escape in the home page's search box clears what was typed and leaves the keyboard in the box.
+// (Some browsers do this themselves for a search box and some do not; this makes them all agree.)
+document.addEventListener('keydown', e => {
+  if(e.key !== 'Escape' || e.target.id !== 'findBox' || !S.homeSearch) return;
+  e.preventDefault();
+  S.homeSearch = '';
+  drawTiles();
+});
 
 // Safari before 14.1 ignores 'gap' on flex rows. A one-pixel gap between two empty boxes stacked
 // in a column makes the column one pixel tall only where it works; elsewhere add 'nogap' so the

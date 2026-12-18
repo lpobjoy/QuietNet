@@ -8921,7 +8921,11 @@ def api_devices(everything=False):
                    nothing to pause); kept for pages that read it;
       "warning"    a plain-English note for its page: it may be another device with a new hardware
                    address, it is behind a Wi-Fi range extender, or its hardware address is at two
-                   numbers at once.
+                   numbers at once;
+      "first"      when QuietNet first saw the device (S.dev_first, held in memory: one dictionary
+                   read, no question to the database), so that a page can tell a newcomer from a
+                   device known for months. None for an address listed on its own, which is no
+                   device yet, and where the time was never recorded.
     A request that names a device by the address in "ip" reaches the device listed under it here
     (address_holder). An address no device is known for (lookups from it are waiting to be filed,
     or a scan found it with no hardware address) has an entry of its own, with "id" null and
@@ -8948,6 +8952,7 @@ def api_devices(everything=False):
     # Copies, taken without a lock: the looks that keep these replace or add to them as we read.
     kinds, current, uses, hw = dict(S.device_kind), S.addr_device, dict(S.addr_use), dict(S.hw_device)
     shared, notices, warnings = S.shared_macs, list(S.device_notices), dict(S.device_warnings)
+    first_seen = dict(S.dev_first)
     macs_of, held, scan_owner, scanned_at = {}, {}, {}, {}
     for mac, number in sorted(hw.items()):
         macs_of.setdefault(number, []).append(mac)
@@ -9018,7 +9023,8 @@ def api_devices(everything=False):
                 "v6_bypass": v6_on and not this_computer,
                 "group": S.dev_group.get(number), "off": internet_off_for(who),
                 "enforced": live_cut_on(who), "other_dns": other_dns_since(who, since),
-                "paused": False, "warning": warnings.get(number, "")}
+                "paused": False, "warning": warnings.get(number, ""),
+                "first": first_seen.get(number) or None}
         return out[key]
 
     def card_at(addr, number=None):
@@ -9108,7 +9114,8 @@ def api_devices_by_address():
     with its name, group, switches and today's counts, and when (if in the last 24 hours) it last
     tried to use another DNS service. Used by api_devices while an older database has not been
     moved to the device tables (S.devices_ready is False); each entry then has "id" null and
-    "kind" "addr", so the answer has the same shape either way.
+    "kind" "addr", so the answer has the same shape either way. "first" is always None here: when
+    a device was first seen is kept with the device tables, which this database does not have yet.
 
     "v6_bypass" is the honest label "can bypass QuietNet over IPv6": true for every device but this
     computer while the home network has IPv6 (ipv6_dns_view's "in_use"), or while something on the
@@ -9139,7 +9146,7 @@ def api_devices_by_address():
             "v6_bypass": v6_on and ip != S.local_ip,
             "group": S.dev_group.get(ip), "off": internet_off_for(ip),
             "enforced": ip in S.enforced, "other_dns": other_dns_since(ip, since),
-            "paused": ip in S.paused_ips, "warning": S.device_warnings.get(ip, "")})
+            "paused": ip in S.paused_ips, "warning": S.device_warnings.get(ip, ""), "first": None})
 
     # Two small questions, each answered straight from an index, in place of one that read every
     # row of up to 30 days of history on every dashboard refresh.
