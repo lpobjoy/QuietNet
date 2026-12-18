@@ -1453,11 +1453,12 @@ class DashboardDeviceMoves(unittest.TestCase):
 
 
 class DashboardFindADevice(unittest.TestCase):
-    """The search box and the three filters above the home page's list of devices. These checks
+    """The search box and the four filters above the home page's list of devices. These checks
     read the page's text: nothing is run in a browser, so what happens to the caret, the keyboard
     and the three looks is tried by hand (docs/TESTING.md, "Find a device")."""
 
-    FILTERS = [("noname", "No name"), ("notusing", "Not using QuietNet"), ("nogroup", "In no group")]
+    FILTERS = [("noname", "No name"), ("notusing", "Not using QuietNet"), ("away", "Not here now"),
+               ("nogroup", "In no group")]
 
     @classmethod
     def setUpClass(cls):
@@ -1505,7 +1506,7 @@ class DashboardFindADevice(unittest.TestCase):
         for setting in ('autocomplete="off"', 'autocapitalize="none"', 'autocorrect="off"', 'spellcheck="false"'):
             self.assertIn(setting, box)
 
-    def test_there_are_exactly_three_filters(self):
+    def test_there_are_exactly_four_filters(self):
         table = self.page[self.page.index("const HOME_FILTERS = ["):]
         table = table[:table.index("]];")]
         self.assertEqual(re.findall(r"\['(\w+)', '([^']+)', ", table), self.FILTERS)
@@ -1517,7 +1518,7 @@ class DashboardFindADevice(unittest.TestCase):
         self.assertEqual(frame.count("${HOME_FILTERS.map(chip).join('')}"), 1)
 
     def test_the_filters_say_what_they_do(self):
-        # The three buttons are one group, named by the words in front of them, so that they stay
+        # The buttons are one group, named by the words in front of them, so that they stay
         # together when the row wraps and a screen reader says what they are for.
         self.assertIn('<div class="controls" role="group" aria-labelledby="onlyLabel"><span class="meta" id="onlyLabel">'
                       'Show only</span>${HOME_FILTERS.map(chip).join(\'\')}</div>', self.part("viewHome"))
@@ -1616,29 +1617,35 @@ class DashboardFindADevice(unittest.TestCase):
     def test_a_field_an_older_pi_leaves_out_is_passed_over(self):
         self.assertIn(".filter(Boolean).map(String).join(", self.part("searchText"))
 
-    # ----- the three filters
+    # ----- the four filters
 
     def test_no_name_shows_the_devices_with_no_name_of_any_kind(self):
         self.assertIn("['noname', 'No name', d => !hasAName(d)],", self.page)
 
-    def test_not_using_quietnet_shows_the_devices_no_lookup_has_come_from(self):
-        self.assertIn("['notusing', 'Not using QuietNet', d => !usesQuietNet(d)],", self.page)
-        self.assertIn("function usesQuietNet(d){ return !!d.last; }", self.page)
+    def test_not_using_quietnet_shows_the_devices_that_are_here_and_are_not_asking(self):
+        self.assertIn("['notusing', 'Not using QuietNet', d => notUsingQuietNet(d)],", self.page)
+        self.assertIn("return word ? word === 'never' || word === 'stopped' : !d.last;", self.part("notUsingQuietNet"))
 
-    def test_a_card_says_not_using_quietnet_yet_by_the_same_test_as_the_filter(self):
-        self.assertRegex(self.part("tile"), r"\$\{usesQuietNet\(d\)\s+\? `[^`]+`\s+: '<span class=\"muted\">Not using QuietNet yet</span>'\}")
-        self.assertEqual(self.page.count("Not using QuietNet yet</span>"), 1)
+    def test_a_card_says_it_is_not_using_quietnet_by_the_same_test_as_the_filter(self):
+        # The card's words come from one place, which asks the filter's own question.
+        self.assertIn('<span class="tile-figs">${tileFigs(d)}</span>', self.part("tile"))
+        self.assertIn("const words = coverageWords(d);", self.part("tileFigs"))
+        self.assertIn("if(notUsingQuietNet(d)){", self.part("coverageWords"))
+        self.assertEqual(self.page.count("'Not using QuietNet yet'"), 1)
+        self.assertEqual(self.page.count("'On your network, no lookups on record'"), 1)
 
     def test_the_device_page_says_not_using_quietnet_by_the_same_test_as_the_filter(self):
-        self.assertIn("${usesQuietNet(d) ? '' : `<div class=\"notice warn\"><b>This device isn't using QuietNet yet</b>",
-                      self.part("viewDevice"))
+        self.assertIn("${coverageNotice(d)}", self.part("viewDevice"))
+        self.assertIn("if(!notUsingQuietNet(d)) return '';", self.part("coverageNotice"))
+        self.assertNotIn("isn't using QuietNet", self.part("viewDevice"))
 
     def test_in_no_group_leaves_out_this_computer_and_the_router(self):
         self.assertIn("function inNoGroup(d){ return !d.group && !d.this_computer && d.kind !== 'hub'; }", self.page)
         self.assertIn("['nogroup', 'In no group', d => inNoGroup(d)]];", self.page)
 
     def test_filters_that_are_on_must_all_be_passed(self):
-        self.assertIn("return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || f[2](d));", self.part("passesFilters"))
+        self.assertIn("return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || !filterOffered(f) || f[2](d));",
+                      self.part("passesFilters"))
 
     def test_the_search_and_the_filters_narrow_the_list_together(self):
         self.assertIn("return S.devices.filter(d => passesFilters(d) && matchesSearch(d, words));", self.part("shownDevices"))
@@ -1881,6 +1888,357 @@ class DashboardFindADevice(unittest.TestCase):
             self.assertNotRegex(self.part(name), "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
 
+class DashboardWhoIsUsingQuietNet(unittest.TestCase):
+    """Which devices are asking QuietNet: the count above the cards, the words on a silent
+    device's card and page, and the "Not here now" filter. The Pi sends one word with each card
+    (`coverage`) and the page counts from the list it already holds. These checks read the page's
+    text; the page was tried by hand as well (docs/TESTING.md, "Who is using QuietNet")."""
+
+    NEW_PARTS = ("coverageOf", "coverageKnown", "notUsingQuietNet", "notHereNow", "notCounted", "lastSeenWords",
+                 "silentWord", "coverageWords", "coverageCounts", "askedLine", "throughRouter", "throughRouterLine",
+                 "coverageLine", "idleReasons", "noRecordReasons", "coverageNotice", "tileFigs", "longAgo", "sinceWords")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    # ----- the Pi's word, and an older Pi that sends none
+
+    def test_the_page_knows_the_five_words_the_pi_sends(self):
+        self.assertIn("const COVERAGE_WORDS = ['using', 'stopped', 'never', 'away', 'not_counted'];", self.page)
+
+    def test_a_word_that_is_missing_or_not_known_counts_as_no_word(self):
+        self.assertIn("return COVERAGE_WORDS.indexOf(d.coverage) >= 0 ? d.coverage : '';", self.part("coverageOf"))
+
+    def test_with_no_word_from_the_pi_not_using_means_what_it_always_did(self):
+        # An older Pi: no lookup from the device has ever reached QuietNet.
+        self.assertIn("return word ? word === 'never' || word === 'stopped' : !d.last;", self.part("notUsingQuietNet"))
+
+    def test_with_no_word_from_the_pi_a_card_says_what_it_always_did(self):
+        words = self.part("coverageWords")
+        self.assertIn("if(!coverageOf(d)) return 'Not using QuietNet yet';", words)
+        self.assertIn("return '';", words)                  # and a card with lookups shows its figures
+
+    def test_with_no_word_from_the_pi_the_device_page_says_what_it_always_did(self):
+        notice = self.part("coverageNotice")
+        self.assertIn("return `<div class=\"notice warn\"><b>This device isn't using QuietNet yet</b>, "
+                      "so nothing can be seen or blocked for it.${setUp}</div>`;", notice)
+
+    def test_no_device_is_called_not_here_without_a_word_from_the_pi(self):
+        self.assertIn("function notHereNow(d){ return coverageOf(d) === 'away'; }", self.page)
+
+    def test_the_house_is_counted_only_when_every_card_carries_a_word(self):
+        self.assertIn("return S.devices.length > 0 && S.devices.every(d => !!coverageOf(d));", self.part("coverageKnown"))
+
+    def test_there_is_no_count_line_while_the_pi_sends_no_word(self):
+        self.assertIn("if(!coverageKnown()) return '';", self.part("coverageLine"))
+
+    def test_the_not_here_now_button_is_hidden_while_the_pi_sends_no_word(self):
+        self.assertIn("['away', 'Not here now', d => notHereNow(d), true],", self.page)
+        draw = self.part("drawTiles")
+        self.assertIn("function filterOffered(f){ return !f[3] || coverageKnown(); }", self.page)
+        self.assertIn("const offered = filterOffered(f);", draw)
+        self.assertIn("if(b.hidden !== !offered) b.hidden = !offered;", draw)
+
+    def test_a_filter_whose_button_is_hidden_hides_no_card(self):
+        # Left on from a newer Pi, it would hide every card with no button to switch it off.
+        self.assertIn("return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || !filterOffered(f) || f[2](d));",
+                      self.part("passesFilters"))
+
+    def test_the_other_three_buttons_are_always_offered(self):
+        table = self.page[self.page.index("const HOME_FILTERS = ["):]
+        table = table[:table.index("]];")]
+        self.assertEqual(table.count(", true]"), 1)
+
+    # ----- one test for each button, its cards and the count
+
+    def test_not_using_means_on_the_network_and_silent_never_away(self):
+        test = self.part("notUsingQuietNet")
+        self.assertIn("word === 'never' || word === 'stopped'", test)
+        self.assertNotIn("away", test)
+
+    def test_this_computer_and_the_router_are_left_out_of_every_count(self):
+        self.assertIn("function notCounted(d){ return coverageOf(d) === 'not_counted'; }", self.page)
+        self.assertIn("if(notCounted(d)) return;", self.part("coverageCounts"))
+
+    def test_the_count_line_counts_with_the_buttons_own_tests(self):
+        counts = self.part("coverageCounts")
+        self.assertIn("if(notHereNow(d)) n.away++;", counts)
+        self.assertIn("else if(notUsingQuietNet(d)) n[silentWord(d)]++;", counts)
+        self.assertIn("else n.using++;", counts)
+
+    def test_the_count_line_counts_the_whole_list_as_the_buttons_do(self):
+        self.assertIn("const n = coverageCounts(S.devices)", self.part("coverageLine"))
+
+    def test_a_card_says_not_here_by_the_same_test_as_its_button(self):
+        self.assertIn("if(notHereNow(d)){", self.part("coverageWords"))
+        self.assertIn("if(notHereNow(d)) return", self.part("coverageNotice"))
+
+    # ----- the count line
+
+    def test_the_count_line_is_in_the_list_part_of_the_home_page(self):
+        self.assertIn("return `${coverageLine()}<div class=\"thead\"", self.part("homeTiles"))
+
+    def test_the_count_line_is_never_in_the_frame_or_the_other_two_parts(self):
+        # The frame must read nothing that changes; the top part's switches and buttons are drawn
+        # again, losing the keyboard, whenever its text changes.
+        for name in ("viewHome", "homeTop", "homeFoot"):
+            self.assertNotIn("coverage", self.part(name), name)
+
+    def test_the_count_line_is_worded_as_devices_that_ask_quietnet(self):
+        line = self.part("coverageLine")
+        self.assertIn("devices ${n.using === 1 ? 'has' : 'have'} asked QuietNet something in the last day.`;", self.part("askedLine"))
+        self.assertIn("on your network and QuietNet has no record of ${one('never') ? 'it' : 'them'} asking anything.", line)
+        self.assertIn("not on your network now.", line)
+
+    def test_the_count_line_opens_with_how_many_devices_have_asked(self):
+        self.assertIn("const say = [throughRouter(n) ? throughRouterLine(n) : askedLine(n)];", self.part("coverageLine"))
+
+    def test_the_count_line_says_only_that_idle_devices_have_not_asked_for_a_day_or_more(self):
+        # A printer, a smart plug or a television in standby reads this way every day.
+        self.assertIn("on your network and ${one('stopped') ? 'has' : 'have'} not asked QuietNet anything for a day or more.`);",
+                      self.part("coverageLine"))
+
+    def test_no_card_line_or_notice_says_a_device_has_stopped_using_quietnet(self):
+        # The page cannot know that: the device may simply have had nothing to look up.
+        for name in ("coverageWords", "askedLine", "throughRouterLine", "coverageLine", "idleReasons", "noRecordReasons",
+                     "coverageNotice", "usedWords"):
+            self.assertNotRegex(self.part(name), r"(?i)stopped (using|asking)|not using QuietNet'", name)
+
+    def test_nothing_new_calls_a_device_covered_or_protected(self):
+        for name in self.NEW_PARTS:
+            self.assertNotRegex(self.part(name), r"(?i)\b(covered|protected|safe|percent|share of)\b", name)
+
+    def test_a_part_of_the_count_line_whose_number_is_nought_is_left_out(self):
+        line = self.part("coverageLine")
+        for start in ("if(n.never) say.push(", "if(n.stopped) say.push(", "if(n.away) say.push("):
+            self.assertIn(start, line)
+
+    def test_one_device_is_not_counted_as_several(self):
+        line = self.part("coverageLine")
+        self.assertIn("one = k => n[k] === 1", line)
+        self.assertIn("return n.all === 1 ? 'Your 1 device has asked QuietNet something in the last day.'", self.part("askedLine"))
+        self.assertIn("${one('away') ? 'is' : 'are'} not on your network now.", line)
+
+    def test_a_house_where_no_device_asks_is_told_there_is_no_record_not_that_none_asked(self):
+        # History can be forgotten, and names on the home network are answered without a record.
+        asked = self.part("askedLine")
+        self.assertIn(": `QuietNet has no record of any of your ${num(n.all)} devices asking anything in the last day.`;", asked)
+        self.assertNotIn("None of your", self.page)
+
+    def test_a_house_of_one_device_that_has_not_asked_is_told_there_is_no_record_too(self):
+        self.assertIn("if(!n.using) return n.all === 1 ? 'QuietNet has no record of your 1 device asking anything in the last day.'",
+                      self.part("askedLine"))
+
+    # ----- a house whose router passes every lookup on
+
+    def test_lookups_seem_to_come_through_the_router_when_it_has_some_today_and_no_device_has(self):
+        self.assertIn("function throughRouter(n){ return !n.using && S.devices.some(d => d.kind === 'hub' && Number(d.n) > 0); }",
+                      self.page)
+
+    def test_such_a_house_is_told_so_in_place_of_being_told_that_no_device_has_asked(self):
+        line = self.part("throughRouterLine")
+        self.assertIn("return `Lookups reached QuietNet from your router in the last day and ${n.all === 1 ? "
+                      "'not from your 1 device itself'", line)
+        self.assertIn(": 'from none of your ' + num(n.all) + ' devices themselves'}: if your router passes lookups on, "
+                      "QuietNet cannot tell which device asked.`;", line)
+
+    def test_that_sentence_does_not_say_the_router_is_passing_lookups_on(self):
+        # A router makes lookups of its own as well: where the day's lookups came from is all that is known.
+        self.assertNotRegex(self.part("throughRouterLine"), r"(?i)your router (is passing|passes every|sends on)")
+
+    def test_a_house_with_only_this_computer_and_the_router_gets_no_count_line(self):
+        self.assertIn("if(!n.all) return '';", self.part("coverageLine"))
+
+    def test_every_number_in_the_count_line_is_written_with_num(self):
+        for name in ("coverageLine", "askedLine", "throughRouterLine"):
+            for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
+                self.assertRegex(raw, r"^(?:num\(n\.\w+\)|one\('\w+'\) \? '\w+' : '\w+'|n\.using === 1 \? 'has' : 'have'"
+                                      r"|n\.all === 1 \? 'not from your 1 device itself'\s+: 'from none of your ' \+ num\(n\.all\) "
+                                      r"\+ ' devices themselves'|say\.join\(' '\))$", (name, raw))
+            self.assertNotRegex(self.part(name), r"\+ n\.\w+ \+", name)
+
+    def test_the_count_line_is_plain_words_styled_by_names_every_look_sets(self):
+        self.assertIn('return `<p class="meta coverage-line">${say.join(\' \')}</p>`;', self.part("coverageLine"))
+        self.assertIn(".coverage-line{margin:0 0 var(--gap)}", self.css)
+        for look in (':root, [data-theme="calm"]{', '[data-theme="household"]{', '[data-theme="control"]{'):
+            rules = self.css[self.css.index(look):]
+            self.assertIn("--gap:", rules[:rules.index("}")], look)
+
+    # ----- what a card says
+
+    def test_a_card_on_the_network_with_no_lookups_on_record_says_so(self):
+        # "No record", never "not using": the history may have been forgotten, or the device may
+        # ask only for names on the home network, which are answered and not recorded.
+        self.assertIn(": 'On your network, no lookups on record';", self.part("coverageWords"))
+
+    def test_a_card_that_has_not_asked_for_a_day_says_when_it_last_did(self):
+        self.assertIn("return silentWord(d) === 'stopped' ? 'On your network, last asked QuietNet ' + esc(longAgo(d.last))",
+                      self.part("coverageWords"))
+
+    def test_a_stopped_card_with_no_time_of_its_last_lookup_is_worded_as_having_none_on_record(self):
+        # Nothing to say "3 days ago" with: a time worked out from nought would read as 20,000 days.
+        self.assertIn("function silentWord(d){ return coverageOf(d) === 'stopped' && Number(d.last) > 0 ? 'stopped' : 'never'; }",
+                      self.page)
+
+    def test_a_card_that_is_not_here_says_when_it_was_last_seen(self):
+        # A sleeping phone reads as away, so a bare "not here" would be wrong.
+        words = self.part("coverageWords")
+        self.assertIn("const seen = lastSeenWords(d); return 'Not on your network now' + (seen ? ' · ' + seen : '');", words)
+        self.assertIn("return Number(d.seen) > 0 ? 'last seen ' + esc(longAgo(d.seen)) : '';", self.part("lastSeenWords"))
+
+    def test_this_computer_and_the_router_are_never_worded_as_silent(self):
+        words = self.part("coverageWords")
+        self.assertIn("if(notCounted(d) && !d.last) return d.kind === 'hub' ? 'Your router: not counted as a device' "
+                      ": 'This computer: not counted as a device';", words)
+        self.assertLess(words.index("if(notUsingQuietNet(d)){"), words.index("if(notCounted(d)"))
+
+    def test_a_card_that_is_asking_quietnet_still_shows_its_figures(self):
+        self.assertIn(": `${num(d.n)} requests today · <b>${num(d.nb)} blocked</b> · active ${esc(ago(d.last))}`;",
+                      self.part("tileFigs"))
+
+    def test_the_words_in_place_of_figures_are_muted_as_before(self):
+        self.assertIn('return words ? `<span class="muted">${words}</span>`', self.part("tileFigs"))
+
+    def test_the_bypass_label_does_not_look_at_the_word(self):
+        # "Using" must never read as "covered": the label is shown exactly as it was.
+        self.assertIn("function v6Bypass(d){ return !!(d.v6_bypass && d.last); }", self.page)
+        self.assertIn("${v6Bypass(d) ? '<span class=\"badge warn\">Can bypass over IPv6</span>' : ''}", self.part("tile"))
+
+    # ----- the notice on a device's own page
+
+    def test_the_notice_for_a_device_with_no_lookups_on_record_says_it_is_on_the_network(self):
+        notice = self.part("coverageNotice")
+        self.assertIn("const here = `This device is on your network${seen ? ' (seen ' + seen + ')' : ''}`;", notice)
+        self.assertIn("<b>${here} but QuietNet has no record of it asking anything.</b>${noRecordReasons()}${setUp}</div>`;", notice)
+
+    def test_the_notice_for_a_device_that_has_not_asked_for_a_day_says_since_when(self):
+        self.assertIn("<b>${here} and has not asked QuietNet anything ${esc(sinceWords(d.last))}.</b>${idleReasons()}${setUp}</div>`;",
+                      self.part("coverageNotice"))
+
+    def test_a_device_that_has_not_asked_for_a_day_is_told_about_not_warned_about(self):
+        # Nothing is known to be wrong with it: it may have had nothing to look up.
+        self.assertIn("if(coverageOf(d) && silentWord(d) === 'stopped') return `<div class=\"notice info\">",
+                      self.part("coverageNotice"))
+
+    def test_a_device_with_no_lookups_on_record_keeps_the_warning(self):
+        self.assertIn("if(coverageOf(d)) return `<div class=\"notice warn\"><b>${here} but QuietNet has no record",
+                      self.part("coverageNotice"))
+
+    def test_the_notice_for_a_stopped_device_with_no_time_is_the_one_for_no_record(self):
+        notice = self.part("coverageNotice")
+        self.assertLess(notice.index("silentWord(d) === 'stopped'"), notice.index("if(coverageOf(d)) return"))
+
+    def test_the_notice_for_an_idle_device_gives_the_harmless_reason_first(self):
+        why = self.part("idleReasons")
+        harmless = ("It may simply have had nothing to look up: a smart plug, a printer or a television in standby "
+                    "can go days.")
+        self.assertIn(harmless, why)
+        self.assertLess(why.index(harmless), why.index("its own DNS server"))
+
+    def test_the_notice_says_what_may_be_carrying_the_devices_lookups_elsewhere(self):
+        for name in ("idleReasons", "noRecordReasons"):
+            self.assertIn("it may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.",
+                          self.part(name), name)
+
+    def test_the_notice_says_quietnet_cannot_see_the_device_only_if_it_is_going_round_it(self):
+        self.assertIn("If it is using one of those, QuietNet can't see or block what it does.", self.part("idleReasons"))
+        self.assertIn("If one of those is so, QuietNet can't see or block what it does.", self.part("noRecordReasons"))
+        self.assertNotIn("QuietNet can't see or block anything it does.", self.page)
+
+    def test_the_notice_for_no_record_says_the_record_may_be_gone_or_never_made(self):
+        self.assertIn("return 'If its history was forgotten, or it only asks for names on your home network, this changes "
+                      "when it next asks for anything else.';", self.part("recordMayBeGone"))
+        self.assertTrue(self.part("noRecordReasons").rstrip().endswith("${recordMayBeGone()}`;\n}"))
+
+    def test_the_notice_for_no_record_says_the_device_may_not_be_set_up_yet(self):
+        self.assertIn("It may not be set up to use QuietNet yet, or it may have", self.part("noRecordReasons"))
+
+    def test_the_reasons_a_notice_gives_are_fixed_words_with_no_value_in_them(self):
+        # The one thing put into them is the page's own fixed sentence about a record that is gone.
+        for name in ("idleReasons", "noRecordReasons", "recordMayBeGone"):
+            self.assertNotIn("${", self.part(name).replace("${recordMayBeGone()}", ""), name)
+
+    def test_the_notice_for_a_device_that_is_not_here_says_when_it_was_seen_and_when_it_asked(self):
+        notice = self.part("coverageNotice")
+        self.assertIn("<b>This device is not on your network now</b>${seen ? ' (last seen ' + seen + ')' : ''}.", notice)
+        self.assertIn("${d.last ? 'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.' : "
+                      "'QuietNet has no record of it asking anything. ' + recordMayBeGone()}", notice)
+        self.assertIn("A phone or laptop that is asleep can read as not here until it wakes.", notice)
+
+    def test_no_notice_from_a_pi_that_sends_its_word_says_nothing_can_be_seen_or_blocked(self):
+        # "No record" is all that is known of a device with nothing in the history, at home or
+        # away: its history may have been forgotten. Only the notice kept for an older Pi, which
+        # sends no word, still reads as it always did.
+        notice = self.part("coverageNotice")
+        self.assertEqual(notice.count("nothing can be seen or blocked"), 1)
+        self.assertIn("<b>This device isn't using QuietNet yet</b>, so nothing can be seen or blocked for it.", notice)
+        self.assertLess(notice.index("if(coverageOf(d)) return"), notice.index("nothing can be seen or blocked"))
+
+    def test_a_device_that_is_not_here_is_told_about_not_warned_about(self):
+        self.assertIn('if(notHereNow(d)) return `<div class="notice info">', self.part("coverageNotice"))
+
+    def test_the_notices_keep_the_way_to_set_up_a_device(self):
+        notice = self.part("coverageNotice")
+        self.assertIn("const setUp = ' <button class=\"btn link\" data-act=\"tab\" data-tab=\"setup\">Show me how to set it up</button>';",
+                      notice)
+        self.assertEqual(notice.count("${setUp}"), 3)
+        self.assertIn("${d.last ? '' : setUp}</div>`;", notice)
+
+    def test_a_device_that_is_asking_quietnet_gets_no_notice(self):
+        notice = self.part("coverageNotice")
+        self.assertLess(notice.index("if(notHereNow(d)) return"), notice.index("if(!notUsingQuietNet(d)) return '';"))
+
+    def test_every_time_a_notice_shows_is_escaped(self):
+        notice = self.part("coverageNotice")
+        self.assertIn("const seen = Number(d.seen) > 0 ? esc(longAgo(d.seen)) : '';", notice)
+        for raw in re.findall(r"\$\{([^}]*)\}", notice):
+            self.assertRegex(raw, r"^(?:esc\(|seen \? ' \((?:last )?seen ' \+ seen \+ '\)' : ''|here|idleReasons\(\)|noRecordReasons\(\)"
+                                  r"|setUp|d\.last \? '' : setUp"
+                                  r"|d\.last \? 'It last asked QuietNet something ' \+ esc\(longAgo\(d\.last\)\))", raw)
+
+    # ----- times in words
+
+    def test_one_day_is_not_called_days(self):
+        ago = self.part("longAgo")
+        self.assertIn("return days >= 1 ? num(days) + (days === 1 ? ' day ago' : ' days ago') : agoWords(s);", ago)
+
+    def test_a_time_ahead_of_this_browsers_clock_is_not_shown_as_a_minus(self):
+        self.assertIn("const s = Math.max(0, Date.now() / 1000 - Number(ts))", self.part("longAgo"))
+
+    def test_a_device_that_stopped_this_week_is_told_the_day(self):
+        since = self.part("sinceWords")
+        self.assertIn("if(days >= 1 && days <= 5) return 'since ' + WEEKDAYS[new Date(at * 1000).getDay()];", since)
+        self.assertIn("return days > 5 ? 'for ' + num(days) + ' days' : 'for the last day';", since)
+        self.assertIn("const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];", self.page)
+
+    # ----- the page's own rules
+
+    def test_the_new_parts_ask_the_pi_nothing(self):
+        for name in self.NEW_PARTS:
+            self.assertNotIn("api(", self.part(name), name)
+            self.assertNotIn("refresh(", self.part(name), name)
+
+    def test_the_new_parts_carry_no_inline_styles_fixed_colours_or_emoji(self):
+        for name in self.NEW_PARTS:
+            text = self.part(name)
+            self.assertNotIn("style=", text, name)
+            self.assertNotRegex(text, r"#[0-9a-fA-F]{3,8}\b", name)
+            self.assertNotRegex(text, "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", name)
+
+    def test_the_new_parts_say_hardware_address_and_never_the_short_word(self):
+        for name in self.NEW_PARTS:
+            self.assertNotRegex(self.part(name), r"\bMAC\b", name)
+
+
 class DashboardNameYourDevices(unittest.TestCase):
     """ "Name your devices": the list of devices nobody has named, with a box on every row. These
     checks read the page's text: nothing is run in a browser, so what happens to the caret, the
@@ -2058,9 +2416,10 @@ class DashboardNameYourDevices(unittest.TestCase):
         self.assertIn("${suggestionLines(d, true)}${sameAsLine(d)}", self.part("namingFacts"))
 
     def test_a_row_says_whether_and_when_the_device_last_used_quietnet(self):
+        # The words its card has where its figures would go, else its figures for the day.
         used = self.part("usedWords")
-        self.assertIn("return usesQuietNet(d) ? num(d.n) + ' request' + (Number(d.n) === 1 ? '' : 's') + ' today · active ' + esc(ago(d.last))", used)
-        self.assertIn(": 'Not using QuietNet yet';", used)
+        self.assertIn("return coverageWords(d) || num(d.n) + ' request' + (Number(d.n) === 1 ? '' : 's') + ' today · active ' + esc(ago(d.last));",
+                      used)
         self.assertIn("${usedWords(d)}", self.part("namingFacts"))
 
     def test_a_row_says_when_the_device_was_first_seen(self):
@@ -2152,7 +2511,7 @@ class DashboardNameYourDevices(unittest.TestCase):
 
     def test_a_device_is_named_to_screen_readers_by_its_name_and_its_address(self):
         # Dozens of rows may be "Unnamed device": the address, or failing that the hardware address, tells them apart.
-        self.assertIn("function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'not on your network now') + ')'; }",
+        self.assertIn("function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'no address of its own now') + ')'; }",
                       self.page)
 
     def test_those_names_are_set_as_attributes_and_never_written_into_html(self):

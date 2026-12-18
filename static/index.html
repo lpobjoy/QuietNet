@@ -225,13 +225,16 @@ label.check input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--a
 .chip:hover{border-color:var(--field-line)}
 .chip.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
 .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
-/* Find a device: the search box and three filters above the device list. They are drawn once and
+/* Find a device: the search box and four filters above the device list. They are drawn once and
    kept (see drawHome in the script), so nothing here may depend on being drawn again. */
 .finder .controls{margin:0}
 .finder label{font-weight:600}
 .finder input[type=search]{flex:1 1 220px}
 .chip-n{font-variant-numeric:tabular-nums;font-weight:600;margin-left:2px}
 .finder-count{min-height:44px;margin:0 0 4px}
+/* The line above the cards that counts which devices are asking QuietNet. It is part of the list,
+   which is drawn again at each refresh, and is plain words that wrap on a phone. */
+.coverage-line{margin:0 0 var(--gap)}
 /* What was typed, shown back when nothing matches. It may be one long run with no space in it (a
    whole IPv6 address); without this it would push the page wider than a phone's screen. */
 .looked-for{overflow-wrap:anywhere}
@@ -715,7 +718,7 @@ details li{margin:4px 0}
      right one and puts it on the page. softRender() does the same on the 4-second timer, but leaves
      the page alone while someone is typing or has a list open.
    - The home page is the exception: viewHome() is a frame that never changes, holding the search
-     box and the three filters, and drawHome() fills the parts around them. So the box is put on
+     box and the four filters, and drawHome() fills the parts around them. So the box is put on
      the page once and is never drawn again while someone types in it (see "Find a device").
    - "Name your devices" (S.naming) goes further the same way: viewNaming() is a frame, and each
      row in it is put on the page once and kept, so that a name typed into any row lasts through
@@ -846,6 +849,22 @@ function ago(ts){
   if(s < 86400) return Math.round(s/3600) + ' hr ago';
   return Math.round(s/86400) + ' days ago';
 }
+// How long ago a time was (seconds since 1970), in whole words that fit a sentence: "less than a
+// minute ago", "14 minutes ago", "2 hours ago", "1 day ago", "9 days ago". Plain text: the caller
+// escapes it. Used where a card or a notice says when a device was last seen or last asked.
+function longAgo(ts){
+  const s = Math.max(0, Date.now() / 1000 - Number(ts)), days = Math.floor(s / 86400);
+  return days >= 1 ? num(days) + (days === 1 ? ' day ago' : ' days ago') : agoWords(s);
+}
+// Since when, for a sentence about a device that has not asked for a day or more: "since Tuesday" for a last
+// lookup one to five days back (the day is named in English, like the rest of the page), "for 9
+// days" for one longer ago, and "for the last day" for anything nearer. Plain text.
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function sinceWords(ts){
+  const at = Number(ts), days = Math.floor((Date.now() / 1000 - at) / 86400);
+  if(days >= 1 && days <= 5) return 'since ' + WEEKDAYS[new Date(at * 1000).getDay()];
+  return days > 5 ? 'for ' + num(days) + ' days' : 'for the last day';
+}
 function groupName(id){ return (S.groups.find(g => g.id === id) || {}).name || 'Group'; }
 function deviceName(d){
   return d.name || (d.this_computer ? 'This computer' : (d.hint || (d.kind === 'hub' ? 'Your router' : 'Unnamed device')));
@@ -856,8 +875,15 @@ function deviceName(d){
 function pickerLabel(d){
   const name = deviceName(d);
   if(S.devices.filter(x => deviceName(x) === name).length < 2) return name;
-  return name + ' (' + (d.ip || macsOf(d)[0] || 'not on your network now') + ')';
+  return name + ' (' + (d.ip || macsOf(d)[0] || 'no address of its own now') + ')';
 }
+// What stands where a card's address would be when the device has none of its own left: its
+// number has gone to another device, and its name, rules and history are kept under the number
+// QuietNet knows it by. It says that and no more. It must not say "Not on your network now":
+// those are the words for a device the Pi calls away (coverageWords), and a device with no
+// address of its own can still be asking QuietNet from an address QuietNet has not yet matched
+// to it, so that its card would say it is not here above the day's figures. Plain text.
+function noAddressWords(){ return 'No address of its own now'; }
 function byName(list){
   return [...list].sort((a, b) => deviceName(a).localeCompare(deviceName(b)) || String(a.ip || '').localeCompare(String(b.ip || '')));
 }
@@ -886,7 +912,7 @@ function inSteadyOrder(list){
 // A device's hardware addresses: d.macs from a Pi that lists by device, else the one in d.mac.
 function macsOf(d){ return Array.isArray(d.macs) && d.macs.length ? d.macs : (d.mac ? [d.mac] : []); }
 // What a card says under the name, already escaped: the address the device is listed under (or
-// that it is not on the network now), how many more it has now ("and 3 IPv6 addresses": the list
+// that it has none of its own now: noAddressWords), how many more it has now ("and 3 IPv6 addresses": the list
 // is on its page), any name the network gave it beside its own, its hardware address or addresses,
 // and who made it (d.maker, when the makers' register has been downloaded and knows the address).
 function addressWords(d, withHint){
@@ -895,7 +921,7 @@ function addressWords(d, withHint){
   const v6 = now.filter(a => isV6(a.address)).length, v4 = now.length - v6, more = [];
   if(v4) more.push(num(v4) + ' more IPv4 address' + (v4 === 1 ? '' : 'es'));
   if(v6) more.push(num(v6) + (ip && !isV6(ip) ? '' : ' more') + ' IPv6 address' + (v6 === 1 ? '' : 'es'));
-  return (ip ? esc(ip) : 'Not on your network now')
+  return (ip ? esc(ip) : esc(noAddressWords()))
     + (more.length === 2 ? ', ' + more[0] + ' and ' + more[1] : more.length ? ' and ' + more[0] : '')
     + (withHint ? ' · ' + esc(d.hint) : '')
     + (macsOf(d).length ? ' · ' + macsOf(d).map(esc).join(', ') : '')
@@ -1116,36 +1142,220 @@ function controls(scope, what){
     <p class="part foot meta">Blocks, schedules and the kill switch take a couple of minutes to bite.</p></section>`;
 }
 
-/* ---------- Find a device: the search box and three filters above the device list ----------
+/* ---------- Find a device: the search box and four filters above the device list ----------
    Everything here works on S.devices, the list the page already holds: nothing is asked of the Pi
    as someone types. What was typed (S.homeSearch) and which filters are on (S.homeOnly) live in S
    alone, so they last through a refresh and a visit to a device's page, and are gone when the page
    is loaded again. An older Pi, reached through a newer relay's page, may leave any field out, so
    every field is read as one that may be missing. */
 
-// Has a lookup from this device reached QuietNet? d.last is when its last one did; 0 or missing
-// means none has. A card's "Not using QuietNet yet", the device page's notice and the filter all
-// ask this one question, so the three can never disagree.
-function usesQuietNet(d){ return !!d.last; }
+/* ---------- Which devices are asking QuietNet ----------
+   The Pi sends one word with each card (d.coverage) and when the device was last confirmed on the
+   network (d.seen):
+     'using'        it has asked QuietNet something in the last day;
+     'stopped'      it is on the network, has asked before, but not in the last day (the Pi's word;
+                    the page never says "stopped": see below);
+     'never'        it is on the network and nothing in the history QuietNet keeps is from it;
+     'away'         it has not asked in the last day and is not on the network now;
+     'not_counted'  this computer or the router, which are not household devices.
+   The Pi decides "on the network" over several minutes, so a card does not change its words from
+   one refresh to the next. The word says only that lookups from the device reach QuietNet, never
+   that all of them do: a device that is 'using' can still send other lookups elsewhere, which is
+   what the "Can bypass over IPv6" label is for, and that label does not look at any of this.
+   An older Pi sends no word, and so does a newer one whose data has not been brought up to date:
+   everything here then says and counts exactly what it did before there were words (a card with
+   no lookup says "Not using QuietNet yet", and there is no count line and no "Not here now").
+
+   The words say what is known and no more. A device on the network that has not asked for a day
+   may be going round QuietNet (its own DNS server, the router's IPv6 DNS server, a VPN), or may
+   simply have had nothing to look up: a printer, a smart plug or a television in standby reads
+   that way every day. And "nothing on record" is not "never asked": the history can be forgotten,
+   lasts 30 days, and leaves out names on the home network, which QuietNet answers without
+   recording. So no card, line or notice says a device has "stopped using" QuietNet or is "not
+   using" it on the strength of these words; they say when it last asked, or that there is no
+   record, and the device's page gives the harmless reason beside the others. */
+
+// The Pi's word for a card, or '' when it sent none, or one this page does not know.
+const COVERAGE_WORDS = ['using', 'stopped', 'never', 'away', 'not_counted'];
+function coverageOf(d){ return COVERAGE_WORDS.indexOf(d.coverage) >= 0 ? d.coverage : ''; }
+// Did the Pi send a word with every card? Only then can the page count the house.
+function coverageKnown(){ return S.devices.length > 0 && S.devices.every(d => !!coverageOf(d)); }
+// Is this device on the network and not asking QuietNet: it has not asked for a day or more, or
+// nothing kept is from it? This is the "Not using QuietNet" filter (the list worth a look; each
+// card on it says exactly what is known), and a card's words, the device page's notice, the
+// naming list's row and the count line all ask this one question, so they can never disagree.
+// With no word from the Pi it is what it was before: no lookup from the device has reached
+// QuietNet (d.last is when its last one did; 0 or missing means none has).
+function notUsingQuietNet(d){
+  const word = coverageOf(d);
+  return word ? word === 'never' || word === 'stopped' : !d.last;
+}
+// Is this device not on the network now? The "Not here now" filter, and again the one question
+// for a card's words, the notice and the count line. Never true without a word from the Pi.
+function notHereNow(d){ return coverageOf(d) === 'away'; }
+// Is this card left out of every count: this computer or the router?
+function notCounted(d){ return coverageOf(d) === 'not_counted'; }
+// When a device was last confirmed on the network, already escaped: "last seen 3 hours ago". ''
+// where the Pi does not say. A sleeping phone reads as not here, so the time is always given.
+function lastSeenWords(d){ return Number(d.seen) > 0 ? 'last seen ' + esc(longAgo(d.seen)) : ''; }
+// Which of the two kinds of silent a device on the network is, for its words and for the count:
+// 'stopped' when it has asked before and the Pi says when (d.last), else 'never'. A 'stopped'
+// that comes with no time is worded as 'never': there is nothing to say "3 days ago" with, and
+// a time worked out from nought would read as tens of thousands of days.
+function silentWord(d){ return coverageOf(d) === 'stopped' && Number(d.last) > 0 ? 'stopped' : 'never'; }
+// What a card says in place of the day's figures, already escaped, or '' for a card that shows
+// its figures: a device that is asking QuietNet (or, from an older Pi, one that ever has).
+//  - not on the network: "Not on your network now · last seen 3 hours ago";
+//  - on the network and silent: "On your network, no lookups on record", or "On your network,
+//    last asked QuietNet 3 days ago" when it has asked before (d.last is its last lookup). What is
+//    known and no more: not "stopped using" or "not using", which the page cannot know. From an
+//    older Pi, "Not using QuietNet yet" as before;
+//  - this computer or the router with no lookups: that it is not counted, never that it is silent.
+function coverageWords(d){
+  if(notHereNow(d)){ const seen = lastSeenWords(d); return 'Not on your network now' + (seen ? ' · ' + seen : ''); }
+  if(notUsingQuietNet(d)){
+    if(!coverageOf(d)) return 'Not using QuietNet yet';
+    return silentWord(d) === 'stopped' ? 'On your network, last asked QuietNet ' + esc(longAgo(d.last))
+      : 'On your network, no lookups on record';
+  }
+  if(notCounted(d) && !d.last) return d.kind === 'hub' ? 'Your router: not counted as a device' : 'This computer: not counted as a device';
+  return '';
+}
+// How many devices there are of each kind, leaving out this computer and the router: `all`,
+// those `using` QuietNet, those on the network with nothing on record (`never`) or that last
+// asked more than a day ago (`stopped`), and those `away`. Counted with the filters' own tests
+// and the cards' own choice of words (silentWord), so the line, the buttons and the cards always
+// agree: `never` and `stopped` together are the number on "Not using QuietNet", `away` the one on
+// "Not here now".
+function coverageCounts(list){
+  const n = {all:0, using:0, never:0, stopped:0, away:0};
+  list.forEach(d => {
+    if(notCounted(d)) return;
+    n.all++;
+    if(notHereNow(d)) n.away++;
+    else if(notUsingQuietNet(d)) n[silentWord(d)]++;
+    else n.using++;
+  });
+  return n;
+}
+// The sentence that opens the count line, from coverageCounts' numbers: how many of the house's
+// devices have asked QuietNet something in the last day. When none has, it says that QuietNet
+// has no record of any asking, not that none asked: the history can be forgotten, and names on
+// the home network are answered without being recorded. Every number is written with num().
+function askedLine(n){
+  if(!n.using) return n.all === 1 ? 'QuietNet has no record of your 1 device asking anything in the last day.'
+    : `QuietNet has no record of any of your ${num(n.all)} devices asking anything in the last day.`;
+  return n.all === 1 ? 'Your 1 device has asked QuietNet something in the last day.'
+    : `${num(n.using)} of your ${num(n.all)} devices ${n.using === 1 ? 'has' : 'have'} asked QuietNet something in the last day.`;
+}
+// Do the house's lookups seem to be arriving through the router? True when no household device
+// has a lookup on record for the last day and the router's own card has (d.n, the day's count). In
+// a house whose router hands itself out as the DNS server and passes every lookup on, QuietNet
+// sees them all as the router's and cannot tell the devices apart: saying "no record of any of
+// your devices asking" there would be true and beside the point.
+function throughRouter(n){ return !n.using && S.devices.some(d => d.kind === 'hub' && Number(d.n) > 0); }
+// The sentence that opens the count line in such a house, in place of askedLine's. It says what
+// is known (where the day's lookups came from) and what that may mean, and no more: a router
+// also makes lookups of its own, so this alone does not prove it passes the devices' on.
+function throughRouterLine(n){
+  return `Lookups reached QuietNet from your router in the last day and ${n.all === 1 ? 'not from your 1 device itself'
+    : 'from none of your ' + num(n.all) + ' devices themselves'}: if your router passes lookups on, QuietNet cannot tell which device asked.`;
+}
+// The line above the cards that counts the house, or '' while the Pi sends no words: "49 of your
+// 66 devices have asked QuietNet something in the last day. 12 are on your network and QuietNet
+// has no record of them asking anything. 3 are on your network and have not asked QuietNet
+// anything for a day or more. 2 are not on your network now." A part whose number is nought is
+// left out. It is worded as devices that ask QuietNet, never as a share of what they do: QuietNet
+// cannot know what a device sends elsewhere. "No record" and not "never": history is kept for 30
+// days and can be forgotten. And "have not asked for a day or more", not "have stopped": a
+// printer or a smart plug with nothing to look up reads that way.
+function coverageLine(){
+  if(!coverageKnown()) return '';
+  const n = coverageCounts(S.devices), one = k => n[k] === 1;
+  if(!n.all) return '';
+  const say = [throughRouter(n) ? throughRouterLine(n) : askedLine(n)];
+  if(n.never) say.push(`${num(n.never)} ${one('never') ? 'is' : 'are'} on your network and QuietNet has no record of ${one('never') ? 'it' : 'them'} asking anything.`);
+  if(n.stopped) say.push(`${num(n.stopped)} ${one('stopped') ? 'is' : 'are'} on your network and ${one('stopped') ? 'has' : 'have'} not asked QuietNet anything for a day or more.`);
+  if(n.away) say.push(`${num(n.away)} ${one('away') ? 'is' : 'are'} not on your network now.`);
+  return `<p class="meta coverage-line">${say.join(' ')}</p>`;
+}
+// What may lie behind a device that is on the network, has asked before and has not asked for a
+// day or more, for its page: the harmless reason first, since it is the commonest (the device
+// changed nothing and its next lookup is seen and judged as before), then the three ways round
+// QuietNet, and what follows only if one of those is in use. Fixed words, no values.
+function idleReasons(){
+  return ` It may simply have had nothing to look up: a smart plug, a printer or a television in standby can go days.
+    Or it may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.
+    If it is using one of those, QuietNet can't see or block what it does.`;
+}
+// Why "no record" is not "never asked": the record may be gone, or may never have been made. The
+// one sentence that every notice for a device with nothing on record carries, whether the
+// device is on the network or not. Fixed words, no values.
+function recordMayBeGone(){
+  return 'If its history was forgotten, or it only asks for names on your home network, this changes when it next asks for anything else.';
+}
+// The same for a device on the network with no lookup on record: it may never have been set up,
+// or be going round QuietNet; and "no record" can also mean only that the record is gone or was
+// never made, which the last sentence says (recordMayBeGone). Fixed words, no values.
+function noRecordReasons(){
+  return ` It may not be set up to use QuietNet yet, or it may have its own DNS server built in, be using your router's IPv6 DNS server, or be using a VPN.
+    If one of those is so, QuietNet can't see or block what it does.
+    ${recordMayBeGone()}`;
+}
+// The notice on a device's own page when it is not asking QuietNet, or '' when it is. It says
+// which kind of silent the device is, when it was last seen and when it last asked, and keeps
+// the way to "Set up a device". From an older Pi it is the notice the page always had. A device
+// that has asked before is told about, not warned about: nothing is known to be wrong with it.
+// One with nothing on record keeps the warning: as far as QuietNet can tell nothing it does has
+// ever reached that device, and that is the state the set-up page exists to put right. A device
+// that is not here and has nothing on record is told the same and no more: "no record" is all
+// that is known, so its notice does not go on to say that nothing can be seen or blocked for it
+// (a phone asleep after its history was forgotten is seen and judged at its next lookup).
+function coverageNotice(d){
+  const setUp = ' <button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button>';
+  const seen = Number(d.seen) > 0 ? esc(longAgo(d.seen)) : '';
+  if(notHereNow(d)) return `<div class="notice info"><b>This device is not on your network now</b>${seen ? ' (last seen ' + seen + ')' : ''}.
+    ${d.last ? 'It last asked QuietNet something ' + esc(longAgo(d.last)) + '.' : 'QuietNet has no record of it asking anything. ' + recordMayBeGone()}
+    A phone or laptop that is asleep can read as not here until it wakes.${d.last ? '' : setUp}</div>`;
+  if(!notUsingQuietNet(d)) return '';
+  const here = `This device is on your network${seen ? ' (seen ' + seen + ')' : ''}`;
+  if(coverageOf(d) && silentWord(d) === 'stopped') return `<div class="notice info"><b>${here} and has not asked QuietNet anything ${esc(sinceWords(d.last))}.</b>${idleReasons()}${setUp}</div>`;
+  if(coverageOf(d)) return `<div class="notice warn"><b>${here} but QuietNet has no record of it asking anything.</b>${noRecordReasons()}${setUp}</div>`;
+  return `<div class="notice warn"><b>This device isn't using QuietNet yet</b>, so nothing can be seen or blocked for it.${setUp}</div>`;
+}
 // Could this device be put in a group, and has it not been? This computer and the router are left
 // out: this computer is never held to a household rule, and a group's rules on the router would
 // fall on every device whose lookups the router passes on. Neither is a device to file under "Kids".
 function inNoGroup(d){ return !d.group && !d.this_computer && d.kind !== 'hub'; }
-// The three filters: the name each is kept under in S.homeOnly, the words on its button, and the
+// The four filters: the name each is kept under in S.homeOnly, the words on its button, and the
 // test a card passes to be shown while it is on.
 //  - "No name": nobody has named it and no name was found for it (hasAName). This computer and the
 //    router are never among these: each is always shown under a name.
-//  - "Not using QuietNet": every card that says "Not using QuietNet yet" (usesQuietNet), this
-//    computer's and the router's too when theirs say so. The number on the button is then the
-//    number of cards that carry those words, whether or not the device is on the network now.
+//  - "Not using QuietNet": the devices that are on the network and are not asking QuietNet
+//    (notUsingQuietNet): the cards that say "On your network, no lookups on record" or "On your
+//    network, last asked QuietNet ...". The button keeps its short name, as the list worth a
+//    look; the cards on it say exactly what is known, which for an idle smart plug is only that
+//    it has not asked. This computer and the router are left out, and so is a device that is
+//    not here. From an older Pi, which says nothing of who is here, it is every card that says
+//    "Not using QuietNet yet", as it always was.
+//  - "Not here now": the devices that are not on the network now (notHereNow), which have a filter
+//    of their own because "not using" would be the wrong word for a phone that has gone out. A
+//    fourth entry of true marks a filter that needs the Pi's words: its button is hidden while the
+//    Pi sends none (filterOffered, drawTiles), since it could then show nothing.
 //  - "In no group": see inNoGroup.
 // The number on each button counts the whole list, whatever is typed and whichever others are on.
 const HOME_FILTERS = [
   ['noname', 'No name', d => !hasAName(d)],
-  ['notusing', 'Not using QuietNet', d => !usesQuietNet(d)],
+  ['notusing', 'Not using QuietNet', d => notUsingQuietNet(d)],
+  ['away', 'Not here now', d => notHereNow(d), true],
   ['nogroup', 'In no group', d => inNoGroup(d)]];
 // Does this card pass every filter that is on? With none on, every card does.
-function passesFilters(d){ return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || f[2](d)); }
+function passesFilters(d){ return HOME_FILTERS.every(f => !S.homeOnly.has(f[0]) || !filterOffered(f) || f[2](d)); }
+// Is this filter's button on the page? All are but one that needs the Pi's words ("Not here now")
+// while the Pi sends none. A filter whose button is hidden filters nothing, even if it was left
+// on: it would hide every card and leave no button to switch it off with. It is not switched off
+// here, because only its own button and "Show all devices" ever change a filter.
+function filterOffered(f){ return !f[3] || coverageKnown(); }
 // A hardware address as its digits alone, in small letters: "A4-83-E7-00-11-22" and
 // "a4:83:e7:00:11:22" both give "a483e7001122".
 function hardwareDigits(mac){ return String(mac || '').toLowerCase().replace(/[^0-9a-f]/g, ''); }
@@ -1239,12 +1449,18 @@ function nothingMatches(){
 /* ---------- Devices (home) ----------
    The page is drawn in parts so that the search box survives the 4-second refresh. viewHome() is
    the frame: it reads nothing from S, so its text never changes and render() puts it on the page
-   once and then leaves it alone. In it are the search box, the three filter buttons and the count,
+   once and then leaves it alone. In it are the search box, the four filter buttons and the count,
    which are never drawn again while the home page is open: only their marks and numbers are set
    (drawTiles). Around them are three parts that drawHome() fills and replaces whenever their text
    changes, on every refresh as before: the notices, switches and heading above (homeTop), the list
    of cards (homeTiles) and the makers' card below (homeFoot). Typing and the filters redraw the
-   list and the count alone. */
+   list and the count alone.
+
+   The line that counts which devices are asking QuietNet (coverageLine) opens the list part
+   (homeTiles), not the top part and never the frame. It is worked out from the same cards as the
+   list, so it changes only when some card's words change, which is when the list part is replaced
+   anyway: it costs no extra redraw. In the top part it would have had that part's switches and
+   buttons replaced, and the keyboard taken off them, each time a device came or went. */
 function viewHome(){
   const chip = f => `<button class="chip" data-act="homeonly" data-f="${esc(f[0])}" aria-pressed="false">${esc(f[1])} <span class="chip-n"></span></button>`;
   return `<div id="homeTop"></div>
@@ -1261,6 +1477,13 @@ function viewHome(){
   <div id="homeTiles"></div>
   <div id="homeFoot"></div>`;
 }
+// What a card says where its figures go: why there are none (coverageWords, muted), else the
+// day's figures for a device that is asking QuietNet. Every value is escaped.
+function tileFigs(d){
+  const words = coverageWords(d);
+  return words ? `<span class="muted">${words}</span>`
+    : `${num(d.n)} requests today · <b>${num(d.nb)} blocked</b> · active ${esc(ago(d.last))}`;
+}
 // One device's card on the home page. Every value is escaped.
 function tile(d){
   return `
@@ -1269,21 +1492,22 @@ function tile(d){
       <span class="tile-main"><span class="name">${esc(deviceName(d))}</span>
         <span class="meta addr">${addressWords(d, !!(d.hint && d.name))}</span>
         ${suggestionLines(d, true)}${sameAsLine(d)}</span>
-      <span class="tile-figs">${usesQuietNet(d)
-        ? `${num(d.n)} requests today · <b>${num(d.nb)} blocked</b> · active ${esc(ago(d.last))}`
-        : '<span class="muted">Not using QuietNet yet</span>'}</span>
+      <span class="tile-figs">${tileFigs(d)}</span>
       <span class="tile-badges">${d.off ? '<span class="badge danger">Internet off</span>' : ''}${d.enforced ? '<span class="badge accent">Live-enforced</span>' : ''}${d.paused ? '<span class="badge warn">Rules paused</span>' : ''}${d.other_dns ? '<span class="badge warn">Tried another DNS service</span>' : ''}${v6Bypass(d) ? '<span class="badge warn">Can bypass over IPv6</span>' : ''}${byNumberOnly(d) ? '<span class="badge">Recognised by its number</span>' : ''}${askedAbout(d) ? '<span class="badge warn">Same device?</span>' : ''}${d.group ? `<span class="badge">${esc(groupName(d.group))}</span>` : ''}</span>
       ${ICON.go}
     </button>`;
 }
 // The list of cards: the devices given (shownDevices), or what to do when QuietNet knows of no
-// device at all, or what was looked for when the search and the filters leave none.
+// device at all, or what was looked for when the search and the filters leave none. Above the
+// cards is the line that counts which devices are asking QuietNet (coverageLine): it counts the
+// whole house, whatever is typed and whichever filters are on, as the filters' own numbers do.
+// It is left out when no card is shown: "No device matches" is then all there is to say.
 function homeTiles(shown){
   if(!S.devices.length) return `<div class="card empty">
     <p><b>No devices yet.</b></p><p>QuietNet can only see devices that have been pointed at it.</p>
     <button class="btn primary" data-act="tab" data-tab="setup">Show me how to set up a device</button></div>`;
   if(!shown.length) return nothingMatches();
-  return `<div class="thead" aria-hidden="true"><span>Device</span><span>Today</span><span></span></div><div class="tiles">${shown.map(tile).join('')}</div>`;
+  return `${coverageLine()}<div class="thead" aria-hidden="true"><span>Device</span><span>Today</span><span></span></div><div class="tiles">${shown.map(tile).join('')}</div>`;
 }
 // Everything on the home page above the search box: the notices, the household's switches and the
 // day's figures, and the heading of the device list with its "Name devices" and "Find devices"
@@ -1372,8 +1596,9 @@ function otherDnsSwitch(st){
 /* ---------- IPv6: saying honestly what QuietNet can't see ---------- */
 // d.v6_bypass comes from the Pi: true while the home network has IPv6, or while something in the
 // home names an IPv6 DNS server that is not QuietNet, for every device but the Pi itself, steered
-// or not ("Cut live connections" covers IPv4 only). Shown only for a device that uses QuietNet;
-// one that doesn't is already marked "Not using QuietNet yet".
+// or not ("Cut live connections" covers IPv4 only). Shown only for a device that has ever used
+// QuietNet (d.last); one that never has is already marked as not using it. It does not look at
+// the Pi's word for the card (coverageOf): "using" must never be taken to mean "covered".
 function v6Bypass(d){ return !!(d.v6_bypass && d.last); }
 // The notice says "IPv6 is on in your home" only when the Pi says so (in_use). A router with no
 // IPv6 internet can still name its own IPv6 DNS server; then the notice says that instead.
@@ -1833,8 +2058,7 @@ function viewDevice(){
     <select id="groupSel"><option value="">None</option>${S.groups.map(g =>
       `<option value="${esc(g.id)}" ${d.group === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
     ${S.groups.length ? '' : '<button class="btn link" data-act="tab" data-tab="groups">Create a group</button>'}</div>
-  ${usesQuietNet(d) ? '' : `<div class="notice warn"><b>This device isn't using QuietNet yet</b>, so nothing can be seen or blocked for it.
-    <button class="btn link" data-act="tab" data-tab="setup">Show me how to set it up</button></div>`}
+  ${coverageNotice(d)}
   ${deviceWarning(d)}
   ${movedNotices(S.device)}
   ${otherDnsNotice(d)}
@@ -1922,10 +2146,12 @@ function boxShould(d){ return nameToSend(d.name) || offeredName(d); }
 // choice and its Save button: the name it is shown under and the address it is listed under (dozens
 // of rows may all be "Unnamed device"), or failing that its hardware address. Plain text, set as
 // an attribute's value and never as HTML.
-function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'not on your network now') + ')'; }
-// Whether and when the device last used QuietNet, in the words its card uses, already escaped.
+function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'no address of its own now') + ')'; }
+// Whether and when the device last used QuietNet, already escaped: the words its card has where
+// its figures would go (coverageWords: not on the network, on it with no lookups on record, or on
+// it and last asked some days ago), else its figures for the day.
 function usedWords(d){
-  return usesQuietNet(d) ? num(d.n) + ' request' + (Number(d.n) === 1 ? '' : 's') + ' today · active ' + esc(ago(d.last)) : 'Not using QuietNet yet';
+  return coverageWords(d) || num(d.n) + ' request' + (Number(d.n) === 1 ? '' : 's') + ' today · active ' + esc(ago(d.last));
 }
 // When QuietNet first saw the device (d.first, seconds since 1970), already escaped; '' where the
 // Pi does not say (an older Pi, or an address no device is known for yet).
@@ -2089,7 +2315,7 @@ function viewGroup(){
   if(!g) return viewGroups();
   // One row per device: those in the group can be taken out; the rest can be added (and named first).
   const row = (d, inGroup) => {
-    const meta = `<span class="addr">${d.ip ? esc(d.ip) : 'Not on your network now'}</span>` + (inGroup
+    const meta = `<span class="addr">${d.ip ? esc(d.ip) : esc(noAddressWords())}</span>` + (inGroup
       ? (d.last ? ' · active ' + esc(ago(d.last)) : '')
       : (d.hint_detail ? ' · ' + esc(d.hint_detail) : '') + (d.group && d.group !== g.id ? ' · currently in ' + esc(groupName(d.group)) : ''));
     const buttons = inGroup
@@ -2710,7 +2936,8 @@ const drawnIn = new WeakMap();
 function drawPart(id, h){ const el = $(id); if(el && drawnIn.get(el) !== h){ el.innerHTML = h; drawnIn.set(el, h); } }
 // Draw the list of cards, and bring the kept controls above it up to date without drawing them
 // again: the count, each filter button's mark (aria-pressed, and the class the looks colour it by)
-// and its number, and whether "Show all devices" is offered. The box's own text is set only when it
+// and its number, whether a filter that needs the Pi's words is offered at all, and whether "Show
+// all devices" is offered. The box's own text is set only when it
 // differs from what is held (a frame just put on the page, or a search just cleared): setting it
 // while someone types would move the caret. Called on every refresh, on every key typed in the box
 // and on every press of a filter; it reads S.devices and asks the Pi nothing.
@@ -2727,6 +2954,8 @@ function drawTiles(){
     const f = HOME_FILTERS.find(x => x[0] === b.dataset.f), n = b.querySelector('.chip-n');
     if(!f || !n) return;
     const on = S.homeOnly.has(f[0]), total = num(S.devices.filter(f[2]).length);
+    const offered = filterOffered(f);                   // "Not here now" needs the Pi's words
+    if(b.hidden !== !offered) b.hidden = !offered;
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
     if(n.textContent !== total) n.textContent = total;
@@ -3526,7 +3755,7 @@ const actions = {
   // "Allow for the whole house" on a row.
   blockedallow(d){ allowBlocked(blockedRowOf(d.key)); },
   filter(d){ S.filter = d.f; render(); },
-  // Turn one of the home page's three filters on or off (data-f names it). Only the list, the count
+  // Turn one of the home page's four filters on or off (data-f names it). Only the list, the count
   // and the buttons' marks are redrawn, so the button pressed stays put with the keyboard still on it.
   homeonly(d){
     if(!HOME_FILTERS.some(f => f[0] === d.f)) return;

@@ -31,7 +31,7 @@ from http.server import ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_quietnet import KID, Base, fake_answer, is_blocked, query, server
+from test_quietnet import KID, Base, fake_answer, is_blocked, query, server, REAL_KNOCK, NotedSockets
 
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 # A made-up home network for the test of the clean-up with the real enforcer: the router, this
@@ -666,6 +666,41 @@ class WholeLife(SignalsPutBack, Base):
         self.assertIsNone(self.run_it(listening_already=early))
         self.assertEqual(self.diary, ["announcer made", "announcer asked to stop", "announcer waited for"])
         self.assertTrue(self.printed.getvalue().endswith("QuietNet stopped.\n"))
+
+    def knock_now(self):
+        """Try one knock with a stand-in socket; returns (how many it says it sent, the sockets
+        it opened)."""
+        sockets = NotedSockets()
+        with mock.patch.object(server.socket, "socket", sockets):
+            return REAL_KNOCK(["192.168.1.20"]), len(sockets.made)
+
+    def test_once_a_stop_has_been_asked_for_no_knock_is_sent(self):
+        """The knocks run in threads that end with the program and have no line in clean_up():
+        they go by the StopRequest that run() noted."""
+        self.assertIsNone(self.run_it(stop_once_serving=signal.SIGTERM))
+        self.assertEqual((server.stop_asked(), self.knock_now()), (True, (0, 0)))
+
+    def test_while_the_program_is_starting_and_no_stop_is_asked_the_knocks_are_not_held_back(self):
+        during = []
+        self.keeper_does["start"] = lambda: during.append((server.stop_asked(), self.knock_now()))
+        self.assertIsNone(self.run_it(stop_once_serving=signal.SIGTERM))
+        self.assertEqual(during, [(False, (1, 1))])
+
+    def test_a_stop_request_noted_while_the_program_was_still_loading_holds_the_knocks_back_too(self):
+        early = server.StopRequest()
+        self.addCleanup(os.close, early._read)
+        self.addCleanup(os.close, early._write)
+        early.listen()
+        ask_to_stop()
+        self.assertIsNone(self.run_it(listening_already=early))
+        self.assertIs(server.STOP_REQUEST, early)
+        self.assertEqual(self.knock_now(), (0, 0))
+
+    def test_the_knocks_add_nothing_for_start_up_to_start_or_clean_up_to_stop(self):
+        for name in ("start_up", "clean_up"):
+            text = inspect.getsource(getattr(server, name))
+            for word in ("knock", "STOP_REQUEST", "dhcp_knocks"):
+                self.assertNotIn(word, text, name)
 
     def test_nothing_is_listened_for_just_because_the_file_was_imported(self):
         """Only the program itself listens from the top of the file. Imported, as it is here,

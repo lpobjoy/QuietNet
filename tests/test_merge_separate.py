@@ -1306,6 +1306,60 @@ class WithoutALookStraightAfter(TwoDevices):
         self.assertEqual(server.S.addr_device[V6_A], new)
 
 
+class WhenAMergedOrSeparatedDeviceWasLastSeen(TwoDevices):
+    """When a look last confirmed a device on the network (S.dev_confirmed, sent to the page as
+    "seen") goes with the device through a merge and a separation, and is never the time an entry
+    was made. Every time is passed to the looks."""
+
+    def test_a_merged_device_was_last_seen_when_either_of_the_two_was(self):
+        self.look({AT_WIFI: fresh(WIFI)}, later=60)
+        server.merge_devices(self.cable, self.wifi)
+        self.assertEqual((server.S.dev_confirmed[self.cable], self.wifi in server.S.dev_confirmed), (self.now + 60, False))
+
+    def test_merging_in_a_device_no_look_has_confirmed_does_not_move_when_the_other_was_seen(self):
+        named = server.device_for_address(OTHER, make=True)     # an entry made just now, for an address nobody is at
+        server.merge_devices(self.cable, named)
+        self.assertEqual(server.S.dev_confirmed[self.cable], self.now)
+
+    def separated(self):
+        """Merge the two cards and separate the Wi-Fi one again with no look straight after (not
+        how the API does it). Returns the new device's number."""
+        _, preview = server.separate_preview(self.cable, WIFI)
+        error, new = server.separate_by_hand(self.cable, WIFI, "none", preview["marker"])
+        self.assertIsNone(error)
+        return new
+
+    def test_a_separated_hardware_address_was_last_seen_when_a_look_last_confirmed_it(self):
+        server.merge_devices(self.cable, self.wifi)
+        self.look({AT_WIFI: fresh(WIFI)}, later=60)
+        self.assertEqual(server.S.dev_confirmed[self.separated()], self.now + 60)
+
+    def test_the_device_that_stays_was_last_seen_when_a_hardware_address_it_keeps_was(self):
+        # The laptop's cable is unplugged a quarter of an hour before its Wi-Fi card is separated
+        # again: the merge gave the device the later of the two times, which was the Wi-Fi card's.
+        self.look(self.table, later=60)
+        server.merge_devices(self.cable, self.wifi)
+        self.look({AT_WIFI: fresh(WIFI)}, later=960)
+        self.assertEqual(server.S.dev_confirmed[self.cable], self.now + 960)
+        self.separated()
+        self.assertEqual(server.S.dev_confirmed[self.cable], self.now + 60)
+
+    def test_the_device_that_stays_has_no_time_when_only_its_first_look_ever_confirmed_what_it_keeps(self):
+        # As after a restart: what is saved can't tell that one look from the making of its entry.
+        server.merge_devices(self.cable, self.wifi)
+        self.look({AT_WIFI: fresh(WIFI)}, later=960)
+        self.separated()
+        self.assertNotIn(self.cable, server.S.dev_confirmed)
+
+    def test_a_separated_hardware_address_confirmed_only_when_first_found_has_no_time_until_the_next_look(self):
+        # What is saved for it can't tell that one look from the making of its entry.
+        server.merge_devices(self.cable, self.wifi)
+        new = self.separated()
+        self.assertNotIn(new, server.S.dev_confirmed)
+        self.look({AT_WIFI: fresh(WIFI)}, later=5)
+        self.assertEqual(server.S.dev_confirmed[new], self.now + 5)
+
+
 class TheDashboardPage(unittest.TestCase):
     """The page's parts for one card per device, the address list, pickers by name, Merge,
     Separate and the "Same device?" question. Reads the page's script only."""
@@ -1348,7 +1402,18 @@ class TheDashboardPage(unittest.TestCase):
 
     def test_a_device_with_no_address_now_is_shown_and_says_so(self):
         self.assertIn("api('/api/devices?all=1')", self.page)
-        self.assertIn("(ip ? esc(ip) : 'Not on your network now')", self.part("addressWords"))
+        self.assertIn("(ip ? esc(ip) : esc(noAddressWords()))", self.part("addressWords"))
+        self.assertIn("function noAddressWords(){ return 'No address of its own now'; }", self.page)
+
+    def test_a_card_with_no_address_does_not_say_it_is_not_on_the_network_where_its_address_would_be(self):
+        # Those are the words for a device the Pi calls away. A card with no address of its own
+        # can be asking QuietNet all day, and once said "Not on your network now" above its figures.
+        for name in ("addressWords", "noAddressWords", "pickerLabel", "viewGroup"):
+            self.assertNotRegex(self.part(name), "(?i)not on your network now", name)
+        self.assertEqual(self.page.count("'Not on your network now'"), 1)    # the away card's own words
+
+    def test_the_group_page_words_a_device_with_no_address_as_its_card_does(self):
+        self.assertIn('<span class="addr">${d.ip ? esc(d.ip) : esc(noAddressWords())}</span>', self.part("viewGroup"))
 
     def test_the_open_card_follows_an_address_that_has_just_been_given_a_number(self):
         rekey = self.part("rekey")
@@ -1453,7 +1518,7 @@ class TheDashboardPage(unittest.TestCase):
     def test_a_picker_adds_an_address_only_to_tell_two_same_named_devices_apart(self):
         label = self.part("pickerLabel")
         self.assertIn("if(S.devices.filter(x => deviceName(x) === name).length < 2) return name;", label)
-        self.assertIn("(d.ip || macsOf(d)[0] || 'not on your network now')", label)
+        self.assertIn("(d.ip || macsOf(d)[0] || 'no address of its own now')", label)
 
     def test_picker_labels_are_escaped_where_they_are_shown(self):
         self.assertIn('<option value="${esc(keyOf(x))}">${esc(pickerLabel(x))}</option>', self.part("deviceDetails"))

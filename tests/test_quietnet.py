@@ -25,6 +25,79 @@ import enforcer  # noqa: E402
 
 KID, ADULT = "192.168.1.23", "192.168.1.40"
 KID_MAC = "aa:bb:cc:00:00:23"       # the hardware address the tests see at KID when it matters
+REAL_KNOCK = server.knock           # the knock itself: Base puts a stand-in at server.knock for every test
+REAL_HOME_SUBNET = server.known_home_subnet     # the read of the home network's range: Base stands in for it too
+REAL_NEIGHBOURS = server.neighbours             # the read of the neighbour table: Base stands in for it too
+
+
+def no_way_to_read_the_table(linux=True):
+    """Stand-ins under which server.neighbour_table() itself runs and every way it has of reading
+    the neighbour table fails, as a list for mock's `with` (or to start one by one). On Linux
+    (`linux` true) the `ip` tool times out and /proc/net/arp can't be opened; on a Mac the `arp`
+    tool times out. Nothing real is run or read: the tool and the file are both stand-ins."""
+    def no_tool(command, **how):
+        """The tool that reads the table does not come back in time."""
+        raise server.subprocess.TimeoutExpired(command, how.get("timeout", 10))
+
+    def no_file(path, *how, **more):
+        """The file the table is read from can't be opened; any other file opens as usual."""
+        if path == "/proc/net/arp":
+            raise OSError("cannot read " + path)
+        return open(path, *how, **more)
+    return [mock.patch.object(server.os.path, "exists", lambda path: linux and path == "/proc/net/arp"),
+            mock.patch.object(server.subprocess, "run", no_tool),
+            mock.patch.object(server, "open", no_file, create=True)]
+
+
+class NotedSocket:
+    """One stand-in UDP socket made by NotedSockets: it sends nothing, and notes with its maker
+    what it was asked to send and whether it has been closed."""
+
+    def __init__(self, maker, made_with):
+        """Remember who made it and what kind of socket was asked for."""
+        self.maker, self.made_with, self.closed = maker, made_with, False
+
+    def __enter__(self):
+        """Used in a `with`, as the knock does."""
+        return self
+
+    def __exit__(self, *error):
+        """Leaving the `with` closes it, as a real socket's does."""
+        self.close()
+
+    def close(self):
+        """Note that it was closed."""
+        self.closed = True
+
+    def sendto(self, data, where):
+        """Note one packet, unless the test asked for a send to this address to fail."""
+        if self.maker.each:
+            self.maker.each()
+        if where[0] in self.maker.refuse:
+            raise OSError("No route to host")
+        self.maker.sent.append((data, where))
+
+
+class NotedSockets:
+    """Stands in for socket.socket while a knock is tried, so that nothing reaches the real
+    network: `made` are the sockets it handed out, `sent` every (data, (address, port)) they
+    were asked to send. `refuse` are addresses a send to which fails, `broken` means no socket
+    can be opened at all, and `each` is called before every send (to ask for a stop part way)."""
+
+    def __init__(self, refuse=(), broken=False, each=None):
+        """Remember what the test asked for; nothing made or sent yet."""
+        self.made, self.sent, self.refuse, self.broken, self.each = [], [], set(refuse), broken, each
+
+    def __call__(self, *made_with):
+        """Hand out a stand-in socket, or fail as a system with none left would."""
+        if self.broken:
+            raise OSError("Too many open files")
+        self.made.append(NotedSocket(self, made_with))
+        return self.made[-1]
+
+    def addresses(self):
+        """The addresses knocked on, in the order they were."""
+        return [where[0] for _, where in self.sent]
 
 
 def at(day, hhmm):
@@ -159,6 +232,27 @@ class Base(unittest.TestCase):
         nobody = mock.patch.object(server, "neighbours", return_value={})
         nobody.start()
         self.addCleanup(nobody.stop)
+        # And nothing is ever sent to the real home network: a round of looking for names, a scan
+        # and the look after a DHCP request each knock on addresses (server.knock). The tests of
+        # the knock itself use REAL_KNOCK with a stand-in socket. No address is waiting to be
+        # knocked on, no device has been, and no stop has been asked for.
+        self.knocks = []
+        silent = mock.patch.object(server, "knock", lambda addresses: self.knocks.append(list(addresses)) or 0)
+        silent.start()
+        self.addCleanup(silent.stop)
+        server.dhcp_knocks.clear()
+        self.addCleanup(server.dhcp_knocks.clear)
+        server.S.knocked = {}
+        # The device list reads the home network's range to leave out neighbours on another of this
+        # computer's networks (server.known_home_subnet). No test reads this machine's routing
+        # table for that: the range is "not known" unless a test gives one, and the tests of the
+        # read itself use REAL_HOME_SUBNET with stand-ins beneath it.
+        no_range = mock.patch.object(server, "known_home_subnet", lambda: None)
+        no_range.start()
+        self.addCleanup(no_range.stop)
+        running = mock.patch.object(server, "STOP_REQUEST", None)
+        running.start()
+        self.addCleanup(running.stop)
         server.v6_askers.clear()
         server.v6_wanted.clear()
         server.S.other_dns = {}
