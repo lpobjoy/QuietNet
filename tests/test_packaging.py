@@ -1879,6 +1879,776 @@ class DashboardFindADevice(unittest.TestCase):
             self.assertNotRegex(self.part(name), "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
 
+class DashboardNameYourDevices(unittest.TestCase):
+    """ "Name your devices": the list of devices nobody has named, with a box on every row. These
+    checks read the page's text: nothing is run in a browser, so what happens to the caret, the
+    keyboard and the three looks is tried by hand (docs/TESTING.md, "Naming devices in one sitting")."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+        cls.styles = cls.css[cls.css.index("/* Name your devices:"):cls.css.index(".daychips{")]
+        # Everything the view is made of: its own section, and the part of the drawing section that fills it.
+        cls.section = cls.page[cls.page.index("/* ---------- Name your devices:"):cls.page.index("/* ---------- Groups ----------")]
+        cls.drawing = cls.page[cls.page.index('/* "Name your devices" (see the notes above viewNaming).'):cls.page.index("\nfunction render(){")]
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    def action(self, name):
+        """The script of one entry in the page's `actions` that is written over several lines."""
+        start = self.page.index("\n  %s(" % name)
+        return self.page[start:self.page.index("\n  },", start) + 5]
+
+    def listener(self, marker):
+        """One line of the page's script, found by a piece of text that is in it."""
+        start = self.page.rindex("\n", 0, self.page.index(marker)) + 1
+        return self.page[start:self.page.index("\n", start)]
+
+    def code(self, name):
+        """A function's script with its comments taken out, so that a word in a comment is not
+        mistaken for something the function does."""
+        return "\n".join(line.split("//")[0] for line in self.part(name).splitlines())
+
+    # ----- getting there and back
+
+    def test_the_home_page_offers_the_view_beside_the_find_devices_button(self):
+        top = self.part("homeTop")
+        self.assertIn("${namingButton()}", top)
+        self.assertLess(top.index("<h2>Your devices</h2>"), top.index("${namingButton()}"))
+        self.assertLess(top.index("${namingButton()}"), top.index('data-act="scan"'))
+
+    def test_the_button_is_in_the_part_of_the_home_page_that_is_still_refreshed(self):
+        # Its number changes as devices are named and found; the frame must not hold it.
+        self.assertNotIn("naming", self.part("viewHome"))
+
+    def test_the_button_is_left_out_when_no_device_is_waiting_for_a_name(self):
+        self.assertIn("if(!all) return '';", self.part("namingButtonWords"))
+        self.assertIn("return words ? `<button class=\"btn\" id=\"namingOpen\" data-act=\"naming\">${esc(words)}</button>` : '';",
+                      self.part("namingButton"))
+
+    def test_the_button_says_how_many_devices_have_no_name(self):
+        self.assertIn("return none ? 'Name devices (' + num(none) + (none === 1 ? ' has' : ' have') + ' no name)'",
+                      self.part("namingButtonWords"))
+
+    def test_the_number_on_the_button_is_counted_by_the_no_name_filters_own_test(self):
+        # So "Name devices (34 have no name)" and "No name 34" can never disagree.
+        self.assertIn("const none = list.filter(d => !hasAName(d)).length, all = list.length;", self.part("namingButtonWords"))
+        self.assertIn("const words = namingButtonWords(namingList());", self.part("namingButton"))
+
+    def test_when_every_device_left_has_a_found_name_the_button_says_how_many_have_only_that(self):
+        self.assertIn(": 'Name devices (' + num(all) + (all === 1 ? ' has' : ' have') + ' only a suggested name)';",
+                      self.part("namingButtonWords"))
+
+    def test_the_button_opens_the_view_at_once_from_the_list_the_page_holds(self):
+        opened = self.action("naming")
+        self.assertIn("S.naming = true; S.device = null;", opened)
+        self.assertIn("render();", opened)
+        self.assertNotIn("api(", opened)
+        self.assertNotIn("refresh(", opened)
+
+    def test_opening_the_view_puts_the_keyboard_on_its_heading(self):
+        # So the view starts at its top, whatever the home page was scrolled to.
+        self.assertIn("if($('namingTitle')) $('namingTitle').focus();", self.action("naming"))
+        self.assertIn('<h1 class="page-title" id="namingTitle" tabindex="-1">Name your devices</h1>', self.part("viewNaming"))
+
+    def test_the_view_is_shown_on_the_devices_tab_when_no_device_is_open(self):
+        self.assertIn(": S.device ? viewDevice() : S.naming ? viewNaming() : viewHome();", self.part("render"))
+
+    def test_whether_the_view_is_open_is_kept_in_the_pages_state(self):
+        state = self.page[self.page.index("const S = {"):]
+        self.assertIn("naming:false,", state[:state.index("};")])
+
+    def test_there_is_a_way_back_above_the_rows_and_another_below_them(self):
+        frame = self.part("viewNaming")
+        self.assertEqual(frame.count('data-act="namingback"'), 2)
+        self.assertLess(frame.index('data-act="namingback"'), frame.index('id="namingRows"'))
+        self.assertLess(frame.index('id="namingRows"'), frame.rindex('data-act="namingback"'))
+
+    def test_the_way_back_leaves_the_home_pages_search_and_filters_as_they_were(self):
+        back = self.action("namingback")
+        self.assertIn("S.naming = false;", back)
+        self.assertNotIn("homeSearch", back)
+        self.assertNotIn("homeOnly", back)
+
+    def test_the_way_back_puts_the_keyboard_on_the_count_above_the_list_of_devices(self):
+        # Not on the button that opened the view: that part is drawn again whenever the day's
+        # figures change, and the keyboard would be lost with it.
+        back = self.action("namingback")
+        self.assertIn("if($('findCount')) $('findCount').focus();", back)
+        self.assertLess(back.index("render();"), back.index("$('findCount').focus();"))
+
+    def test_going_to_another_tab_leaves_the_view(self):
+        tab = re.search(r"^  tab\(d\)\{.*$", self.page, re.M).group()
+        self.assertIn("S.naming = false;", tab)
+
+    def test_opening_the_looks_page_leaves_the_view(self):
+        # Otherwise the Devices tab, pressed afterwards, would open on the naming list again.
+        self.assertIn("S.tab = 'setup'; S.device = null; S.naming = false;", self.action("appearance"))
+
+    # ----- which devices are listed, and in what order
+
+    def test_a_device_is_listed_when_its_owner_has_not_named_it_leaving_out_this_computer_and_the_router(self):
+        self.assertIn("function needsNaming(d){ return !d.name && !d.this_computer && d.kind !== 'hub'; }", self.page)
+
+    def test_the_view_says_that_this_computer_and_the_router_are_not_listed(self):
+        self.assertIn("This computer and your router are not listed here: each already says which it is, and can be renamed\n"
+                      "    on its own page.", self.part("viewNaming"))
+
+    def test_the_rows_are_in_the_order_of_the_home_pages_list(self):
+        self.assertIn("function namingList(){ return S.devices.filter(needsNaming); }", self.page)
+
+    def test_nothing_in_the_view_sorts_the_rows(self):
+        self.assertNotIn("sort(", self.section)
+        self.assertNotIn("sort(", self.drawing)
+        self.assertNotIn("inSteadyOrder(", self.drawing)
+
+    def test_a_row_is_added_only_at_the_end_of_the_list(self):
+        self.assertIn("list.insertAdjacentHTML('beforeend', namingRowFrame(key));", self.part("addNamingRow"))
+        self.assertEqual(self.drawing.count("insertAdjacentHTML("), 1)
+
+    def test_no_row_is_ever_moved_or_taken_off_the_page(self):
+        # (drawInto, the one place that writes into an element it is handed, is given only a row's `.info`.)
+        drawing = self.drawing.replace(self.part("drawInto"), "")
+        for way in ("removeChild(", ".remove(", "insertBefore(", "appendChild(", "replaceChild(", "replaceWith(", "outerHTML"):
+            self.assertNotIn(way, drawing, way)
+        self.assertNotRegex(drawing, r"\b(?:list|el)\.(?:innerHTML|textContent)\b")
+        self.assertEqual(re.findall(r"drawInto\(([^,]+),", drawing), ["row.info"])
+
+    def test_a_device_that_appears_while_the_view_is_open_gets_a_row(self):
+        self.assertIn("namingList().forEach(d => { if(!rows.has(keyOf(d))) addNamingRow(list, rows, keyOf(d)); });",
+                      self.part("drawNaming"))
+
+    def test_a_row_is_known_by_its_devices_key_never_by_its_place(self):
+        self.assertIn('<li class="item" data-key="${esc(key)}">', self.part("namingRowFrame"))
+        self.assertIn("rows.set(key, row);", self.part("addNamingRow"))
+        draw = self.part("drawNaming")
+        self.assertIn("const cards = new Map(S.devices.map(d => [keyOf(d), d]));", draw)
+        self.assertIn("rows.forEach(row => drawNamingRow(row, cards.get(row.key), choices));", draw)
+        self.assertNotRegex(self.drawing, r"children\[|childNodes\[|nth-child|S\.devices\[")
+        # The two ways a row is found, for the Save button and for Enter or a key typed in a box:
+        # each by the key, and the second by the key of the row the element is inside.
+        self.assertIn("function namingRowOf(key){ const list = $('namingRows'); return list ? rowsIn(list).get(key) : undefined; }",
+                      self.page)
+        self.assertIn("function namingRowAt(el){ const li = el && el.closest ? el.closest('li[data-key]') : null; "
+                      "return li ? namingRowOf(li.dataset.key) : undefined; }", self.page)
+
+    def test_a_rows_box_group_choice_and_button_are_the_ones_inside_that_row(self):
+        # Found by their own classes inside the row just added: any other input put in a row later
+        # must not be taken for its box.
+        add = self.part("addNamingRow")
+        self.assertIn("const el = list.lastElementChild;", add)
+        self.assertIn("info:el.querySelector('.info'), box:el.querySelector('.naming-box'), sel:el.querySelector('.naming-group'),", add)
+        self.assertIn("save:el.querySelector('[data-act=\"namesave\"]'), unsaved:el.querySelector('.naming-unsaved'), "
+                      "said:el.querySelector('.naming-said'),", add)
+
+    # ----- what a row says
+
+    def test_a_row_words_the_address_the_hardware_address_and_the_maker_as_the_card_does(self):
+        self.assertIn('<div class="meta addr">${addressWords(d, !!(d.hint && d.name))}</div>', self.part("namingFacts"))
+
+    def test_a_row_words_a_found_name_and_what_the_device_probably_is_as_the_card_does(self):
+        self.assertIn("${suggestionLines(d, true)}${sameAsLine(d)}", self.part("namingFacts"))
+
+    def test_a_row_says_whether_and_when_the_device_last_used_quietnet(self):
+        used = self.part("usedWords")
+        self.assertIn("return usesQuietNet(d) ? num(d.n) + ' request' + (Number(d.n) === 1 ? '' : 's') + ' today · active ' + esc(ago(d.last))", used)
+        self.assertIn(": 'Not using QuietNet yet';", used)
+        self.assertIn("${usedWords(d)}", self.part("namingFacts"))
+
+    def test_a_row_says_when_the_device_was_first_seen(self):
+        self.assertIn("return at > 0 ? 'first seen ' + esc(ago(at)) : '';", self.part("firstSeenWords"))
+        self.assertIn("const at = Number(d.first);", self.part("firstSeenWords"))
+
+    def test_a_device_with_no_first_time_from_an_older_pi_says_nothing_of_it(self):
+        self.assertIn("${usedWords(d)}${first ? ' · ' + first : ''}</div>", self.part("namingFacts"))
+
+    def test_a_row_shows_the_name_the_device_goes_by_and_marks_it_once_it_is_named(self):
+        self.assertIn("""<span class="title">${esc(deviceName(d))}</span>${d.name ? '<span class="badge accent">Named</span>' : ''}""",
+                      self.part("namingFacts"))
+
+    def test_every_value_a_row_shows_is_escaped(self):
+        for name in ("namingFacts", "namingRowFrame", "groupChoices", "namingTop", "viewNaming", "namingButton"):
+            for raw in re.findall(r"\$\{([^}]*)\}", self.part(name)):
+                self.assertRegex(raw, r"^(?:esc\(|num\(|ICON\.|addressWords\(|suggestionLines\(|sameAsLine\(|usedWords\(|makersWords\("
+                                      r"|first \? ' · ' \+ first|d\.name \? '<span class=\"badge accent\">Named</span>'"
+                                      r"|m\.state === 'downloading' \? 'disabled')", name + ": " + raw)
+
+    def test_a_groups_id_and_name_are_escaped_in_every_rows_choice(self):
+        self.assertIn("""S.groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');""", self.part("groupChoices"))
+
+    # ----- a found name is offered; a guess never is
+
+    def test_a_name_quietnet_found_is_put_in_the_box_for_the_owner_to_keep_or_change(self):
+        self.assertIn("const found = suggested(d) ? nameToSend(d.hint) : '';", self.part("offeredName"))
+        self.assertIn("function boxShould(d){ return nameToSend(d.name) || offeredName(d); }", self.page)
+
+    def test_a_guess_at_what_a_device_is_never_goes_into_a_box_or_a_name(self):
+        # AGENTS.md: a guess is worded "Probably ..." and is only ever a detail, never a name. It
+        # arrives as hint_detail. Nothing that fills a box, or builds what is sent, may read it.
+        for name in ("offeredName", "boxShould", "drawNamingRow", "changesToSend", "saveNamingRow", "nameToSend", "nameInBox",
+                     "rowLabel"):
+            self.assertNotIn("hint_detail", self.code(name), name)
+        for line in self.page[self.page.index("const S = {"):].splitlines():
+            if "hint_detail" in line.split("//")[0]:
+                self.assertNotRegex(line, r"\.value\b|api\(|name:", line)
+
+    def test_a_found_name_worded_as_a_guess_is_not_offered_either(self):
+        self.assertIn("return /^probably\\b/i.test(found) ? '' : found;", self.part("offeredName"))
+
+    def test_the_box_is_filled_only_from_the_owners_name_or_the_name_that_may_be_offered(self):
+        draw = self.part("drawNamingRow")
+        self.assertIn("const should = boxShould(d);", draw)
+        self.assertEqual(re.findall(r"box\.value = ([^;]+);", self.section + self.drawing), ["should"])
+
+    def test_the_view_tells_the_owner_that_a_found_name_is_already_in_the_box(self):
+        self.assertIn("found a name for a device it is already in the box: press Enter or Save to keep it, or change it first.",
+                      self.part("viewNaming"))
+
+    # ----- the box, and the name as the Pi keeps it
+
+    def test_the_box_takes_as_many_characters_as_the_pi_keeps(self):
+        self.assertIn("const NAME_LENGTH = 40;", self.page)
+        self.assertIn('<input type="text" class="naming-box" maxlength="${num(NAME_LENGTH)}"', self.part("namingRowFrame"))
+        named = read("server.py")
+        named = named[named.index('if path == "/api/device-name":'):]
+        self.assertIn('str(body.get("name", "")).strip()[:40]', named[:named.index("return self.send_json")])
+
+    def test_a_name_is_sent_as_the_pi_would_keep_it(self):
+        # The spaces around it taken off, then cut to length, in that order, counting whole characters.
+        self.assertIn("return Array.from(String(typed == null ? '' : typed).trim()).slice(0, NAME_LENGTH).join('');",
+                      self.part("nameToSend"))
+
+    def test_the_view_says_how_long_a_name_may_be(self):
+        self.assertIn("Type a name (up to\n    ${num(NAME_LENGTH)} characters) and press Enter", self.part("viewNaming"))
+
+    def test_the_box_does_not_correct_or_complete_a_name(self):
+        box = self.part("namingRowFrame")
+        for setting in ('autocomplete="off"', 'autocorrect="off"', 'spellcheck="false"'):
+            self.assertIn(setting, box)
+
+    def test_a_phones_keyboard_offers_next_in_the_box(self):
+        self.assertIn('enterkeyhint="next"', self.part("namingRowFrame"))
+
+    # ----- names for screen readers, and the count
+
+    def test_each_box_group_choice_and_save_button_is_named_for_its_device(self):
+        draw = self.part("drawNamingRow")
+        self.assertIn("[[row.box, 'Name for '], [row.sel, 'Group for '], [row.save, 'Save ']].forEach(x => {", draw)
+        self.assertIn("x[0].setAttribute('aria-label', x[1] + label);", draw)
+        self.assertIn("const label = rowLabel(d);", draw)
+
+    def test_a_device_is_named_to_screen_readers_by_its_name_and_its_address(self):
+        # Dozens of rows may be "Unnamed device": the address, or failing that the hardware address, tells them apart.
+        self.assertIn("function rowLabel(d){ return deviceName(d) + ' (' + (d.ip || macsOf(d)[0] || 'not on your network now') + ')'; }",
+                      self.page)
+
+    def test_those_names_are_set_as_attributes_and_never_written_into_html(self):
+        self.assertNotIn("aria-label", self.part("namingRowFrame"))
+        self.assertNotIn("rowLabel(", self.section.replace("function rowLabel(d)", ""))
+
+    def test_the_rows_are_a_list_named_by_the_views_heading(self):
+        self.assertIn('<ul class="card flush list naming" id="namingRows" aria-labelledby="namingTitle"></ul>', self.part("viewNaming"))
+
+    def test_the_count_says_how_many_are_named_out_of_how_many(self):
+        self.assertIn("return num(named) + ' of ' + num(all) + ' named' + (all && named === all ? '. Nothing is left to name.' : '');",
+                      self.part("namingCountWords"))
+
+    def test_the_count_is_of_the_rows_whose_device_has_a_name_of_its_owners(self):
+        count = self.part("drawNamingCount")
+        self.assertIn("const listed = Array.from(rows.values()).filter(row => !row.gone)", count)
+        self.assertIn("const words = namingCountWords(listed.filter(row => row.name).length, listed.length);", count)
+
+    def test_the_count_is_brought_up_to_date_at_every_refresh_and_every_save(self):
+        self.assertIn("drawNamingCount(rows);", self.part("drawNaming"))
+        self.assertIn("drawNaming();", self.part("saveNamingRow"))
+
+    def test_the_count_is_read_out_by_screen_readers_when_it_changes(self):
+        self.assertIn('<span id="namingCount" role="status"></span>', self.part("viewNaming"))
+
+    def test_the_count_is_put_on_the_page_as_text_never_as_html(self):
+        count = self.part("drawNamingCount")
+        self.assertIn("if($('namingCount').textContent !== words) $('namingCount').textContent = words;", count)
+        self.assertNotIn("innerHTML", count)
+
+    def test_a_row_that_holds_something_not_yet_saved_is_marked(self):
+        self.assertIn('<span class="badge warn naming-unsaved" hidden>Not saved yet</span>', self.part("namingRowFrame"))
+        self.assertIn("row.unsaved.hidden = row.gone || !rowPending(row);", self.part("sayOnRow"))
+
+    def test_the_view_says_how_many_rows_hold_something_not_yet_saved(self):
+        count = self.part("drawNamingCount")
+        self.assertIn("pending = listed.filter(rowPending).length;", count)
+        self.assertIn("const unsaved = pending ? '· ' + num(pending) + ' not saved yet' : '';", count)
+        self.assertIn("if($('namingUnsaved').textContent !== unsaved) $('namingUnsaved').textContent = unsaved;", count)
+        self.assertIn('<span id="namingCount" role="status"></span><span id="namingUnsaved"></span></p>', self.part("viewNaming"))
+
+    def test_the_mark_and_that_number_appear_at_the_first_key_typed_not_at_the_next_refresh(self):
+        self.assertTrue(self.part("namingChanged").rstrip().endswith(
+            "row.note = null;\n  sayOnRow(row);\n  drawNamingCount(rowsIn($('namingRows')));\n}"))
+
+    def test_the_view_says_so_when_there_is_nothing_to_name(self):
+        self.assertIn('<p class="meta" id="namingNone" hidden>Every device has a name, so there is nothing to name here.</p>',
+                      self.part("viewNaming"))
+        self.assertIn("$('namingNone').hidden = rows.size > 0;", self.part("drawNamingCount"))
+
+    def test_a_name_quietnet_put_in_the_box_itself_does_not_count_as_typed(self):
+        self.assertIn("return (row.touched && nameToSend(row.box.value) !== row.name) || (row.groupTouched && row.sel.value !== row.group);",
+                      self.part("rowPending"))
+
+    # ----- saving
+
+    def test_enter_in_a_box_saves_that_row_and_asks_for_the_keyboard_to_move_on(self):
+        keys = self.page[self.page.index("if(e.key !== 'Enter' || e.repeat || e.isComposing"):]
+        keys = keys[:keys.index("});")]
+        self.assertIn("!e.target.classList.contains('naming-box')) return;", keys)
+        self.assertIn("saveNamingRow(namingRowAt(e.target), true);", keys)
+
+    def test_a_held_down_enter_saves_one_row_not_one_for_every_repeat(self):
+        self.assertIn("if(e.key !== 'Enter' || e.repeat ||", self.listener("contains('naming-box')) return;"))
+
+    def test_the_enter_that_only_chooses_a_word_while_typing_saves_nothing(self):
+        # Typing in Japanese, Chinese or Korean, Enter first picks the word being composed.
+        self.assertIn("|| e.isComposing ||", self.listener("contains('naming-box')) return;"))
+
+    def test_the_keyboard_moves_to_the_next_rows_box_only_once_the_save_has_worked(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("  if(!failed && moveOn && ", save)
+        self.assertTrue(save[save.index("  if(!failed && moveOn && "):].splitlines()[0].endswith(") focusNextBox(row);"))
+        self.assertEqual(save.count("focusNextBox("), 1)
+        self.assertLess(save.index("await api(call[0], call[1]);"), save.index("focusNextBox(row);"))
+
+    def test_the_keyboard_is_not_pulled_away_from_wherever_it_has_gone_while_a_save_was_on_its_way(self):
+        # Through the relay an answer takes a while, and the person may have clicked into another row.
+        self.assertIn("moveOn && document.activeElement === row.box && ", self.part("saveNamingRow"))
+
+    def test_the_keyboard_stays_in_a_box_that_was_typed_in_while_its_save_was_on_its_way(self):
+        # Moving on would leave what was typed behind in a row that says it was saved.
+        save = self.part("saveNamingRow")
+        self.assertIn("const typed = row.box.value,", save)
+        self.assertIn(" && row.box.value === typed) focusNextBox(row);", save)
+        self.assertLess(save.index("const typed = row.box.value,"), save.index("await api("))
+
+    def test_a_saved_row_says_when_something_typed_since_is_in_its_box_and_not_saved(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("const typedSince = row.box.value !== typed;", save)
+        self.assertIn(": {text:savedWords(was, now) + (typedSince ? ' ' + TYPED_SINCE : ''), bad:false};", save)
+        self.assertLess(save.index("row.saving = false;"), save.index("const typedSince = row.box.value !== typed;"))
+        self.assertIn("const TYPED_SINCE = 'What you typed while this was being saved is still in the box and has not been saved: "
+                      "check it, then press Enter.';", self.page)
+
+    def test_keys_typed_while_a_save_is_on_its_way_are_not_thrown_away(self):
+        # A browser cannot hold back the text a phone's keyboard composes, and a box that is
+        # switched off gives up the keyboard: what is typed stays, and the row says so.
+        self.assertNotIn("beforeinput", self.page)
+        self.assertNotRegex(self.section + self.drawing, r"readOnly|\.disabled\b|setAttribute\('(?:readonly|disabled)'")
+        self.assertNotRegex(self.part("namingRowFrame"), r"\b(?:readonly|disabled)\b")
+
+    def test_the_next_box_gets_the_keyboard_with_what_is_in_it_selected(self):
+        self.assertIn("if(next && !next.gone){ next.box.focus(); next.box.select(); return; }", self.part("focusNextBox"))
+
+    def test_the_next_row_is_the_next_one_down_the_page(self):
+        self.assertIn("for(let el = row.el.nextElementSibling; el; el = el.nextElementSibling){", self.part("focusNextBox"))
+
+    def test_the_save_button_saves_its_row_and_leaves_the_keyboard_where_it_is(self):
+        self.assertIn("namesave(d){ saveNamingRow(namingRowOf(d.device), false); },", self.page)
+        self.assertIn('<button class="btn" data-act="namesave" data-device="${esc(key)}">Save</button>', self.part("namingRowFrame"))
+
+    def test_the_name_is_sent_only_when_it_has_changed(self):
+        self.assertIn("if(name !== row.name) calls.push(['/api/device-name', Object.assign({}, who, {name:name})]);",
+                      self.part("changesToSend"))
+
+    def test_the_group_is_sent_only_when_it_has_changed(self):
+        self.assertIn("if(group !== row.group) calls.push(['/api/device-group', Object.assign({}, who, {group:group ? +group : null})]);",
+                      self.part("changesToSend"))
+
+    def test_what_is_sent_is_what_the_box_and_the_group_choice_hold(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("const typed = row.box.value, name = nameInBox(row), group = groupChosen(row);", save)
+        self.assertIn("const calls = changesToSend(row, name, group);", save)
+        self.assertIn(": nameToSend(row.box.value); }", self.part("nameInBox"))
+        self.assertIn(": row.sel.value; }", self.part("groupChosen"))
+
+    def test_enter_in_a_box_nobody_typed_in_never_changes_a_name_its_owner_gave_the_device(self):
+        # A box with the keyboard is not written to, so after the device was named from another
+        # browser it is still empty, or still holds a found name. Enter there only moves on.
+        self.assertIn("function nameInBox(row){ return !row.touched && row.name ? row.name : nameToSend(row.box.value); }", self.page)
+        self.assertIn("name = nameInBox(row),", self.part("saveNamingRow"))
+        self.assertNotIn("nameToSend(", self.code("saveNamingRow"))
+
+    def test_a_group_choice_nobody_changed_never_changes_the_group_the_device_is_in(self):
+        self.assertIn("function groupChosen(row){ return row.sel.hidden || !row.groupTouched ? row.group : row.sel.value; }", self.page)
+        self.assertIn("group = groupChosen(row);", self.part("saveNamingRow"))
+        self.assertNotIn("row.sel.hidden", self.part("saveNamingRow"))
+
+    def test_saving_uses_only_the_two_calls_that_already_exist(self):
+        used = set(re.findall(r"""['"`](/api/[a-z0-9-]+)""", self.section + self.drawing))
+        self.assertEqual(used, {"/api/device-name", "/api/device-group"})
+        self.assertEqual((self.section + self.drawing).count("api("), 2)     # the one call in saveNamingRow, and its mention in a comment
+        self.assertIn("await api(call[0], call[1]);", self.part("saveNamingRow"))
+
+    def test_the_name_is_saved_before_the_group(self):
+        change = self.part("changesToSend")
+        self.assertLess(change.index("'/api/device-name'"), change.index("'/api/device-group'"))
+
+    def test_a_row_with_a_device_number_is_saved_by_that_number_alone(self):
+        # With the address sent as well, the Pi goes by the address when it no longer knows the
+        # number, and the name would land on whichever device has that address now.
+        self.assertIn("function savedBy(key){ const id = deviceId(key); return id ? {device:id} : byDevice(key); }", self.page)
+        self.assertIn("const who = savedBy(row.key), calls = [];", self.part("changesToSend"))
+
+    def test_a_second_enter_while_a_save_is_on_its_way_does_nothing(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("if(!row || row.saving) return;", save)
+        self.assertLess(save.index("row.saving = true;"), save.index("await api("))
+        self.assertLess(save.index("await api("), save.index("row.saving = false;"))
+
+    def test_a_saved_row_says_what_it_was_named(self):
+        self.assertIn("const name = now.name === was.name ? '' : now.name ? 'Named ' + now.name : 'Its name was taken away';",
+                      self.part("savedWords"))
+        self.assertIn("return name && group ? name + ', and ' + group + '.' : name ? name + '.' : group ? 'It was ' + group + '.' : '';",
+                      self.part("savedWords"))
+        self.assertIn("{text:savedWords(was, now)", self.part("saveNamingRow"))
+
+    def test_a_row_notes_each_call_that_worked_and_goes_by_it_from_then_on(self):
+        # Without it a saved row says nothing, is not marked as its own save, and stays "Not saved yet".
+        save = self.part("saveNamingRow")
+        self.assertIn("        await api(call[0], call[1]);\n"
+                      "        if(call[0] === '/api/device-name') now.name = name; else now.group = group;\n", save)
+        self.assertIn("const was = {name:row.name, group:row.group}, now = {name:row.name, group:row.group};", save)
+        self.assertIn("row.name = now.name; row.group = now.group;", save)
+
+    def test_a_row_says_that_a_save_is_on_its_way(self):
+        self.assertIn("const text = row.gone ? NAMING_GONE : row.saving ? 'Saving…' : row.note ? row.note.text : '';", self.part("sayOnRow"))
+        save = self.part("saveNamingRow")
+        self.assertIn("row.saving = true; row.note = null;\n    sayOnRow(row);\n    try{", save)
+
+    def test_a_saved_row_says_which_group_it_was_put_in_or_taken_out_of(self):
+        self.assertIn("now.group ? 'put in the group ' + groupName(+now.group) : 'taken out of its group';", self.part("savedWords"))
+
+    def test_what_a_row_says_after_a_save_is_put_on_the_page_as_text_never_as_html(self):
+        # It can hold the name that was just typed.
+        said = self.part("sayOnRow")
+        self.assertIn("if(row.said.textContent !== text) row.said.textContent = text;", said)
+        for name in ("sayOnRow", "saveNamingRow", "namingChanged", "savedWords", "notSavedWords"):
+            self.assertNotIn("innerHTML", self.part(name), name)
+
+    def test_what_a_row_says_after_a_save_is_read_out_by_screen_readers(self):
+        self.assertIn('<p class="meta naming-said" role="status"></p>', self.part("namingRowFrame"))
+
+    def test_a_saved_row_stays_where_it_is_marked_with_its_name(self):
+        # Nothing takes a named row away: it is drawn from its device's entry like any other.
+        self.assertNotIn("needsNaming", self.part("drawNamingRow"))
+        self.assertNotIn("delete(", self.part("drawNaming"))
+
+    def test_a_row_goes_by_what_it_just_saved_until_the_pis_list_agrees(self):
+        # A list read by the Pi a moment before the save must not show the device unnamed again.
+        own = self.part("withOwnSave")
+        self.assertIn("const d = withOwnSave(row, card), here = document.activeElement;", self.part("drawNamingRow"))
+        self.assertIn("const agrees = !!d && nameToSend(d.name) === k.name && group === k.group;", own)
+        self.assertIn("const group = d && d.group ? String(d.group) : '';", own)
+        self.assertIn("if(agrees){ row.kept = null; return d; }", own)
+        self.assertIn("return d ? Object.assign({}, d, {name:k.name, group:k.group ? +k.group : null}) : d;", own)
+        self.assertIn("row.kept = {name:now.name, group:now.group, until:Date.now() + OWN_SAVE_FOR};", self.part("saveNamingRow"))
+
+    def test_a_row_goes_by_its_own_save_for_ten_seconds(self):
+        # Long enough for a list that was already on its way, and the one after it.
+        self.assertIn("const OWN_SAVE_FOR = 10000;", self.page)
+        self.assertIn("if(Date.now() > k.until){", self.part("withOwnSave"))
+
+    def test_a_row_says_so_when_the_pi_answered_saved_and_its_list_never_agreed(self):
+        # Changed from another browser meanwhile, or a Pi that answered "saved" and kept nothing:
+        # the row must not go on saying "Named ...".
+        own = self.code("withOwnSave")
+        self.assertLess(own.index("if(Date.now() > k.until){"), own.index("row.note = {text:NAMING_NOT_KEPT, bad:true};"))
+        self.assertIn("const NAMING_NOT_KEPT = 'QuietNet does not list this device as it was saved here a moment ago.", self.page)
+        self.assertIn("open the device from the Devices page and rename it there.';", self.page)
+
+    def test_only_a_list_that_arrived_after_that_time_ran_out_is_believed_against_a_save(self):
+        # While the Pi is not answering, the list in hand is an old one: it must not make a row
+        # say that a name was not kept.
+        own = self.code("withOwnSave")
+        self.assertIn("if(k.late === undefined) k.late = S.devices;\n    else if(S.devices !== k.late){\n      row.kept = null;", own)
+        self.assertEqual(self.page.count("S.devices = "), 1)               # each list read from the Pi is a new one
+
+    def test_what_such_a_row_saved_stays_in_its_box_and_its_group_choice_marked_as_not_saved(self):
+        own = self.part("withOwnSave")
+        self.assertIn("if(nameToSend(d.name) !== k.name && nameToSend(row.box.value) === k.name) row.touched = true;", own)
+        self.assertIn("if(group !== k.group && row.sel.value === k.group) row.groupTouched = true;", own)
+        self.assertIn("What you saved is still here: '\n  + 'press Save to send it again.", self.page)
+
+    def test_a_save_that_fails_says_so_on_its_own_row(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("}catch(e){ failed = e; }", save)
+        self.assertIn("row.note = failed ? {text:notSavedWords(failed, was, now), bad:true}", save)
+        self.assertIn("row.said.classList.toggle('err-text', row.gone || (!row.saving && !!row.note && row.note.bad));", self.part("sayOnRow"))
+
+    def test_a_save_that_fails_opens_no_pop_up_and_leaves_the_keyboard_where_it_was(self):
+        save = self.code("saveNamingRow")
+        for moved in ("oops(", "ask(", ".blur(", ".focus("):
+            self.assertNotIn(moved, save, moved)
+
+    def test_a_save_that_fails_leaves_what_was_typed_and_chosen_as_it_is(self):
+        save = self.code("saveNamingRow")
+        self.assertNotRegex(save, r"\.value\s*=(?!=)")
+        self.assertNotIn("touched = false", save.split("if(now.name !== was.name && row.box.value === typed)")[0])
+
+    def test_a_pi_that_does_not_answer_is_said_in_plain_words_not_the_browsers(self):
+        self.assertIn(": 'QuietNet did not answer. Check that it is running.';", self.part("whyNotSaved"))
+
+    def test_a_refusal_is_said_in_the_pis_own_words(self):
+        self.assertIn("return e && e.status ? String(e.message || 'QuietNet refused it.')", self.part("whyNotSaved"))
+
+    def test_a_failed_save_says_that_what_was_entered_is_still_there_and_what_to_do(self):
+        self.assertIn("+ whyNotSaved(e) + ' What you entered is still here: press Save to try again.';", self.part("notSavedWords"))
+
+    def test_when_the_name_was_saved_and_the_group_was_not_the_row_says_which(self):
+        self.assertIn("return (now.name !== was.name ? 'The name was saved, but the group was not changed. ' : 'Not saved. ')",
+                      self.part("notSavedWords"))
+
+    def test_typing_again_after_a_failed_save_puts_its_message_away(self):
+        self.assertIn("row.note = null;", self.part("namingChanged"))
+
+    def test_the_save_button_pressed_with_nothing_to_send_says_so(self):
+        self.assertIn("row.note = {text:row.name ? 'Nothing has changed since this was saved.' : 'Type a name in the box first.', bad:false};",
+                      self.part("saveNamingRow"))
+
+    # ----- a device named elsewhere, merged or forgotten while the view is open
+
+    def test_a_row_whose_device_is_no_longer_listed_says_so(self):
+        self.assertIn("row.gone = !d && !row.kept;", self.part("drawNamingRow"))
+        self.assertIn("const text = row.gone ? NAMING_GONE :", self.part("sayOnRow"))
+        self.assertIn("const NAMING_GONE = 'QuietNet no longer lists this device, so nothing can be saved for it here.", self.page)
+
+    def test_a_row_whose_device_is_no_longer_listed_sends_nothing(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("if(row.gone){ sayOnRow(row); return; }", save)
+        self.assertLess(save.index("if(row.gone){ sayOnRow(row); return; }"), save.index("changesToSend("))
+
+    def test_a_row_whose_device_is_no_longer_listed_keeps_what_was_typed_in_it(self):
+        # Everything that writes to a row's controls is inside "if(d)": with no device, nothing is written.
+        draw = self.part("drawNamingRow")
+        self.assertLess(draw.index("if(d){"), draw.index("row.box.value = should;"))
+        self.assertEqual(draw[draw.rindex("\n  }\n"):].strip(), "}\n  sayOnRow(row);\n}")
+
+    def test_a_row_whose_device_is_no_longer_listed_is_passed_over_by_enter(self):
+        self.assertIn("if(next && !next.gone)", self.part("focusNextBox"))
+
+    def test_rows_follow_their_addresses_at_every_draw_before_any_row_is_added(self):
+        # Before, so that the device an address has just been given is not handed a second row.
+        draw = self.part("drawNaming")
+        self.assertIn("  followRows(rows);\n", draw)
+        self.assertLess(draw.index("const rows = rowsIn(list)"), draw.index("followRows(rows);"))
+        self.assertLess(draw.index("followRows(rows);"), draw.index("namingList().forEach("))
+
+    def test_a_row_with_a_device_number_never_follows_an_address_to_another_device(self):
+        self.assertIn("if(deviceId(row.key) || cardOf(row.key)) return;", self.part("followRows"))
+
+    def test_a_row_for_an_address_follows_it_only_to_a_device_waiting_for_a_name_or_just_named_by_this_row(self):
+        follow = self.part("followRows")
+        self.assertIn("const ip = String(row.key).slice(1), d = S.devices.find(x => x.ip === ip);", follow)
+        self.assertIn("if(!needsNaming(d) && !(row.kept && nameToSend(d.name) === row.kept.name)) return;", follow)
+
+    def test_the_guide_for_agents_keeps_the_one_named_device_a_row_may_follow_its_address_to(self):
+        # The guide once said a row never follows its address "to a device that is already named".
+        # followRows() does, and must, when the name is the one that row has just saved: naming an
+        # address with no device yet is what gives it a number. Code tidied to match the old
+        # wording would mark every such row as no longer listed straight after its save.
+        guide = " ".join(read("AGENTS.md").split())
+        said = guide[guide.index("(`followRows()`)"):][:400]      # what the guide says straight after naming the function
+        self.assertNotIn("never to a device that is already named", said)
+        self.assertIn("never to a device that has a row already, or that is named with anything but the name this row has just saved",
+                      said)
+
+    def test_a_row_never_follows_an_address_to_a_device_that_has_a_row_already(self):
+        self.assertIn("if(!d || rows.has(keyOf(d))) return;", self.part("followRows"))
+
+    def test_a_row_that_follows_its_address_stays_in_its_place_and_saves_by_the_new_key(self):
+        follow = self.part("followRows")
+        self.assertIn("row.el.dataset.key = row.key;", follow)
+        self.assertIn("row.save.dataset.device = row.key;", follow)
+
+    def test_a_name_given_from_another_browser_goes_into_a_box_nobody_has_typed_in(self):
+        self.assertIn("row.name = nameToSend(d.name);", self.part("drawNamingRow"))
+        self.assertTrue(self.part("boxShould").startswith("function boxShould(d){ return nameToSend(d.name) ||"))
+
+    # ----- the refresh every four seconds
+
+    def test_the_frame_of_the_view_reads_nothing_that_changes(self):
+        # render() replaces a view whenever its text differs; a frame that read the state would
+        # be replaced at a refresh, and every box on the page with it.
+        frame = self.part("viewNaming")
+        self.assertNotRegex(frame, r"\b(?:S|st)\.")
+        for changing in ("cardOf(", "namingList(", "ago(", "groupChoices(", "namingTop("):
+            self.assertNotIn(changing, frame, changing)
+
+    def test_the_rows_are_brought_up_to_date_whenever_the_frame_is_on_the_page(self):
+        render = self.part("render")
+        self.assertIn("if($('namingRows')) drawNaming();", render)
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("drawNaming();"))
+
+    def test_the_timed_refresh_reaches_the_view_and_has_no_rule_of_its_own_for_it(self):
+        # Skipping the refresh while a box holds text would leave every row's facts standing still.
+        soft = "\n".join(line.split("//")[0] for line in self.part("softRender").splitlines())
+        self.assertNotIn("aming", soft)
+        self.assertIn("else if(S.tab !== 'setup' && !document.querySelector('details[open]')) render();", soft)
+
+    def test_an_open_group_choice_is_passed_over_by_the_timed_refresh_as_on_every_page(self):
+        self.assertIn("if(a && (a.id === 'addBox' || a.tagName === 'SELECT')) return;", self.part("softRender"))
+        self.assertIn('<select class="naming-group" hidden></select>', self.part("namingRowFrame"))
+
+    def test_a_rows_box_group_choice_and_button_are_put_on_the_page_once(self):
+        for kept in ('class="naming-box"', 'class="naming-group"', '<button class="btn" data-act="namesave"'):
+            self.assertEqual(self.page.count(kept), 1, kept)
+            self.assertIn(kept, self.part("namingRowFrame"))
+        self.assertEqual(self.page.count("namingRowFrame("), 2)             # where it is written, and where a new row is added
+
+    def test_only_what_a_row_says_is_drawn_again_and_only_when_its_text_has_changed(self):
+        self.assertIn("drawInto(row.info, namingFacts(d));", self.part("drawNamingRow"))
+        self.assertIn("function drawInto(el, h){ if(el && drawnIn.get(el) !== h){ el.innerHTML = h; drawnIn.set(el, h); } }", self.page)
+        self.assertEqual(self.part("drawNamingRow").count("innerHTML"), 1)  # the group choice's list, below
+
+    def test_a_box_is_written_to_only_while_nobody_has_typed_in_it_and_it_has_no_keyboard(self):
+        # Setting a box's text moves the caret, and would wipe what was typed.
+        self.assertIn("if(!row.touched && here !== row.box && row.box.value !== should) row.box.value = should;",
+                      self.part("drawNamingRow"))
+
+    def test_typing_in_any_box_marks_its_row_so_no_refresh_writes_over_it(self):
+        self.assertIn("if(e.target.classList.contains('naming-box')) namingChanged(namingRowAt(e.target), false);", self.page)
+        self.assertIn("if(group) row.groupTouched = true; else row.touched = true;", self.part("namingChanged"))
+
+    def test_a_row_stays_marked_as_typed_in_until_what_was_typed_has_been_saved(self):
+        # Every place the mark is taken off: after a save of the name, and only if the box still holds what was sent.
+        self.assertEqual(re.findall(r"^.*\btouched = false;.*$", self.section + self.drawing, re.M),
+                         ["    if(now.name !== was.name && row.box.value === typed) row.touched = false;"])
+
+    def test_choosing_a_group_is_only_noted_and_sent_when_the_row_is_saved(self):
+        self.assertIn("if(e.target.classList.contains('naming-group')){ namingChanged(namingRowAt(e.target), true); return; }", self.page)
+
+    def test_a_group_choice_that_has_the_keyboard_is_left_alone(self):
+        draw = self.part("drawNamingRow")
+        self.assertIn("if(here !== row.sel){", draw)
+        self.assertLess(draw.index("if(here !== row.sel){"), draw.index("row.sel.innerHTML = choices;"))
+        self.assertLess(draw.index("if(here !== row.sel){"), draw.index("row.sel.value = chosen;"))
+
+    def test_a_row_goes_by_the_group_the_pi_lists_its_device_in(self):
+        # Or a device already in a group would show "No group", and choosing "No group" would send nothing.
+        self.assertIn("row.group = d.group ? String(d.group) : '';", self.part("drawNamingRow"))
+
+    def test_a_group_chosen_and_since_deleted_falls_back_to_no_group(self):
+        draw = self.part("drawNamingRow")
+        self.assertIn("if(row.sel.selectedIndex < 0) row.sel.value = '';", draw)
+        self.assertLess(draw.index("if(row.sel.value !== chosen) row.sel.value = chosen;"), draw.index("if(row.sel.selectedIndex < 0)"))
+
+    def test_a_group_someone_chose_is_kept_through_a_refresh_until_it_is_saved(self):
+        self.assertIn("const chosen = row.groupTouched ? row.sel.value : row.group;", self.part("drawNamingRow"))
+
+    def test_the_group_choices_are_drawn_again_only_when_the_groups_have_changed(self):
+        self.assertIn("if(row.choices !== choices){ row.sel.innerHTML = choices; row.choices = choices; }", self.part("drawNamingRow"))
+
+    def test_the_group_choice_is_shown_only_when_the_house_has_a_group(self):
+        self.assertIn("choices = S.groups.length ? groupChoices() : '';", self.part("drawNaming"))
+        self.assertIn("row.sel.hidden = !choices;", self.part("drawNamingRow"))
+
+    def test_the_group_choice_offers_no_group_and_the_houses_groups(self):
+        self.assertIn("""return '<option value="">No group</option>' + S.groups.map(""", self.part("groupChoices"))
+
+    def test_typing_and_drawing_ask_the_pi_nothing(self):
+        for name in ("drawNaming", "drawNamingRow", "drawNamingCount", "sayOnRow", "namingChanged", "addNamingRow", "followRows",
+                     "focusNextBox", "namingFacts", "namingTop"):
+            self.assertNotIn("api(", self.part(name), name)
+            self.assertNotIn("refresh(", self.part(name), name)
+
+    def test_the_rows_are_remembered_against_the_list_itself(self):
+        # So a frame put on the page afresh, whose list is new and empty, starts with no rows.
+        self.assertIn("const namingRows = new WeakMap();", self.page)
+        self.assertIn("function rowsIn(list){ if(!namingRows.has(list)) namingRows.set(list, new Map()); return namingRows.get(list); }",
+                      self.page)
+
+    def test_a_save_that_ends_after_the_view_was_left_draws_nothing(self):
+        save = self.part("saveNamingRow")
+        self.assertIn("if(!$('namingRows') || !document.contains(row.el)) return;", save)
+        self.assertLess(save.index("!document.contains(row.el)) return;"), save.index("focusNextBox(row);"))
+
+    def test_the_list_is_fetched_again_after_a_save(self):
+        self.assertIn("if(calls.length) refresh();", self.part("saveNamingRow"))
+
+    # ----- the makers' register
+
+    def test_the_view_says_at_the_top_when_the_makers_register_is_not_downloaded(self):
+        top = self.part("namingTop")
+        self.assertIn("if(!m || m.installed) return '';", top)
+        self.assertIn("<b>Who made each device:</b> ${makersWords(m)}", top)
+        frame = self.part("viewNaming")
+        self.assertLess(frame.index('<div id="namingTop"></div>'), frame.index('id="namingRows"'))
+
+    def test_it_says_so_in_the_same_words_as_the_makers_card(self):
+        self.assertIn("const m = st.makers || {}, info = makersWords(m);", self.part("makersCard"))
+        self.assertIn(": 'Not downloaded. Cards show hardware addresses without saying whose they are.';", self.part("makersWords"))
+        self.assertEqual(self.page.count("Not downloaded. Cards show hardware addresses"), 1)
+
+    def test_it_offers_the_download_that_already_exists(self):
+        self.assertIn("""<button class="btn" data-act="getmakers" ${m.state === 'downloading' ? 'disabled' : ''}>Download the register</button>""",
+                      self.part("namingTop"))
+        self.assertEqual(self.page.count("api('/api/update-list', {list:'makers'})"), 1)
+
+    def test_an_older_pi_that_says_nothing_of_the_register_is_shown_no_notice(self):
+        top = self.part("namingTop")
+        self.assertIn("const m = (S.status || {}).makers;", top)
+        self.assertLess(top.index("if(!m || m.installed) return '';"), top.index("return `"))
+
+    def test_the_notice_is_a_part_that_every_refresh_brings_up_to_date(self):
+        self.assertIn("drawPart('namingTop', namingTop());", self.part("drawNaming"))
+
+    # ----- the three looks
+
+    def test_the_rows_are_list_rows_that_every_look_already_lays_out(self):
+        row = self.part("namingRowFrame")
+        for piece in ('<li class="item"', '<div class="top">', '<div class="info"></div>', '<div class="item-actions">'):
+            self.assertIn(piece, row)
+        for rule in (".list{", ".item{", ".item .top{", ".item-actions{", '[data-theme="calm"] #view .card.list,',
+                     '[data-theme="household"] .card.list{', '[data-theme="control"] .card.list .item:hover,'):
+            self.assertIn(rule, self.css)
+        self.assertNotIn('class="tile"', self.section)
+
+    def test_the_new_styles_use_only_colour_and_size_names_every_look_sets(self):
+        used = set(re.findall(r"var\((--[a-z0-9-]+)\)", self.styles))
+        looks = [self.css[self.css.index(start):] for start in
+                 (':root, [data-theme="calm"]{', '[data-theme="household"]{', '[data-theme="control"]{')]
+        for name in used:
+            for look in looks:
+                self.assertIn(name + ":", look[:look.index("}")], name)
+
+    def test_the_new_styles_and_markup_carry_no_fixed_colours_or_inline_styles(self):
+        self.assertNotRegex(self.styles, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertNotIn("style=", self.section)
+        self.assertNotIn(".style.", self.section + self.drawing)
+
+    def test_what_a_row_says_may_break_anywhere_to_fit_a_phones_screen(self):
+        # A long found name, a maker or an IPv6 address may have no space in it.
+        self.assertIn(".naming .item .info{flex-basis:240px;overflow-wrap:anywhere}", self.styles)
+        self.assertIn(".naming-said{margin:6px 0 0;overflow-wrap:anywhere}", self.styles)
+
+    def test_the_box_and_the_choices_give_up_room_before_the_page_grows_wider(self):
+        self.assertIn(".naming .item-actions{flex:1.5 1 360px;min-width:0}", self.styles)
+        self.assertIn(".naming-box{flex:1 1 200px}", self.styles)
+
+    def test_a_row_with_nothing_to_say_under_it_takes_no_room_for_it(self):
+        self.assertIn(".naming-said:empty{display:none}", self.styles)
+
+    def test_the_view_has_no_emoji(self):
+        self.assertNotRegex(self.section + self.drawing + self.styles, "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
+
+    def test_the_view_has_no_helper_that_watches_for_devices_waking_up(self):
+        # Held back until it has been tried against a real house: it would list several devices each time.
+        for words in ("in my hand", "wake up", "wakes up", "woke"):
+            self.assertNotIn(words, self.section + self.drawing, words)
+
+
 class DashboardThemes(unittest.TestCase):
     """The dashboard has three looks (calm, household, control), picked under Appearance and kept
     in the qn_theme cookie. These checks read the page; nothing is run in a browser."""
