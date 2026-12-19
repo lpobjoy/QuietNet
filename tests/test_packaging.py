@@ -4111,7 +4111,7 @@ class DashboardSaferSearching(unittest.TestCase):
         self.assertNotIn("safeReach(scope)", self.part("safeSearching"))
 
     def test_on_a_devices_page_the_devices_are_named_in_a_part_of_their_own(self):
-        self.assertIn("function drawDeviceRules(){ drawPart('safeReach', safeReach(scopeOf(S.device))); }", self.page)
+        self.assertIn("drawPart('safeReach', safeReach(scopeOf(S.device)));", self.part("drawDeviceRules"))
 
     def test_a_devices_page_names_them_after_every_render(self):
         render = self.part("render")
@@ -4722,8 +4722,17 @@ class DashboardFoldingCards(unittest.TestCase):
     # ----- a device's page
 
     def test_a_devices_rules_are_a_card(self):
-        self.assertIn("${foldCard('devRules', 'Rules for this device', rulesSummary(scopeOf(S.device)), "
+        self.assertIn("${foldCard('devRules', 'Rules for this device', '', "
                       "controls(scopeOf(S.device), 'this device'))}", self.part("viewDevice"))
+
+    def test_a_devices_rules_summary_is_a_part_of_its_own_brought_up_to_date_at_every_refresh(self):
+        # A soft refresh never draws a device's page again, only drawList() and drawDeviceRules():
+        # a summary in the view's text would go on saying "Nothing switched off or blocked" under
+        # a folded heading after a bedtime started or the kill switch went on from another phone.
+        self.assertIn("drawPart('foldSum-devRules', rulesSummary(scopeOf(S.device)));", self.part("drawDeviceRules"))
+
+    def test_a_devices_page_carries_no_rules_summary_in_its_own_text(self):
+        self.assertNotIn("rulesSummary", self.part("viewDevice"))
 
     def test_a_devices_addresses_are_a_card(self):
         self.assertIn("${foldCard('devDetails', 'This device\\'s addresses', detailsSummary(d), deviceDetails(d))}",
