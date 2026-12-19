@@ -91,6 +91,8 @@ class RelayCase(unittest.TestCase):
         relay.sql("DELETE FROM licence_log", commit=True)
         relay.sql("DELETE FROM pi_people", commit=True)
         relay.sql("DELETE FROM invites", commit=True)
+        relay.sql("DELETE FROM passkeys", commit=True)
+        relay.passkey_challenges.clear()
         with relay._gate_lock:
             relay._gate_noted.clear()
         self.said = []
@@ -1058,14 +1060,19 @@ class Headers(RelayCase):
     WANTED = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
               "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
-    def check(self, r, where):
-        for name, value in self.WANTED.items():
+    def check(self, r, where, policy=None):
+        """Check every protective header on the answer `r`; `policy` is the Content-Security-Policy
+        expected where it is not the usual one."""
+        for name, value in dict(self.WANTED, **({"Content-Security-Policy": policy} if policy else {})).items():
             self.assertEqual(r.getheader(name), value, "%s on %s" % (name, where))
 
     def test_every_kind_of_answer_carries_the_protective_headers(self):
         b = self.signed_in()
         pid, token = self.paired_pi(b)
-        self.check(Browser(self.port).get("/login")[2], "a page")
+        self.check(b.get("/")[2], "a page")
+        # The sign-in pages may load the relay's own passkey script, and say so in a stricter policy,
+        # which still forbids every frame.
+        self.check(Browser(self.port).get("/login")[2], "the sign-in page", relay.PASSKEY_PAGE_CSP)
         self.check(Browser(self.port).get("/healthz")[2], "json")
         self.check(Browser(self.port).get("/")[2], "a redirect")
         self.check(Browser(self.port).get("/nope")[2], "an error")

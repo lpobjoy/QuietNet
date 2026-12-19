@@ -57,6 +57,7 @@ Each of these is the only thing standing between a hostile web page, or a strang
 - **Both web servers send the frame, nosniff and referrer headers on every answer** (`end_headers`).
 - **Wrong guesses at the relay are counted and capped** (`Throttle`), and pairing codes expire.
 - **Request bodies are capped** (`MAX_BODY`) on both servers.
+- **Passkeys on the relay keep every check** (`check_new_passkey()`, `check_passkey_sign_in()`, `check_client_data()`): the type, the challenge, the exact https origin of the configured address (`passkey_site()`, never the `Host` header), `crossOrigin` not true, the hash of the relay's host name, the user-present and user-verified flags, a new passkey present when adding (with an id of at most 1023 bytes, the one the browser named, not already stored), the stored key's signature, the user handle and the sign count when signing in. Challenges are used once and run out after five minutes (`PasskeyChallenges.take()`). Only ES256 and RS256 keys, checked in full (`cose_key()`); the CBOR and DER readers stay strict. Adding or removing a passkey needs a sign-in in the last ten minutes (`recent_since()`); the password can never be removed. Every failed passkey sign-in is counted (`Throttle`) and logged without anything secret. The passkey pages allow scripts only from the relay itself (`PASSKEY_PAGE_CSP`), with nothing inline.
 
 ## Things that are easy to get wrong
 
