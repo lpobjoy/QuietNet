@@ -4696,11 +4696,19 @@ class DashboardFoldingCards(unittest.TestCase):
     def test_opening_another_device_keeps_each_card_as_it_was(self):
         self.assertEqual(self.fold_writes(self.action("open")), [])
 
-    def test_a_press_draws_nothing_again_so_the_keyboard_stays_on_the_button(self):
+    def test_a_press_draws_no_heading_again_so_the_keyboard_stays_on_the_button(self):
+        # The press draws nothing itself; the one drawing it calls, drawDeviceRules(), fills only the
+        # rules below the heading, the line under them and the summary inside the heading's button,
+        # never the heading or the button, and draws no view again.
         press = self.action("fold")
         self.assertIn("applyFolds(); },", press)
         for drawing in ("render(", "refresh(", "drawPart(", "innerHTML"):
             self.assertNotIn(drawing, press)
+        self.assertEqual(re.findall(r"\b(draw[A-Za-z]*)\(", press), ["drawDeviceRules"])
+        rules = self.part("drawDeviceRules")
+        self.assertEqual(sorted(re.findall(r"drawPart\('([^']+)'", rules)), ["deviceRules", "foldSum-devRules", "safeReach"])
+        for drawing in ("render(", "refresh(", "innerHTML", "foldHead(", "foldCard("):
+            self.assertNotIn(drawing, rules)
 
     def test_a_press_on_an_unknown_kind_of_card_changes_nothing(self):
         self.assertIn("if(!Object.prototype.hasOwnProperty.call(FOLD_START, d.fold)) return;", self.action("fold"))
@@ -5053,15 +5061,16 @@ class DashboardFoldingCardsAttackReview(unittest.TestCase):
 
     def test_the_groups_lists_frame_holds_nothing_that_changes_but_each_groups_id_and_name(self):
         frame = self.part("viewGroups")
-        for word in ("groupBlocked(", "groupOnNow(", "groupNotHere(", "groupBadges(", "g.off", "members.length",
-                     "newDeviceCard(", "S.schedules", "S.status"):
+        for word in ("groupCount(", "groupBlocked(", "groupOnNow(", "groupNotHere(", "groupBadges(", "g.off",
+                     "members.length", "newDeviceCard(", "S.schedules", "S.status"):
             self.assertNotIn(word, frame, word)
 
     def test_each_tiles_words_are_parts_of_their_own(self):
         frame, draw = self.part("viewGroups"), self.part("drawGroups")
         for part, words in (("groupTileCount", "groupCount(g)"), ("groupTileFigs", "groupBlocked(g)"),
                             ("groupTileBadges", "groupBadges(g)")):
-            self.assertIn('id="%s-${esc(g.id)}"' % part, frame)
+            # The part is put on the page empty: whatever it says is drawPart()'s alone.
+            self.assertRegex(frame, r'id="%s-\$\{esc\(g\.id\)\}"></span>' % part)
             self.assertIn("drawPart('%s-' + g.id, %s);" % (part, words), draw)
 
     def test_the_card_below_the_groups_is_a_part_of_its_own(self):
