@@ -91,6 +91,8 @@ class RelayCase(unittest.TestCase):
         relay.sql("DELETE FROM licence_log", commit=True)
         relay.sql("DELETE FROM pi_people", commit=True)
         relay.sql("DELETE FROM invites", commit=True)
+        relay.sql("DELETE FROM passkeys", commit=True)
+        relay.passkey_challenges.clear()
         with relay._gate_lock:
             relay._gate_noted.clear()
         self.said = []
@@ -1058,14 +1060,19 @@ class Headers(RelayCase):
     WANTED = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
               "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
-    def check(self, r, where):
-        for name, value in self.WANTED.items():
+    def check(self, r, where, policy=None):
+        """Check every protective header on the answer `r`; `policy` is the Content-Security-Policy
+        expected where it is not the usual one."""
+        for name, value in dict(self.WANTED, **({"Content-Security-Policy": policy} if policy else {})).items():
             self.assertEqual(r.getheader(name), value, "%s on %s" % (name, where))
 
     def test_every_kind_of_answer_carries_the_protective_headers(self):
         b = self.signed_in()
         pid, token = self.paired_pi(b)
-        self.check(Browser(self.port).get("/login")[2], "a page")
+        self.check(b.get("/")[2], "a page")
+        # The sign-in pages may load the relay's own passkey script, and say so in a stricter policy,
+        # which still forbids every frame.
+        self.check(Browser(self.port).get("/login")[2], "the sign-in page", relay.PASSKEY_PAGE_CSP)
         self.check(Browser(self.port).get("/healthz")[2], "json")
         self.check(Browser(self.port).get("/")[2], "a redirect")
         self.check(Browser(self.port).get("/nope")[2], "an error")
@@ -1103,11 +1110,106 @@ class ThrottleLogic(unittest.TestCase):
         t.clear("x")
         self.assertFalse(t.blocked("x", (1, 60)))
 
-    def test_memory_stays_bounded_under_a_flood_of_names(self):
+    def test_memory_stays_bounded_under_a_flood_of_names_from_many_addresses(self):
         t = relay.Throttle()
-        for i in range(10050):
+        for i in range(30000):
+            t.fail("passkey-tries-from:2001:db8:%x:%x::/64" % (i >> 16, i & 0xffff))
+        self.assertLessEqual(len(t.failures), relay.Throttle.MAX_NAMES + 1)
+
+
+def flood_from_many_addresses(t, count=10001):
+    """Count one sign-in begun from each of `count` different IPv6 blocks (one name each per address), as
+    someone holding a large block of addresses can, into the Throttle `t`."""
+    for i in range(count):
+        t.fail("passkey-tries-from:2001:db8:%x:%x::/64" % (i >> 16, i & 0xffff))
+
+
+class ThrottleUnderAFlood(unittest.TestCase):
+    """A flood of names per network address never makes Throttle forget a limit per account or an
+    overall limit that still counts, and memory stays bounded."""
+
+    def blocked_after_a_flood(self, name, limit):
+        """Reach `limit` under `name`, flood the Throttle with more than MAX_NAMES names from different
+        addresses, and say whether `name` is still blocked."""
+        t = relay.Throttle()
+        for _ in range(limit[0]):
+            t.fail(name)
+        self.assertTrue(t.blocked(name, limit))
+        flood_from_many_addresses(t)
+        return t.blocked(name, limit)
+
+    def test_a_flood_from_many_addresses_never_frees_an_accounts_wrong_password_limit(self):
+        self.assertTrue(self.blocked_after_a_flood("login:lewis@example.com", relay.LOGIN_LIMIT_PER_EMAIL))
+
+    def test_a_flood_from_many_addresses_never_frees_an_accounts_limit_on_sign_ins(self):
+        self.assertTrue(self.blocked_after_a_flood("login-tries:lewis@example.com", relay.LOGIN_TRIES_PER_EMAIL))
+
+    def test_a_flood_from_many_addresses_never_frees_the_overall_wrong_password_limit(self):
+        self.assertTrue(self.blocked_after_a_flood("login", relay.LOGIN_LIMIT_OVERALL))
+
+    def test_a_flood_from_many_addresses_never_frees_the_overall_pairing_limit(self):
+        self.assertTrue(self.blocked_after_a_flood("pair", relay.PAIR_LIMIT_OVERALL))
+
+    def test_a_flood_from_many_addresses_never_frees_the_overall_invite_limit(self):
+        self.assertTrue(self.blocked_after_a_flood("invite", relay.INVITE_LIMIT_OVERALL))
+
+    def test_a_flood_from_many_addresses_never_frees_the_overall_sign_up_limit(self):
+        self.assertTrue(self.blocked_after_a_flood("signup", relay.SIGNUP_LIMIT_OVERALL))
+
+    def test_a_flood_from_many_addresses_never_frees_the_overall_limit_on_passkey_sign_ins_begun(self):
+        self.assertTrue(self.blocked_after_a_flood("passkey-tries", relay.PASSKEY_TRIES_OVERALL))
+
+    def test_names_that_can_no_longer_count_are_forgotten_first_whatever_their_kind(self):
+        t = relay.Throttle()
+        t.failures["login:old@example.com"] = [time.time() - relay.LOGIN_LIMIT_PER_EMAIL[1] - 60]
+        t.failures["signup"] = [time.time() - relay.SIGNUP_LIMIT_OVERALL[1] - 60]
+        flood_from_many_addresses(t)
+        self.assertNotIn("login:old@example.com", t.failures)
+        self.assertNotIn("signup", t.failures)
+
+    def test_names_from_addresses_are_forgotten_the_one_used_longest_ago_first(self):
+        t = relay.Throttle()
+        t.MAX_NAMES = 10
+        for i in range(11):
+            t.fail("pair-from:192.0.2.%d" % i)
+            t.failures["pair-from:192.0.2.%d" % i][-1] = time.time() - 100 + i   # each used a second after the one before
+        t.fail("pair-from:192.0.2.99")
+        self.assertEqual(sorted(t.failures), sorted(["pair-from:192.0.2.%d" % i for i in (6, 7, 8, 9, 10, 99)]))
+
+    def test_names_per_account_still_counting_are_kept_however_many_there_are(self):
+        t = relay.Throttle()
+        t.MAX_NAMES = 10
+        for i in range(30):
             t.fail("login:made-up-%d@example.com" % i)
-        self.assertLessEqual(len(t.failures), 10001)
+        self.assertEqual(len(t.failures), 30)
+
+    def test_tidying_happens_once_in_many_new_names_however_many_are_kept(self):
+        t = relay.Throttle()
+        t.MAX_NAMES = 10
+        for i in range(30):
+            t.fail("login:made-up-%d@example.com" % i)
+        tidied = []
+        real = t.tidy
+        t.tidy = lambda now: tidied.append(now) or real(now)
+        for i in range(4):
+            t.fail("pair-from:192.0.2.%d" % i)
+        self.assertEqual(tidied, [])
+
+    def test_every_name_the_relay_counts_under_has_a_kind(self):
+        with open(relay.__file__, encoding="utf-8") as f:
+            source = f.read()
+        used = set(re.findall(r'throttle\.(?:fail|blocked|clear)\(\s*"([^"%]*)', source))
+        used |= set(re.findall(r'name = "([a-z-]+:)%d"', source))         # the rescue button's, kept in a variable
+        self.assertIn("rescue:", used)
+        self.assertGreaterEqual(len(used), len(relay.THROTTLE_NAMES))
+        for name in used:
+            self.assertIn(name, relay.THROTTLE_NAMES, name)
+
+    def test_a_name_from_an_ipv6_address_is_one_per_address(self):
+        self.assertEqual(relay.throttle_kind("pair-from:2001:db8::/64")[0], "address")
+
+    def test_a_name_nobody_listed_is_kept_like_an_accounts_for_a_day(self):
+        self.assertEqual(relay.throttle_kind("made-up:1"), ("account", relay.Throttle.KEEP_SECONDS))
 
 
 class GuessLimits(RelayCase):
@@ -1637,6 +1739,25 @@ class SignInCost(RelayCase):
             self.assertEqual(self.login(headers={"Cookie": marker.split(";")[0]})[0], 303)
         self.assertEqual(self.login(headers={"Cookie": marker.split(";")[0]})[0], 429)
 
+    def test_a_sign_in_turned_away_busy_counts_towards_the_overall_limit(self):
+        self.limit("password_checks", threading.BoundedSemaphore(1))
+        self.limit("PASSWORD_CHECK_WAIT", 0.1)
+        relay.password_checks.acquire()                 # another sign-in is checking a password right now
+        self.addCleanup(relay.password_checks.release)
+        self.assertEqual(self.login("made-up@example.com")[0], 503)
+        self.assertEqual(len(relay.throttle.failures.get("login", [])), 1)
+
+    def test_a_sign_in_turned_away_busy_from_a_browser_that_signed_in_before_is_not_counted_overall(self):
+        self.signed_in()
+        _, _, r = self.login()
+        marker = [v for k, v in r.getheaders() if k.lower() == "set-cookie" and v.startswith("qn_known=")][0]
+        self.limit("password_checks", threading.BoundedSemaphore(1))
+        self.limit("PASSWORD_CHECK_WAIT", 0.1)
+        relay.password_checks.acquire()                 # another sign-in is checking a password right now
+        self.addCleanup(relay.password_checks.release)
+        self.assertEqual(self.login(headers={"Cookie": marker.split(";")[0]})[0], 503)
+        self.assertEqual(len(relay.throttle.failures.get("login", [])), 0)
+
     def test_only_a_few_passwords_are_checked_at_once(self):
         self.signed_in()
         self.limit("password_checks", threading.BoundedSemaphore(1))
@@ -1998,7 +2119,8 @@ class LimitsSurviveARestart(RelayCase):
         self.limit_throttle_names(4)
         t = relay.Throttle(persist=True)
         for i in range(6):
-            t.fail("n%d" % i)
+            t.fail("pair-from:192.0.2.%d" % i)
+        self.assertLess(len(t.failures), 6)
         self.assertEqual(relay.sql("SELECT COUNT(*) FROM throttle", one=True)[0], len(t.failures))
 
     def limit_throttle_names(self, most):
