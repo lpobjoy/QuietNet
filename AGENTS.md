@@ -49,7 +49,7 @@ Each of these is the only thing standing between a hostile web page, or a strang
 
 - **The dashboard listens on `127.0.0.1` only and refuses any `Host` but localhost** (`Web.local_only`). Do not bind it to the home network or accept other host names.
 - **Dashboard changes must arrive as JSON** (`Web.do_POST`). Do not accept form-encoded or plain-text bodies; that is the defence against forged cross-site requests.
-- **Every relay handler that acts for a person starts with `user()` or `my_pi()`.** `my_pi()` is what keeps one account away from another's Pi.
+- **Every relay handler that acts for a person starts with `user()`, `my_pi()` or `owned_pi()`.** `my_pi()` is what keeps one account away from another's Pi: an account reaches only a Pi it owns or that its owner gave it access to (`pi_people`). Owner-only actions (adding or removing people, invite links, removing the Pi, and anything else that changes who can reach it) go through `owned_pi()`; the list of which handler uses which is in docs/ARCHITECTURE.md, "People given access".
 - **Relayed API calls must carry the `X-QuietNet: 1` header** (`Relay.pi_request`).
 - **Every value put into HTML is escaped**: `esc()` or `num()` in the dashboard, `html.escape()` in the relay. This includes ids and counts.
 - **Nothing reaches a firewall rule unvalidated.** The address to steer comes from the live neighbour table and goes through `ipaddress.IPv4Address` (`live_cut_devices()`, and again in the enforcer); addresses to drop come only from parsed DNS answers.
@@ -94,6 +94,7 @@ Each of these is the only thing standing between a hostile web page, or a strang
 - **Python 3.9 must still work** for the programs: the macOS launcher prefers the Python that Apple supplies. Avoid newer syntax such as `match` or `X | Y` type hints at run time.
 - **A test removes every temporary file or folder it makes**, with the removal named on the next line (`self.addCleanup(shutil.rmtree, folder, True)`). A test enforces this. See "Writing more" in `docs/TESTING.md`.
 - **A test must not depend on the time of day or on a sleep being long enough.** For a schedule that is in force now, use `in_force_now()` from `tests/test_quietnet.py`, never a fixed window such as 00:00 to 23:59. See "Writing more" in `docs/TESTING.md`.
+- **A Pi's row says who owns it, not who is asking.** `my_pi()` returns the Pi for someone the owner gave access to as well, so its second field (`pi[1]`) is the owner. Licence decisions read the owner's licence; seats, counts and account-wide settings go by `user()`. A new action on a Pi is owner-only (`owned_pi()`) unless it is something a person given access is meant to do; add it to the list in docs/ARCHITECTURE.md either way. An account made through an invite link while sign-up is not open (`users.invited`) adds no QuietNet of its own until sign-up is open (`may_add_pis()`, asked by `new_pi()` and `add_pi_section()`): owning nothing, it can invite nobody, so a chain of links can't open `first` or `closed` to strangers; anything new that makes a Pi for an account must ask it too. A call for a Pi an account can't reach gets the same answer whether the Pi exists or not (`NO_ACCESS`, `404`).
 
 ## Working method
 
