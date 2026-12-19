@@ -440,10 +440,11 @@ class Groups(Api):
 
     def test_a_groups_blocked_services_are_listed_in_the_order_of_their_names(self):
         gid = self.kids()
-        for service in ("youtube", "tiktok", "fortnite", "roblox"):
+        for service in ("youtube", "twitter", "whatsapp", "playstation"):
             self.ok("/api/service-block", {"scope": "group:%d" % gid, "service": service, "on": True})
-        # Fortnite / Epic Games, Roblox, TikTok, YouTube: by name, not by id or by when it was blocked.
-        self.assertEqual(self.get("/api/groups")[1][0]["blocked"], ["fortnite", "roblox", "tiktok", "youtube"])
+        # PlayStation Network, WhatsApp, X / Twitter, YouTube: by name. By id (playstation, twitter,
+        # whatsapp, youtube) or by when each was blocked, the order differs.
+        self.assertEqual(self.get("/api/groups")[1][0]["blocked"], ["playstation", "whatsapp", "twitter", "youtube"])
 
     def test_a_groups_blocked_services_leave_out_those_blocked_for_the_whole_house(self):
         gid = self.kids()

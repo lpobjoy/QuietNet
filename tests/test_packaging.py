@@ -3804,7 +3804,17 @@ class DashboardBedtimeEase(unittest.TestCase):
         self.assertNotRegex(frame, r"(?i)bedtime|ease|schedul")
 
     def test_in_the_calm_look_the_top_parts_first_card_keeps_its_line_below_the_notice(self):
-        self.assertIn('[data-theme="calm"] #homeSchedules:not(:empty)+#homeTop .card:first-child{border-top:1px solid '
+        # The joined notice's part always stands between the two, so the rule must look past it
+        # (~): with "+" it could never match, and the card would sit against the notice.
+        frame = self.part("viewHome")
+        between = frame[frame.index('<div id="homeSchedules"></div>'):frame.index('<div id="homeTop"></div>')]
+        self.assertIn('<div id="homeJoined"></div>', between)
+        self.assertIn('[data-theme="calm"] #homeSchedules:not(:empty)~#homeTop .card:first-child,', self.page)
+        self.assertNotIn('#homeSchedules:not(:empty)+#homeTop', self.page)
+
+    def test_in_the_calm_look_the_top_parts_first_card_keeps_its_line_below_the_joined_notice(self):
+        self.assertIn('<div id="homeJoined"></div>\n  <div id="homeTop"></div>', self.part("viewHome"))
+        self.assertIn('[data-theme="calm"] #homeJoined:not(:empty)+#homeTop .card:first-child{border-top:1px solid '
                       'var(--line-2);padding-top:16px}', self.page)
 
     def test_the_home_notice_carries_the_same_buttons(self):
@@ -4591,6 +4601,12 @@ class DashboardFoldingCards(unittest.TestCase):
         start = self.page.index("\n  %s(" % name) + 1
         return self.page[start:self.page.index("\n", start)]
 
+    @staticmethod
+    def fold_writes(script):
+        """Every write to S.fold in this script, of one kind of card or of the whole (an
+        assignment, a delete or an Object.assign), in order: a mention in a comment is not one."""
+        return re.findall(r"S\.fold\s*(?:\[[^\]]+\])?\s*=(?!=)|delete\s+S\.fold|Object\.assign\(\s*S\.fold", script)
+
     # ----- the heading: a button that says whether it is open and what it opens
 
     def test_a_cards_heading_is_a_button_inside_a_heading(self):
@@ -4647,6 +4663,9 @@ class DashboardFoldingCards(unittest.TestCase):
         self.assertIn("b.setAttribute('aria-expanded', want)", folds)
         self.assertIn("body.hidden = !open;", folds)
 
+    def test_an_open_cards_button_says_it_is_expanded_and_a_folded_ones_that_it_is_not(self):
+        self.assertIn("want = open ? 'true' : 'false';", self.part("applyFolds"))
+
     def test_every_drawing_sets_the_cards_after_it_has_drawn(self):
         render = self.part("render")
         self.assertLess(render.index("$('view').innerHTML = v;"), render.index("applyFolds();"))
@@ -4661,12 +4680,19 @@ class DashboardFoldingCards(unittest.TestCase):
                 self.assertNotIn(word, self.part(name), name)
 
     def test_only_a_press_and_the_first_look_change_whether_a_card_is_open(self):
-        self.assertEqual(len(re.findall(r"S\.fold\[[^\]]+\] =", self.page)), 2)
+        # Every write to S.fold, of one kind or of the whole: a reset anywhere (in render(), say,
+        # which every refresh goes through) would put each card back to its start.
+        self.assertEqual(self.fold_writes(self.page), ["S.fold[kind] =", "S.fold[d.fold] ="])
+        self.assertIn("S.fold[kind] = start === 'wide' ? !phone : !!start;", self.part("foldOpen"))
         self.assertIn("S.fold[d.fold] = !foldOpen(d.fold);", self.action("fold"))
 
     def test_no_refresh_folds_or_unfolds_a_card(self):
-        for name in ("refresh", "softRender", "drawList", "drawGroup", "drawHome"):
-            self.assertNotIn("S.fold", self.part(name), name)
+        # render() is in the list: every refresh of the home page and a group's page goes through it.
+        for name in ("render", "refresh", "softRender", "drawList", "drawGroup", "drawHome"):
+            self.assertEqual(self.fold_writes(self.part(name)), [], name)
+
+    def test_opening_another_device_keeps_each_card_as_it_was(self):
+        self.assertEqual(self.fold_writes(self.action("open")), [])
 
     def test_a_press_draws_nothing_again_so_the_keyboard_stays_on_the_button(self):
         press = self.action("fold")
@@ -4713,9 +4739,17 @@ class DashboardFoldingCards(unittest.TestCase):
 
     def test_the_activity_summary_counts_the_sites_and_those_blocked(self):
         summary = self.part("activitySummary")
-        self.assertIn("const n = S.activity.length, b = S.activity.filter(g => g.b || g.some_blocked).length;", summary)
+        self.assertIn("const n = S.activity.length, b = S.activity.filter(g => Number(g.nb) > 0).length;", summary)
         self.assertIn("return esc('Contacted ' + num(n) + (n === 1 ? ' site ' : ' sites ') + when + (b ? ', ' + num(b) + ' of them blocked' : ''));",
                       summary)
+
+    def test_the_activity_summary_counts_what_was_refused_in_the_period_not_what_todays_rules_would_refuse(self):
+        # g.b and g.some_blocked are today's rules: with the internet off or a bedtime in force they
+        # are true of every site, though every lookup in the period was answered.
+        summary = self.part("activitySummary")
+        self.assertIn("g => Number(g.nb) > 0", summary)
+        for today in ("g.b", "some_blocked"):
+            self.assertNotIn(today, summary, today)
 
     def test_the_activity_summary_says_nothing_until_the_pi_has_answered(self):
         self.assertIn("if(S.activityFor !== S.device + '|' + S.hours) return '';", self.part("activitySummary"))
@@ -4802,6 +4836,20 @@ class DashboardFoldingCards(unittest.TestCase):
     def test_the_devices_summary_says_no_record_when_none_has_asked(self):
         self.assertIn("' asking QuietNet in the last day'", self.part("membersSummary"))
         self.assertIn("', no record of '", self.part("membersSummary"))
+
+    def test_the_devices_summary_says_how_many_members_are_not_counted(self):
+        # This computer and the router are in the total but never counted (coverageCounts).
+        summary = self.part("membersSummary")
+        self.assertIn("const aside = members.length - n.all;", summary)
+        self.assertIn("start = said + ', ' + num(aside) + ' not counted, ';", summary)
+
+    def test_the_devices_summary_words_only_the_counted_members_as_asking_or_not(self):
+        # "2 devices, 1 not counted, no record of the other asking...", never "no record of it",
+        # which could be either of the two.
+        summary = self.part("membersSummary")
+        self.assertIn("const rest = n.all === 1 ? 'the other' : 'the other ' + num(n.all)", summary)
+        self.assertIn("if(!n.using) return start + 'no record of ' + rest + ' asking QuietNet in the last day';", summary)
+        self.assertIn("return start + num(n.using) + ' of ' + rest + ' asked QuietNet in the last day';", summary)
 
     def test_the_devices_summary_writes_its_numbers_with_num(self):
         summary = self.part("membersSummary")
