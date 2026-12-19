@@ -89,6 +89,8 @@ class RelayCase(unittest.TestCase):
         relay.sql("DELETE FROM pis", commit=True)
         relay.sql("DELETE FROM licences", commit=True)
         relay.sql("DELETE FROM licence_log", commit=True)
+        relay.sql("DELETE FROM pi_people", commit=True)
+        relay.sql("DELETE FROM invites", commit=True)
         with relay._gate_lock:
             relay._gate_noted.clear()
         self.said = []
