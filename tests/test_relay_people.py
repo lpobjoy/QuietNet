@@ -10,13 +10,13 @@ the relay runs on a spare port on this computer with a throwaway data folder, an
 its calls. Nothing leaves this machine.
 """
 import io
+import json
 import os
 import re
 import shutil
 import sqlite3
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest import mock
@@ -185,6 +185,11 @@ class OlderDatabase(unittest.TestCase):
             relay.sql("INSERT INTO pi_people(pi_id,user_id,added_by,added_at) VALUES('p1',2,1,6.0)", commit=True)
         relay.db.rollback()
 
+    def test_an_older_database_gains_the_invited_mark_with_every_account_unmarked(self):
+        self.old_database()
+        relay.init_db()
+        self.assertEqual(relay.sql("SELECT id, invited FROM users"), [(1, 0)])
+
 
 # ------------------------------------------------------------------ making an invite
 
@@ -253,6 +258,27 @@ class MakingInvites(PeopleCase):
         self.invite()
         self.assertEqual(len(self.invite_rows()), 1)
 
+    def test_an_owner_cannot_cancel_another_quietnets_invite_by_its_number(self):
+        self.invite()
+        iid = relay.sql("SELECT id FROM invites", one=True)[0]
+        pat = self.account("pat@example.com")
+        pats_pi, _ = self.paired_pi(pat, "Pat Pi")
+        pat.post("/pis/%s/invite/cancel" % pats_pi, form={"invite": str(iid)})
+        self.assertEqual(self.invite_rows()[0][3], 0)
+
+    def test_a_run_out_link_is_not_listed_on_the_people_page(self):
+        self.invite()
+        relay.sql("UPDATE invites SET made_at=made_at-?", (48 * HOUR,), commit=True)
+        text = self.owner.get("/pis/%s/people" % self.pid)[1]
+        self.assertNotIn('action="/pis/%s/invite/cancel"' % self.pid, text)
+        self.assertNotIn("Invite links not yet used", text)
+
+    def test_a_run_out_link_does_not_count_towards_the_open_links_cap(self):
+        self.limit("MAX_OPEN_INVITES", 1)
+        self.invite()
+        relay.sql("UPDATE invites SET made_at=made_at-?", (48 * HOUR,), commit=True)
+        self.assertEqual(self.owner.post("/pis/%s/invite" % self.pid)[0], 200)
+
 
 # ------------------------------------------------------------------ opening and accepting an invite
 
@@ -295,15 +321,36 @@ class AcceptingInvites(PeopleCase):
         self.assertIn("This invite link has already been used.", text)
         self.assertEqual(self.people_rows(), [self.uid("sam@example.com")])
 
-    def test_two_people_accepting_one_invite_at_once_give_access_to_one(self):
+    def used_after_its_check(self):
+        """A stand-in for Relay.find_invite that finds the invite as it is, then has it used by
+        someone else straight after, as a second Accept landing between the check and the write
+        would. Use it as `with self.used_after_its_check():`. No timing is involved."""
+        real = relay.Relay.find_invite
+
+        def find_then_used(handler, secret):
+            """Look the invite up, then mark it used behind the handler's back."""
+            found = real(handler, secret)
+            relay.sql("UPDATE invites SET used_at=?, used_by=0", (time.time(),), commit=True)
+            return found
+        return mock.patch.object(relay.Relay, "find_invite", find_then_used)
+
+    def test_an_invite_used_between_its_check_and_accept_gives_no_access(self):
         secret = self.invite()
-        browsers = [self.account("p%d@example.com" % n) for n in range(4)]
-        threads = [threading.Thread(target=self.accept, args=(b, secret), daemon=True) for b in browsers]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(10)
-        self.assertEqual(len(self.people_rows()), 1)
+        b = self.account("sam@example.com")
+        with self.used_after_its_check():
+            status, text, _ = self.accept(b, secret)
+        self.assertEqual(status, 410)
+        self.assertIn("This invite link has already been used.", text)
+        self.assertEqual(self.people_rows(), [])
+
+    def test_an_invite_used_between_its_check_and_sign_up_makes_no_account(self):
+        secret = self.invite()
+        with self.used_after_its_check():
+            status = Browser(self.port).post("/invite/signup", form={"invite": secret, "email": "sam@example.com",
+                                                                     "password": PASSWORD})[0]
+        self.assertEqual(status, 410)
+        self.assertIsNone(relay.sql("SELECT id FROM users WHERE email='sam@example.com'", one=True))
+        self.assertEqual(self.people_rows(), [])
 
     def test_an_invite_that_has_run_out_is_refused(self):
         secret = self.invite()
@@ -431,6 +478,13 @@ class AcceptingInvites(PeopleCase):
         self.assertEqual(status, 409)
         self.assertEqual(len(self.people_rows()), 1)
 
+    def test_a_person_already_given_access_opening_a_link_is_told_so(self):
+        b = self.given_access()
+        status, text, _ = b.get("/invite/" + self.invite())
+        self.assertEqual(status, 200)
+        self.assertIn("You can already reach Home Pi, so there is nothing to accept.", text)
+        self.assertNotIn('action="/invite/accept"', text)
+
 
 # ------------------------------------------------------------------ signed out: signing in or a new account
 
@@ -556,6 +610,16 @@ class SignedOutInvites(PeopleCase):
         Browser(self.port).post("/invite/signup", form={"invite": self.invite(), "email": "sam@example.com",
                                                         "password": "short"})
         self.assertIsNone(relay.sql("SELECT id FROM users WHERE email='sam@example.com'", one=True))
+
+    def test_no_account_is_made_through_an_invite_once_the_quietnet_has_as_many_people_as_it_may(self):
+        self.limit("MAX_PEOPLE_PER_PI", 1)
+        secret = self.invite()
+        self.given_access()
+        status = Browser(self.port).post("/invite/signup", form={"invite": secret, "email": "alex@example.com",
+                                                                 "password": PASSWORD})[0]
+        self.assertEqual(status, 409)
+        self.assertIsNone(relay.sql("SELECT id FROM users WHERE email='alex@example.com'", one=True))
+        self.assertEqual(len(self.people_rows()), 1)
 
     def test_making_an_account_through_an_invite_writes_a_log_line(self):
         Browser(self.port).post("/invite/signup", form={"invite": self.invite(), "email": "sam@example.com",
@@ -731,6 +795,21 @@ class TheOwnersLicence(PeopleCase):
         self.licence("sam@example.com", state="active")
         self.assertIn("Remote access paused, shared by lewis@example.com", b.get("/")[1])
 
+    def test_the_paused_page_for_a_person_given_access_does_not_say_their_account_has_no_licence(self):
+        b = self.given_access()
+        relay.sql("DELETE FROM licences WHERE user_id=?", (self.uid(),), commit=True)
+        self.licence("sam@example.com", state="active")
+        text = b.get("/pi/%s/" % self.pid)[1]
+        self.assertNotIn("This account has no QuietNet licence", text)
+        self.assertIn("because its owner has no QuietNet licence", text)
+
+    def test_the_paused_page_for_a_person_given_access_says_the_owners_licence_ended(self):
+        b = self.given_access()
+        self.licence(state="expired", period_end=time.time() - 30 * 86400)
+        text = b.get("/pi/%s/" % self.pid)[1]
+        self.assertNotIn("Your QuietNet licence", text)
+        self.assertIn("because its owner&#x27;s licence ended on", text)
+
 
 # ------------------------------------------------------------------ taking access away
 
@@ -836,6 +915,38 @@ class TakingAccessAway(PeopleCase):
         self.assertEqual((self.people_rows(first), self.people_rows(second)), ([], [self.uid("sam@example.com")]))
         self.assertEqual(b.get("/pi/%s/" % second)[0], 200)
 
+    def test_the_same_pi_paired_again_keeps_its_open_invite_links(self):
+        status, _, first = self.pair(self.owner, "Den Pi", install=INSTALL)
+        self.assertEqual(status, 200)
+        secret = self.invite(pid=first)
+        relay.sql("UPDATE pis SET last_seen=0 WHERE id=?", (first,), commit=True)     # offline, so it may be replaced
+        status, _, second = self.pair(self.owner, "Den Pi", install=INSTALL)
+        self.assertEqual(status, 200)
+        self.assertEqual([r[0] for r in self.invite_rows()], [second])
+        status, text, _ = self.account("sam@example.com").get("/invite/" + secret)
+        self.assertEqual(status, 200)
+        self.assertIn("help manage <b>Den Pi</b>", text)
+
+    def test_leaving_one_shared_quietnet_leaves_the_others(self):
+        other, _ = self.paired_pi(self.owner, "Den Pi")
+        b = self.given_access()
+        self.accept(b, self.invite(pid=other))
+        b.post("/pis/%s/leave" % self.pid, form={"sure": "yes"})
+        self.assertEqual((self.people_rows(), self.people_rows(other)), ([], [self.uid("sam@example.com")]))
+
+    def test_a_dashboard_call_after_access_was_removed_says_so_in_words(self):
+        b = self.given_access()
+        self.owner.post("/pis/%s/people/remove" % self.pid, form={"person": self.uid("sam@example.com"), "sure": "yes"})
+        status, text, _ = b.post("/pi/%s/api/kill" % self.pid, data={"on": True}, headers=API)
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(text), {"error": relay.NO_ACCESS})
+
+    def test_a_stranger_gets_the_same_answer_for_a_pi_as_for_one_that_does_not_exist(self):
+        eve = self.account("eve@example.com")
+        there = eve.get("/pi/%s/api/status" % self.pid, headers=API)
+        missing = eve.get("/pi/%s/api/status" % ("0" * 16), headers=API)
+        self.assertEqual((there[0], there[1]), (missing[0], missing[1]))
+
 
 # ------------------------------------------------------------------ the pages
 
@@ -859,8 +970,17 @@ class PeoplePages(PeopleCase):
         self.given_access()
         text = self.owner.get("/pis/%s/people" % self.pid)[1]
         self.assertIn("sam@example.com", text)
-        self.assertIn("Added %s" % relay.long_date(time.time()), text)
+        added = relay.sql("SELECT added_at FROM pi_people WHERE pi_id=?", (self.pid,), one=True)[0]
+        self.assertIn("Added %s" % relay.long_date(added), text)
         self.assertIn('action="/pis/%s/people/remove"' % self.pid, text)
+
+    def test_the_people_page_names_each_person_and_each_link_by_number(self):
+        self.given_access()
+        self.invite()
+        iid = relay.sql("SELECT MAX(id) FROM invites", one=True)[0]
+        text = self.owner.get("/pis/%s/people" % self.pid)[1]
+        self.assertIn('name="person" value="%d"' % self.uid("sam@example.com"), text)
+        self.assertIn('name="invite" value="%d"' % iid, text)
 
     def test_the_new_pages_carry_the_protective_headers(self):
         b = self.given_access()
@@ -901,6 +1021,78 @@ class PeoplePages(PeopleCase):
             Browser(self.port).get("/invite/" + secret)
             Browser(self.port).get("/invite/" + secret + "x")
         self.assertNotIn(secret, err.getvalue())
+
+
+class AccountsMadeThroughAnInvite(PeopleCase):
+    """While sign-up is not open, an account made through an invite reaches what was shared with it
+    and adds no QuietNet of its own, so it can't invite strangers in turn (may_add_pis)."""
+
+    def made_through_an_invite(self, email="sam@example.com"):
+        """Make an account through one of the owner's invite links, as a partner would. Returns its
+        signed-in browser."""
+        b = Browser(self.port)
+        status, text, _ = b.post("/invite/signup", form={"invite": self.invite(), "email": email,
+                                                         "password": PASSWORD})
+        self.assertEqual(status, 200, text)
+        return b
+
+    def pis_of(self, email):
+        """The Pis an account owns, from the database."""
+        return relay.sql("SELECT id FROM pis WHERE user_id=?", (self.uid(email),))
+
+    def test_an_account_made_through_an_invite_with_sign_up_closed_cannot_add_a_quietnet(self):
+        self.limit("SIGNUP", "closed")
+        status, text, _ = self.made_through_an_invite().post("/pis/new", form={"name": "Mine"})
+        self.assertEqual(status, 403)
+        self.assertIn("can&#x27;t add a QuietNet of its own", text)
+        self.assertEqual(self.pis_of("sam@example.com"), [])
+
+    def test_an_account_made_through_an_invite_with_sign_up_for_the_first_account_only_cannot_add_a_quietnet(self):
+        self.limit("SIGNUP", "first")
+        self.assertEqual(self.made_through_an_invite().post("/pis/new", form={"name": "Mine"})[0], 403)
+        self.assertEqual(self.pis_of("sam@example.com"), [])
+
+    def test_an_account_made_through_an_invite_cannot_pass_sign_up_on_to_a_stranger(self):
+        self.limit("SIGNUP", "closed")
+        sam = self.made_through_an_invite()
+        sam.post("/pis/new", form={"name": "Mine"})
+        made = relay.sql("SELECT COUNT(*) FROM invites WHERE made_by=?", (self.uid("sam@example.com"),), one=True)[0]
+        for (pid,) in relay.sql("SELECT id FROM pis"):
+            sam.post("/pis/%s/invite" % pid)
+        self.assertEqual(relay.sql("SELECT COUNT(*) FROM invites WHERE made_by=?",
+                                   (self.uid("sam@example.com"),), one=True)[0], made)
+
+    def test_an_account_made_through_an_invite_may_add_a_quietnet_once_sign_up_is_open(self):
+        self.limit("SIGNUP", "closed")
+        sam = self.made_through_an_invite()
+        self.limit("SIGNUP", "open")
+        self.assertEqual(sam.post("/pis/new", form={"name": "Mine"})[0], 303)
+        self.assertEqual(len(self.pis_of("sam@example.com")), 1)
+
+    def test_an_account_made_through_an_invite_while_sign_up_is_open_may_add_a_quietnet_after_it_closes(self):
+        sam = self.made_through_an_invite()
+        self.limit("SIGNUP", "closed")
+        self.assertEqual(sam.post("/pis/new", form={"name": "Mine"})[0], 303)
+        self.assertEqual(len(self.pis_of("sam@example.com")), 1)
+
+    def test_an_account_made_in_the_usual_way_may_add_a_quietnet_with_sign_up_closed(self):
+        self.limit("SIGNUP", "closed")
+        self.assertEqual(self.owner.post("/pis/new", form={"name": "Another"})[0], 303)
+        self.assertEqual(len(self.pis_of("lewis@example.com")), 2)
+
+    def test_the_home_page_of_an_account_made_through_an_invite_says_why_it_cannot_add_a_quietnet(self):
+        self.limit("SIGNUP", "closed")
+        text = self.made_through_an_invite().get("/")[1]
+        self.assertIn("can&#x27;t add a QuietNet of its own", text)
+        self.assertNotIn('action="/pis/new"', text)
+
+    def test_an_account_made_through_an_invite_with_nothing_shared_is_not_told_to_name_its_pi(self):
+        self.limit("SIGNUP", "closed")
+        sam = self.made_through_an_invite()
+        sam.post("/pis/%s/leave" % self.pid, form={"sure": "yes"})
+        text = sam.get("/")[1]
+        self.assertNotIn("Create pairing code", text)
+        self.assertIn("This account was made through an invite link", text)
 
 
 class EscapedEverywhere(PeopleCase):
