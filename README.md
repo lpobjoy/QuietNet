@@ -123,10 +123,12 @@ By default the dashboard only opens on your home network. If you want to check o
 Because the Pi can't usually be reached from the internet directly, it works the other way around: the Pi makes an outgoing connection to your relay and holds it open, and your browser's requests travel down that line. **No router changes are needed.**
 
 1. Deploy the relay — see [`cloud/README.md`](cloud/README.md). You get a web address like `your-relay.up.railway.app`.
-2. Open it, create your account, then sign in with it, and choose **Add a QuietNet** to get a pairing code. By default only the first account can be created (`QUIETNET_SIGNUP=first`), so create yours straight away; set `QUIETNET_SIGNUP=open` on the relay if other people need accounts of their own.
+2. Open it, create your account, then sign in with it, and choose **Add a QuietNet** to get a pairing code. By default only the first account can be created (`QUIETNET_SIGNUP=first`), so create yours straight away; someone you invite to one of your QuietNets (below) can still make an account through the invite link. Set `QUIETNET_SIGNUP=open` only if other people need accounts with QuietNets of their own.
 3. **New Pi:** run the one line the relay's page shows on the Pi. It installs QuietNet and pairs it (see [Start it](#start-it)). **Pi already running QuietNet:** on the Pi's own dashboard, open **Set up a device → Remote access**, enter the relay address (it must start with `https://`, or have no scheme at all) and the code. (On a Pi with no screen, pass them when starting the container instead — see [Start it](#start-it).)
 
-After that, sign in to the relay from anywhere to control your Pi. Only your account can reach it, and the relay never stores your history or rules — it just passes your requests through to the Pi while you're looking. **Sign out** signs you out on every browser and device at once.
+After that, sign in to the relay from anywhere to control your Pi. Only your account, and the people you give access to, can reach it, and the relay never stores your history or rules — it just passes your requests through to the Pi while you're looking. **Sign out** signs you out on every browser and device at once.
+
+To let another adult in your home manage it from their own phone, open **People with access** on the relay's home page, choose your QuietNet and press **Make an invite link**, then send them the link yourself. It works once, for 48 hours. They sign in or make an account and press **Accept**; they can then do everything on the dashboard that you can, but only you can add or remove people or remove the QuietNet. You can take their access away at any time, and they can leave it themselves.
 
 ## Watching it work
 

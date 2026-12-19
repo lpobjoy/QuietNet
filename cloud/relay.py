@@ -6,13 +6,14 @@ can't change, so nothing on the internet can connect *in* to it. The solution:
 the Pi makes an outbound connection *out* to this relay and holds it open. When
 you open this website and sign in, your browser's requests are handed down that
 open line to your own Pi, and its answers come back the same way. No router
-changes, and only you can reach your Pi.
+changes, and only you, and the people you invite, can reach your Pi.
 
 This is meant to run on a host like Railway, which provides the public HTTPS
 address. It uses only the Python standard library - nothing is installed.
 
 What it keeps: your account (email + a PBKDF2-hashed password), a list of your
-Pis, and your account's licence. It never stores your browsing history or rules -
+Pis, who else you have given access to them (and your invite links, as hashes only),
+and your account's licence. It never stores your browsing history or rules -
 those stay on the Pi.
 
 The owner manages licences from a command line on the same computer (see
@@ -39,7 +40,8 @@ from urllib.parse import parse_qs, urlparse
 
 # MAP OF THIS FILE:
 #   settings              timeouts, limits, who may sign up
-#   storage               relay.db: users, pis (tokens stored hashed), guess counts, and the cookie-signing secret
+#   storage               relay.db: users, pis (tokens stored hashed), who else may reach each Pi, invites,
+#                         guess counts, and the cookie-signing secret
 #   passwords & sessions  PBKDF2 password records; signed "user.number.expiry.signature" cookies
 #   limits on guessing    Throttle: caps wrong passwords, sign-in attempts and wrong pairing codes;
 #                         kept in relay.db too, so a restart doesn't reset them
@@ -49,7 +51,9 @@ from urllib.parse import parse_qs, urlparse
 #                         off switch (QUIETNET_LICENCE_GATE) and the log of what it refused or would have;
 #                         seats; the wording shown for each state; the two fixed rescue calls
 #   small HTML pages      the page layout
-#   web server            Relay: accounts, pairing, the Pi-side calls, and browser -> Pi relaying
+#   people given access   pi_people and invites: who else may reach a Pi (reachable_pi, owned_pi_row), and
+#                         the one-use invite links the owner sends (stored only as a hash of the secret)
+#   web server            Relay: accounts, pairing, people and invites, the Pi-side calls, and browser -> Pi relaying
 #   not running as root   drop_privileges: hands the data folder to an ordinary user and becomes it
 #   owner's command line  licence_command: python relay.py licence show|list|grant|revoke|restore|seats
 #
@@ -147,6 +151,19 @@ SIGNUP_LIMIT_OVERALL = (10, 60 * 60)
 # so without a limit one account could fill the relay's disk by pressing in a loop.
 RESCUE_LIMIT_PER_ACCOUNT = (20, 60 * 60)
 LICENCE_LOG_KEEP = 1000     # licence log lines kept per account besides the owner's own (see log_licence)
+# People given access to a QuietNet by its owner (see "people given access" below). An invite link
+# carries a secret of 43 letters (256 random bits), so a wrong guess is hopeless; the limits below
+# are there so that nobody can keep the relay busy guessing, or fill its disk with invites.
+INVITE_HOURS = 48           # how long an invite link works after it is made
+INVITE_KEEP_DAYS = 7        # how long a used, cancelled or run-out invite is remembered after it would have run out
+MAX_PEOPLE_PER_PI = 10      # people besides the owner who may reach one QuietNet
+MAX_OPEN_INVITES = 5        # invite links open at once for one QuietNet
+INVITE_LIMIT_PER_ADDRESS = (20, 10 * 60)    # wrong invite links from one network address
+INVITE_LIMIT_OVERALL = (200, 10 * 60)       # wrong invite links from everyone together
+INVITES_MADE_PER_ACCOUNT = (30, 24 * 3600)  # invite links one account may make in a day
+# What an invite secret looks like: secrets.token_urlsafe(32) gives 43 of these letters. Anything
+# else is a wrong link, and is never looked up.
+INVITE_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{43,64}$")
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 # The one-line installer shown on the home page for a new Pi. It is fetched from GitHub by the Pi,
@@ -278,6 +295,7 @@ def init_db():
     """)
     db.commit()
     add_licence_tables()
+    add_people_tables()
     row = sql("SELECT value FROM meta WHERE key='secret'", one=True)
     if row:
         SECRET = base64.b64decode(row[0])
@@ -317,6 +335,25 @@ def add_licence_tables():
         except BaseException:
             db.rollback()
             raise
+
+
+def add_people_tables():
+    """Make the two tables for people given access to a QuietNet, if they are missing: `pi_people`
+    (who else may reach each Pi, one row per Pi and person, never two) and `invites` (the one-use
+    invite links, each stored only as a hash of its secret, see invite_record). They are new tables
+    and nothing else changes, so a relay.db made before them simply gains them on its next start,
+    with every account and Pi as it was and nobody given access to anything."""
+    with db_lock:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS pi_people(pi_id TEXT NOT NULL, user_id INTEGER NOT NULL,
+                added_by INTEGER, added_at REAL, UNIQUE(pi_id, user_id));
+            CREATE INDEX IF NOT EXISTS pi_people_user ON pi_people(user_id);
+            CREATE TABLE IF NOT EXISTS invites(id INTEGER PRIMARY KEY, pi_id TEXT NOT NULL, secret TEXT UNIQUE NOT NULL,
+                made_by INTEGER, made_at REAL, used_at REAL DEFAULT 0, used_by INTEGER DEFAULT 0,
+                cancelled_at REAL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS invites_pi ON invites(pi_id);
+        """)
+        db.commit()
 
 
 def grant_legacy_licences(now):
@@ -458,7 +495,8 @@ class Throttle:
     "login-known:<email>" (a browser that signed in before), "pair-from:<address>" and "pair"
     (overall). Names that count every attempt, right or wrong: "login-tries:<email>",
     "login-from:<address>", "login-known-tries:<email>", "paired:<user id>" (successful pairings),
-    "rescue:<user id>" (rescue presses) and "signup". The overall limits cannot be dodged by changing network address, because they do
+    "rescue:<user id>" (rescue presses) and "signup". Wrong invite links: "invite-from:<address>" and
+    "invite" (overall); invite links made: "invites-made:<user id>". The overall limits cannot be dodged by changing network address, because they do
     not depend on the caller's address at all."""
 
     MAX_NAMES = 10000           # names remembered at once; beyond this the oldest half are forgotten
@@ -1094,6 +1132,9 @@ RESCUE_DONE = {
 }
 RESCUE_OFFLINE = "Your Pi isn't connected to %s right now, so this couldn't be sent. Is it switched on?" % RELAY_NAME
 RESCUE_PATH = re.compile(r"^/pi/([^/]+)/rescue$")
+# The owner's page of people for one Pi, and the forms that change a Pi (see Relay.do_POST).
+PEOPLE_PAGE_PATH = re.compile(r"^/pis/([^/]+)/people$")
+PI_ACTION_PATH = re.compile(r"^/pis/([^/]+)/(delete|invite|invite/cancel|people/remove|leave)$")
 
 
 def rescue_call(what, agent):
@@ -1101,6 +1142,121 @@ def rescue_call(what, agent):
     agent is `agent` (2 from 0.6, anything else counts as 1). None for any other `what`."""
     call = RESCUE_CALLS.get((what, 2 if agent == 2 else 1))
     return dict(call) if call else None
+
+
+# ------------------------------------------------------------------ people given access
+
+# One account owns each Pi (pis.user_id). The owner may give other accounts access to it, a partner
+# say, by a one-use invite link; those accounts are listed in pi_people. Someone given access can
+# do everything with the dashboard that the owner can (the bridge, the page, the rescue calls),
+# under the owner's licence; only the owner can add or remove people, make or cancel invites,
+# remove the Pi or change its link to the relay. reachable_pi() and owned_pi_row() are the two
+# checks, and both read the database on every request, so a removal counts from the very next one.
+# The relay sends no email: the owner copies the link and sends it themselves.
+
+PI_COLUMNS = "p.id,p.user_id,p.name,p.token,p.paired,p.last_seen"     # the row my_pi() and owned_pi() give
+INVITE_WORDS = {
+    "unknown": "This invite link doesn't work. Check that you have the whole link, or ask the person who sent "
+               "it for a new one.",
+    "used": "This invite link has already been used. Each link works only once. If you still need access, ask "
+            "the person who sent it for a new one.",
+    "cancelled": "This invite link was cancelled by the person who sent it. Ask them for a new one if you still "
+                 "need access.",
+    "expired": "This invite link has run out: each one works for %d hours. Ask the person who sent it for a new "
+               "one." % INVITE_HOURS,
+}
+ONLY_THE_OWNER = "Only the owner of a QuietNet can do that."
+CLOUD_OWNER_ONLY = ("Only the owner of this QuietNet can change its link to %s. Ask them to do it from "
+                    "their account." % RELAY_NAME)
+
+
+def invite_record(secret):
+    """What is stored for an invite link: 'sha256$' and the SHA-256 digest of its secret, never the
+    secret itself, so a copy of relay.db is no use for opening someone's invite. The secret is 256
+    random bits, so a plain hash is enough (as for Pi tokens, see token_record)."""
+    return TOKEN_MARK + hashlib.sha256(secret.encode("utf-8", "replace")).hexdigest()
+
+
+def new_invite_secret():
+    """A fresh invite secret: 32 random bytes written as 43 letters, digits, '-' and '_', which can
+    go into a web address as they are."""
+    return secrets.token_urlsafe(32)
+
+
+def invite_state(made_at, used_at, cancelled_at, now):
+    """What an invite is now: 'used', 'cancelled', 'expired' (more than INVITE_HOURS old) or 'open'.
+    Used and cancelled are told before expired, so a link used in time says so ever after."""
+    if used_at:
+        return "used"
+    if cancelled_at:
+        return "cancelled"
+    if now - (made_at or 0) >= INVITE_HOURS * 3600:
+        return "expired"
+    return "open"
+
+
+def reachable_pi(uid, pid):
+    """The row for Pi `pid` (id, owner's user id, name, token record, paired, last seen) if account
+    `uid` owns it or was given access to it (pi_people), otherwise None. Read from the database each
+    time: nothing about who may reach a Pi is kept in memory."""
+    return sql("SELECT %s FROM pis p WHERE p.id=? AND (p.user_id=? OR EXISTS (SELECT 1 FROM pi_people pp "
+               "WHERE pp.pi_id=p.id AND pp.user_id=?))" % PI_COLUMNS, (pid, uid, uid), one=True)
+
+
+def owned_pi_row(uid, pid):
+    """The same row as reachable_pi(), but only if account `uid` owns Pi `pid`; None for a Pi it was
+    only given access to, and for anyone else's."""
+    return sql("SELECT %s FROM pis p WHERE p.id=? AND p.user_id=?" % PI_COLUMNS, (pid, uid), one=True)
+
+
+def people_of(pid):
+    """The people given access to Pi `pid`, oldest first, as (user id, email, when added)."""
+    return sql("SELECT u.id, u.email, pp.added_at FROM pi_people pp JOIN users u ON u.id=pp.user_id "
+               "WHERE pp.pi_id=? ORDER BY pp.added_at, u.id", (pid,))
+
+
+def open_invites(pid, now):
+    """The invite links for Pi `pid` that still work at `now`, oldest first, as (invite number, when made)."""
+    return sql("SELECT id, made_at FROM invites WHERE pi_id=? AND used_at=0 AND cancelled_at=0 AND made_at>? "
+               "ORDER BY made_at, id", (pid, now - INVITE_HOURS * 3600))
+
+
+def tidy_invites(now):
+    """Forget invites that ran out (or would have) more than INVITE_KEEP_DAYS ago, used or not. Until
+    then a used, cancelled or run-out link can say which it is; after that it reads as a wrong link."""
+    sql("DELETE FROM invites WHERE made_at<?", (now - INVITE_HOURS * 3600 - INVITE_KEEP_DAYS * 86400,), commit=True)
+
+
+def forget_people(pid):
+    """Take away everyone's access to Pi `pid` and forget its invites. For a caller that holds
+    db_lock and commits (it is part of removing the Pi). Returns (people, invites) removed."""
+    people = db.execute("DELETE FROM pi_people WHERE pi_id=?", (pid,)).rowcount
+    invites = db.execute("DELETE FROM invites WHERE pi_id=?", (pid,)).rowcount
+    return people, invites
+
+
+def age_words(seconds):
+    """How long `seconds` is, for people: 'less than a minute', '1 minute', '5 minutes', '1 hour',
+    '30 hours' (up to two days) or '3 days'."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "less than a minute"
+    for size, word, upto in ((60, "minute", 3600), (3600, "hour", 2 * 86400), (86400, "day", None)):
+        if upto is None or seconds < upto:
+            n = seconds // size
+            return "%d %s%s" % (n, word, "" if n == 1 else "s")
+    return ""
+
+
+def people_words(people, invites):
+    """'No one else yet', '1 other person', '2 other people, 1 invite link open', and so on."""
+    if people == 0:
+        words = "No one else yet"
+    else:
+        words = "%d other %s" % (people, "person" if people == 1 else "people")
+    if invites:
+        words += ", %d invite link%s open" % (invites, "" if invites == 1 else "s")
+    return words
 
 
 # ------------------------------------------------------------------ looks (themes)
@@ -1320,6 +1476,11 @@ user-select:all;-webkit-user-select:all}
 code.inline{font-family:var(--font-mono);font-size:13px;background:var(--chip-bg);color:var(--ink);padding:2px 6px;
 border-radius:var(--r-sm);overflow-wrap:anywhere}
 
+.people h2,.shared h2{margin-bottom:4px}
+.peoplelist{list-style:none;margin:12px 0 0;padding:0}
+.personrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;min-height:56px;padding:8px 0;border-top:1px solid var(--line)}
+.personrow:first-child{border-top:0}
+.personrow .grow{display:flex;flex-direction:column}
 .add{border-top:1px solid var(--line);padding-top:24px;margin:24px 0}
 .add h2{margin-bottom:4px}
 .addform{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;margin-top:14px}
@@ -1467,13 +1628,17 @@ def page(body, theme="calm", header_extra="", wide=False):
 class Relay(BaseHTTPRequestHandler):
     """The relay's web server. Three kinds of caller:
 
-      browser, signed out - /login, /signup
+      browser, signed out - /login, /signup, and /invite/... (an invite link, which may sign in or
+                            make an account)
       browser, signed in  - /, /pis/..., /pi/<id>/rescue (the two fixed rescue calls), and
                             /pi/<id>/... which is passed through to that Pi
       a Pi                - /agent/pair, /agent/poll, /agent/respond (token in a header)
 
-    Every handler that acts for a signed-in person starts by calling user() or my_pi(). Keep it so:
-    there is no other check between a request and someone's home network."""
+    Every handler that acts for a signed-in person starts by calling user(), my_pi() or owned_pi().
+    my_pi() gives a Pi to its owner and to the people given access to it; owned_pi() to its owner
+    only, and guards everything only the owner may do. Keep it so: there is no other check between
+    a request and someone's home network. The list of which handler uses which is in
+    docs/ARCHITECTURE.md ("People given access")."""
     server_version = "QuietNet"
     raw_body = None         # the body of the POST being handled; set by do_POST
     ticket = None           # the room held in big_answers for a large answer being handled, if any
@@ -1481,7 +1646,8 @@ class Relay(BaseHTTPRequestHandler):
     timeout = 30            # drop a connection that stalls mid-request, so slow senders can't tie up threads
 
     def log_message(self, *a):
-        """Say nothing: the host keeps its own request log."""
+        """Say nothing: the host keeps its own request log. This also keeps an invite link's secret,
+        which is in its address, out of the relay's own log."""
         pass
 
     def end_headers(self):
@@ -1670,12 +1836,15 @@ class Relay(BaseHTTPRequestHandler):
     def signed_in_as(self, uid):
         """Queue the cookies for a successful sign-in: the session, and the 'signed in here before' marker."""
         pw_record = sql("SELECT pw FROM users WHERE id=?", (uid,), one=True)[0]
-        self.set_cookie(make_session(uid))
+        self.new_session = make_session(uid)
+        self.set_cookie(self.new_session)
         self.set_cookie(known_device_token(uid, pw_record), name="qn_known", seconds=KNOWN_DEVICE_DAYS * 86400)
 
     def sign_out_form(self, label="Sign out", css="btn ghost"):
-        """A sign-out button: a form that posts to /logout with this session's sign-out token."""
-        token = sign_out_token(self.cookie("qn_session") or "")
+        """A sign-out button: a form that posts to /logout with this session's sign-out token. On a
+        page answering a sign-in (an invite's), the session is the one just made, not the cookie the
+        browser sent."""
+        token = sign_out_token(getattr(self, "new_session", None) or self.cookie("qn_session") or "")
         return ('<form class="inline" method="post" action="/logout"><input type="hidden" name="token" value="%s">'
                 '<button class="%s" type="submit">%s</button></form>') % (
             html.escape(token), html.escape(css), html.escape(label))
@@ -1770,7 +1939,7 @@ class Relay(BaseHTTPRequestHandler):
         raw = self.raw_body or b""
         return {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "ignore")).items()}
 
-    FORM_POSTS = ("/login", "/signup", "/logout", "/pis/new", "/theme")      # and /pis/<id>/delete, /pi/<id>/rescue
+    FORM_POSTS = ("/login", "/signup", "/logout", "/pis/new", "/theme")      # and /pis/..., /invite/..., /pi/<id>/rescue
     CROSS_SITE = ("That form was sent from another website, so it was refused. Open this relay's own page "
                   "and try again.")
 
@@ -1786,13 +1955,37 @@ class Relay(BaseHTTPRequestHandler):
         return self.headers.get("Sec-Fetch-Site", "").strip().lower() in ("cross-site", "same-site")
 
     def my_pi(self, pi_id):
-        """The row for Pi `pi_id` if the signed-in user owns it, otherwise None.
-        This is the check that keeps one account away from another's Pi."""
+        """The row for Pi `pi_id` (id, owner's user id, name, token record, paired, last seen) if the
+        signed-in user owns it or was given access to it by its owner, otherwise None.
+        This is the check that keeps one account away from another's Pi. Row [1] is always the
+        owner's account, which is whose licence applies. See reachable_pi."""
         uid = self.user()
         if not uid:
             return None
-        return sql("SELECT id,user_id,name,token,paired,last_seen FROM pis WHERE id=? AND user_id=?",
-                   (pi_id, uid), one=True)
+        return reachable_pi(uid, pi_id)
+
+    def owned_pi(self, pi_id):
+        """The same row as my_pi(), but only if the signed-in user owns Pi `pi_id`. Everything only the
+        owner may do goes through this: adding and removing people, making and cancelling invites,
+        and removing the Pi. See owned_pi_row."""
+        uid = self.user()
+        if not uid:
+            return None
+        return owned_pi_row(uid, pi_id)
+
+    def not_owner(self, pid):
+        """The answer when the signed-in user may not do an owner-only thing to Pi `pid`: a 403 page
+        saying only the owner can, if the Pi was shared with them (they know it exists), otherwise
+        404, exactly as for a Pi that doesn't exist; and the sign-in page if signed out."""
+        if not self.user():
+            return self.redirect("/login")
+        if not self.my_pi(pid):
+            return self.send_error(404)
+        return self.send_html('<div class="card narrow"><h1>Only the owner</h1><p>%s It was shared with you, '
+                              'so you can open it and use its dashboard, but people can be added or removed, and '
+                              'the QuietNet removed, only from its owner\'s account.</p><p class="mt"><a href="/">'
+                              'Back to your QuietNets</a></p></div>' % html.escape(ONLY_THE_OWNER), 403,
+                              header_extra=self.sign_out_form("Sign out", "btn ghost"))
 
     # -- routing --------------------------------------------------------
 
@@ -1814,6 +2007,11 @@ class Relay(BaseHTTPRequestHandler):
             return self.sign_out_page()
         if p == "/" :
             return self.home()
+        if p.startswith("/invite/"):
+            return self.invite_page(p[len("/invite/"):])
+        people = PEOPLE_PAGE_PATH.match(p)
+        if people:
+            return self.people_page(people.group(1))
         self.send_error(404)
 
     def do_POST(self):
@@ -1829,7 +2027,7 @@ class Relay(BaseHTTPRequestHandler):
             self.close_connection = True        # too slow, or the sender went away: nothing to answer
             return
         rescue = RESCUE_PATH.match(p)
-        if p in self.FORM_POSTS or (p.startswith("/pis/") and p.endswith("/delete")) or rescue:
+        if p in self.FORM_POSTS or p.startswith("/pis/") or p.startswith("/invite/") or rescue:
             if self.from_another_site():
                 if p in ("/login", "/signup"):
                     return self.send_auth(self.auth_form("login", self.CROSS_SITE), 403)
@@ -1854,8 +2052,17 @@ class Relay(BaseHTTPRequestHandler):
             return self.new_pi()
         if p == "/theme":
             return self.choose_theme()
-        if p.startswith("/pis/") and p.endswith("/delete"):
-            return self.delete_pi(p.split("/")[2])
+        if p == "/invite/accept":
+            return self.accept_invite()
+        if p == "/invite/login":
+            return self.invite_login()
+        if p == "/invite/signup":
+            return self.invite_signup()
+        action = PI_ACTION_PATH.match(p)
+        if action:
+            pid, what = action.group(1), action.group(2)
+            return {"delete": self.delete_pi, "invite": self.make_invite, "invite/cancel": self.cancel_invite,
+                    "people/remove": self.remove_person, "leave": self.leave_pi}[what](pid)
         self.send_error(404)
 
     # -- accounts -------------------------------------------------------
@@ -1928,8 +2135,18 @@ class Relay(BaseHTTPRequestHandler):
         A browser that has signed in to this account before is let past the limits (see
         known_device_token), so strangers can't lock the owner out by guessing on purpose."""
         f = self.body_form()
-        email, pw = f.get("email", "").strip().lower(), f.get("password", "")
-        email = email[:254]
+        uid, error, code = self.check_sign_in(f.get("email", ""), f.get("password", ""))
+        if not uid:
+            return self.send_auth(self.auth_form("login", error), code)
+        self.signed_in_as(uid)
+        self.redirect("/")
+
+    def check_sign_in(self, email, pw):
+        """Check an email and password, with every limit do_login applies, and count the attempt.
+        Returns (user id, None, None) when they are right, or (None, the sentence to show, the
+        status to answer with) when they are not or a limit was reached. Used by the sign-in form
+        and by signing in through an invite link, so both are limited alike."""
+        email = email.strip().lower()[:254]
         row = sql("SELECT id,pw FROM users WHERE email=?", (email,), one=True)
         trusted = bool(row) and is_known_device(self.cookie("qn_known"), row[0], row[1])
         address = self.source_address()
@@ -1942,7 +2159,7 @@ class Relay(BaseHTTPRequestHandler):
                        or throttle.blocked("login-tries:" + email, LOGIN_TRIES_PER_EMAIL)
                        or throttle.blocked("login-from:" + address, LOGIN_TRIES_PER_ADDRESS))
         if blocked:
-            return self.send_auth(self.auth_form("login", TOO_MANY), 429)
+            return None, TOO_MANY, 429
         # Every attempt counts here, right or wrong: checking a password costs real processor time,
         # and anyone can make an account and sign in to it correctly over and over.
         if trusted:
@@ -1951,7 +2168,7 @@ class Relay(BaseHTTPRequestHandler):
             throttle.fail("login-tries:" + email)
             throttle.fail("login-from:" + address)
         if not password_checks.acquire(timeout=PASSWORD_CHECK_WAIT):
-            return self.send_auth(self.auth_form("login", "The relay is busy. Please try again in a moment."), 503)
+            return None, "The relay is busy. Please try again in a moment.", 503
         try:
             if row:
                 good = check_pw(pw, row[1])
@@ -1966,11 +2183,10 @@ class Relay(BaseHTTPRequestHandler):
             else:
                 throttle.fail("login:" + email)
                 throttle.fail("login")
-            return self.send_auth(self.auth_form("login", "Wrong email or password."))
+            return None, "Wrong email or password.", 200
         throttle.clear("login:" + email)
         throttle.clear("login-known:" + email)
-        self.signed_in_as(row[0])
-        self.redirect("/")
+        return row[0], None, None
 
     # -- device list / pairing -----------------------------------------
 
@@ -2100,13 +2316,72 @@ class Relay(BaseHTTPRequestHandler):
                        'class="eyebrow">Paired</h2><div class="thead" aria-hidden="true"><span>Name</span>'
                        '<span>Status</span><span></span></div>%s</section>' % paired_rows)
         listed += waiting
+        listed += self.shared_section(uid, now)
         body = """<div class="pagehead"><h1>Your QuietNets</h1><p class="meta">Open one to see its devices, groups and schedules.</p></div>
 %s
 %s
 %s
-%s""" % (listed or '<div class="card empty">%s</div>' % GETTING_STARTED, self.licence_card(uid, info, now),
-         self.add_pi_section(uid, info, now), self.theme_form())
+%s
+%s""" % (listed or '<div class="card empty">%s</div>' % GETTING_STARTED, self.people_card(uid, now),
+         self.licence_card(uid, info, now), self.add_pi_section(uid, info, now), self.theme_form())
         return self.send_html(body, header_extra=self.sign_out_form("Sign out", "btn ghost"))
+
+    def shared_section(self, uid, now):
+        """The QuietNets other accounts have given this account access to, for the home page: each
+        one a row like the account's own, saying it is shared and by whom (the owner's email), and
+        whether remote access is paused, which goes by the owner's licence, never this account's.
+        Below them, a Leave button for each, which asks first. '' when nothing is shared with it."""
+        shared = sql("SELECT p.id, p.name, p.paired, p.last_seen, p.user_id, u.email FROM pi_people pp "
+                     "JOIN pis p ON p.id=pp.pi_id JOIN users u ON u.id=p.user_id WHERE pp.user_id=? "
+                     "ORDER BY pp.added_at, p.id", (uid,))
+        if not shared:
+            return ""
+        rows, leave, licences = "", "", {}
+        for pid, name, paired, seen, owner, email in shared:
+            if owner not in licences:
+                licences[owner] = account_licence(owner, now)
+            by = "shared by %s" % email
+            if not paired:
+                rows += ('<div class="pirow"><span class="avatar" aria-hidden="true">%s</span><span class="pi-main">'
+                         '<b class="name">%s</b><span class="status wait"><span class="dot wait" aria-hidden="true">'
+                         '</span>%s</span></span><span class="go"></span></div>') % (
+                    icon("chip"), html.escape(name), html.escape("Waiting to be paired, " + by))
+            else:
+                online = bool(seen) and (now - seen) < OFFLINE_AFTER
+                look, words = ("wait", "Remote access paused") if gate_on() and not licences[owner]["remote"] else (
+                    ("on", "Online") if online else ("off", "Offline"))
+                rows += ('<a class="pirow" href="/pi/%s/"><span class="avatar" aria-hidden="true">%s</span>'
+                         '<span class="pi-main"><b class="name">%s</b><span class="status %s"><span class="dot %s" '
+                         'aria-hidden="true"></span>%s</span></span><span class="go">Open%s</span></a>') % (
+                    html.escape(pid), icon("chip"), html.escape(name), look, look,
+                    html.escape("%s, %s" % (words, by)), icon("right"))
+            leave += ('<form class="inline" method="post" action="/pis/%s/leave"><button class="btn danger-outline" '
+                      'type="submit">%s</button></form>') % (html.escape(pid), html.escape("Leave " + name))
+        return ('<section class="card flush pis" aria-labelledby="sharedTitle"><h2 id="sharedTitle" class="eyebrow">'
+                'Shared with you</h2>%s</section><section class="card shared" aria-labelledby="leaveTitle">'
+                '<h2 id="leaveTitle">QuietNets shared with you</h2><p class="meta">You can open these and use their '
+                'dashboards as their owners can. Only an owner can add or remove people. To take one off your list:</p>'
+                '<div class="btnrow">%s</div></section>') % (rows, leave)
+
+    def people_card(self, uid, now):
+        """The 'People with access' card on the home page, for an account that owns at least one
+        QuietNet: each of its QuietNets with how many other people can reach it and how many invite
+        links are open, and a link to that QuietNet's page of people. '' when it owns none."""
+        owned = sql("SELECT p.id, p.name, (SELECT COUNT(*) FROM pi_people pp WHERE pp.pi_id=p.id), "
+                    "(SELECT COUNT(*) FROM invites i WHERE i.pi_id=p.id AND i.used_at=0 AND i.cancelled_at=0 "
+                    "AND i.made_at>?) FROM pis p WHERE p.user_id=? ORDER BY p.created",
+                    (now - INVITE_HOURS * 3600, uid))
+        if not owned:
+            return ""
+        rows = "".join('<li class="personrow"><span class="grow"><b class="name">%s</b><span class="meta">%s</span>'
+                       '</span><a class="btn" href="/pis/%s/people">%s</a></li>' % (
+                           html.escape(name), html.escape(people_words(people, invites)), html.escape(pid),
+                           html.escape("People for " + name))
+                       for pid, name, people, invites in owned)
+        return ('<section class="card people" aria-labelledby="peopleTitle"><h2 id="peopleTitle">People with access'
+                '</h2><p class="meta">Let another adult in your home, such as a partner, manage a QuietNet from their '
+                'own phone and account. You make an invite link and send it to them yourself.</p>'
+                '<ul class="peoplelist">%s</ul></section>' % rows)
 
     def new_pi(self):
         """Create a QuietNet entry for the signed-in user, with a fresh pairing code. Each account
@@ -2151,12 +2426,443 @@ class Relay(BaseHTTPRequestHandler):
         return self.redirect("/")
 
     def delete_pi(self, pid):
-        """Remove one of the signed-in user's QuietNets. Its token stops working at once."""
-        uid = self.user()
-        if uid and sql("SELECT 1 FROM pis WHERE id=? AND user_id=?", (pid, uid), one=True):
-            sql("DELETE FROM pis WHERE id=? AND user_id=?", (pid, uid), commit=True)
-            bridge.forget(pid)
+        """Remove one of the signed-in user's QuietNets. Its token stops working at once, and everyone
+        given access to it loses it, with its invite links, in the same step. Owner only: someone it
+        was shared with is told so (403) and nothing changes; anyone else is sent home, as before."""
+        pi = self.owned_pi(pid)
+        if not pi:
+            if self.my_pi(pid):
+                return self.not_owner(pid)
+            return self.redirect("/")
+        with db_lock:
+            try:
+                db.execute("DELETE FROM pis WHERE id=? AND user_id=?", (pid, pi[1]))
+                people, invites = forget_people(pid)
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        bridge.forget(pid)
+        if people or invites:
+            say("People: Pi %s was removed by its owner, account %d; %d %s lost access to it and %d invite "
+                "link%s went with it." % (pid, pi[1], people, "person" if people == 1 else "people",
+                                          invites, "" if invites == 1 else "s"))
         self.redirect("/")
+
+    # -- people given access -------------------------------------------
+
+    def confirm_page(self, title, words, action, fields, yes, back, back_words):
+        """A page that asks before something is taken away: `words`, then a form posting `fields`
+        (with sure=yes added) to `action` behind the button `yes`, and a link `back` to change
+        nothing. The relay's pages carry no scripts, so asking first is a page of its own."""
+        hidden = "".join('<input type="hidden" name="%s" value="%s">' % (html.escape(k), html.escape(str(v)))
+                         for k, v in sorted(fields.items()))
+        return self.send_html('<div class="card narrow"><h1>%s</h1><p>%s</p><div class="btnrow"><form class="inline" '
+                              'method="post" action="%s">%s<input type="hidden" name="sure" value="yes"><button '
+                              'class="btn danger-outline" type="submit">%s</button></form><a class="btn" href="%s">'
+                              '%s</a></div></div>' % (
+                                  html.escape(title), html.escape(words), html.escape(action), hidden,
+                                  html.escape(yes), html.escape(back), html.escape(back_words)),
+                              header_extra=self.sign_out_form("Sign out", "btn ghost"))
+
+    def done_page(self, title, words, links, code=200):
+        """A short page saying what was done, with links (pairs of address and words) to go on to."""
+        more = "".join('<a href="%s">%s</a><br>' % (html.escape(href), html.escape(label)) for href, label in links)
+        return self.send_html('<div class="card narrow"><h1>%s</h1><p>%s</p><p class="mt">%s</p></div>' % (
+            html.escape(title), html.escape(words), more), code,
+            header_extra=self.sign_out_form("Sign out", "btn ghost")
+            if self.user() or getattr(self, "new_session", None) else "")
+
+    def people_page(self, pid):
+        """GET /pis/<id>/people, the owner's page of who can reach one QuietNet: each person given
+        access (email, when added) with Remove, which asks first; each invite link still open (how
+        old, how long it has left) with Cancel; and 'Add a person', which makes a new link. Owner only."""
+        pi = self.owned_pi(pid)
+        if not pi:
+            return self.not_owner(pid)
+        now = time.time()
+        name = pi[2]
+        people = "".join(
+            '<li class="personrow"><span class="grow"><b class="name">%s</b><span class="meta">Added %s</span></span>'
+            '<form class="inline" method="post" action="/pis/%s/people/remove"><input type="hidden" name="person" '
+            'value="%d"><button class="btn danger-outline" type="submit">Remove</button></form></li>' % (
+                html.escape(email), html.escape(long_date(added or 0)), html.escape(pid), int(person))
+            for person, email, added in people_of(pid))
+        people = ('<ul class="peoplelist">%s</ul>' % people) if people else (
+            '<p class="mt">No one else can reach %s yet.</p>' % html.escape(name))
+        invites = "".join(
+            '<li class="personrow"><span class="grow"><b>Invite link</b><span class="meta">%s</span></span>'
+            '<form class="inline" method="post" action="/pis/%s/invite/cancel"><input type="hidden" name="invite" '
+            'value="%d"><button class="btn" type="submit">Cancel</button></form></li>' % (
+                html.escape("Made %s ago. Works for %s more, or until it is used." % (
+                    age_words(now - made), age_words(made + INVITE_HOURS * 3600 - now))),
+                html.escape(pid), int(iid))
+            for iid, made in open_invites(pid, now))
+        invites = ('<h2 class="mt">Invite links not yet used</h2><ul class="peoplelist">%s</ul>' % invites) if invites else ""
+        body = ('<div class="pagehead"><h1>%s</h1><p class="meta">People who can reach this QuietNet</p></div>'
+                '<section class="card people" aria-labelledby="whoTitle"><h2 id="whoTitle">People with access</h2>'
+                '<p class="meta">Each person listed here can open this QuietNet\'s dashboard from their own account and '
+                'change anything on it, as you can. Only you can add or remove people, or remove the QuietNet.</p>'
+                '%s%s</section>'
+                '<section class="add" aria-labelledby="addPersonTitle"><h2 id="addPersonTitle">Add a person</h2>'
+                '<p class="meta">You will get a link to send them yourself, by message or email. It works once, for '
+                '%d hours, and only for %s. They sign in, or make an account, and press Accept.</p>'
+                '<form method="post" action="/pis/%s/invite" class="addform"><button class="btn primary" '
+                'type="submit">Make an invite link</button></form></section>'
+                '<p class="mt"><a href="/pi/%s/">Open %s</a><br><a href="/">Back to your QuietNets</a></p>') % (
+            html.escape(name), people, invites, INVITE_HOURS, html.escape(name), html.escape(pid),
+            html.escape(pid), html.escape(name))
+        return self.send_html(body, header_extra=self.sign_out_form("Sign out", "btn ghost"))
+
+    def make_invite(self, pid):
+        """POST /pis/<id>/invite: make a one-use invite link for this QuietNet and show it, once. Only
+        a hash of its secret is kept, so the link can never be shown again. Owner only. At most
+        MAX_OPEN_INVITES open at once for one QuietNet, MAX_PEOPLE_PER_PI people, and
+        INVITES_MADE_PER_ACCOUNT links a day for one account, so nobody can fill the relay's disk."""
+        pi = self.owned_pi(pid)
+        if not pi:
+            return self.not_owner(pid)
+        uid, name, now = pi[1], pi[2], time.time()
+        back = [("/pis/%s/people" % pid, "Back to the people for " + name)]
+        if len(people_of(pid)) >= MAX_PEOPLE_PER_PI:
+            return self.done_page("No room for another person", "%d people can already reach %s, the most one "
+                                  "QuietNet can have. Remove someone first." % (MAX_PEOPLE_PER_PI, name), back, 403)
+        if len(open_invites(pid, now)) >= MAX_OPEN_INVITES:
+            return self.done_page("Too many open invite links", "%s already has %d invite links that have not been "
+                                  "used. Cancel one you no longer need, then make another." % (name, MAX_OPEN_INVITES),
+                                  back, 403)
+        if throttle.blocked("invites-made:%d" % uid, INVITES_MADE_PER_ACCOUNT):
+            return self.done_page("Not made", "That's a lot of invite links today, so this one wasn't made. Please "
+                                  "try again tomorrow.", back, 429)
+        throttle.fail("invites-made:%d" % uid)
+        tidy_invites(now)
+        secret = new_invite_secret()
+        sql("INSERT INTO invites(pi_id,secret,made_by,made_at) VALUES(?,?,?,?)",
+            (pid, invite_record(secret), uid, now), commit=True)
+        iid = sql("SELECT id FROM invites WHERE secret=?", (invite_record(secret),), one=True)[0]
+        say("People: account %d made invite %d for Pi %s." % (uid, iid, pid))
+        address, guessed = relay_address(self.headers.get("Host"))
+        link = "%s/invite/%s" % (address, secret)
+        body = ('<div class="card"><h1>Invite link for %s</h1><p class="mt">Copy this link and send it to the person '
+                'yourself, by message or email:</p><pre class="cmd">%s</pre>%s'
+                '<p>It works once, for %d hours. Whoever opens it first and presses Accept can reach %s, so send it '
+                'only to them. This is the only time it is shown: QuietNet keeps only a scrambled copy of it, which '
+                'can\'t be turned back into the link. If it goes astray, cancel it on the people page.</p>'
+                '<p class="mt"><a href="/pis/%s/people">Back to the people for %s</a></p></div>') % (
+            html.escape(name), html.escape(link),
+            ('<p class="meta">Replace %s with this relay\'s web address.</p>' % html.escape(address)) if guessed else "",
+            INVITE_HOURS, html.escape(name), html.escape(pid), html.escape(name))
+        return self.send_html(body, header_extra=self.sign_out_form("Sign out", "btn ghost"))
+
+    def cancel_invite(self, pid):
+        """POST /pis/<id>/invite/cancel: stop one invite link for this QuietNet working (form field
+        'invite', its number on the people page). Owner only; a link already used, cancelled or
+        belonging to another QuietNet is left alone. Back to the people page either way."""
+        pi = self.owned_pi(pid)
+        if not pi:
+            return self.not_owner(pid)
+        try:
+            iid = int(self.body_form().get("invite", ""))
+        except ValueError:
+            iid = 0
+        done = 0
+        with db_lock:
+            done = db.execute("UPDATE invites SET cancelled_at=? WHERE id=? AND pi_id=? AND used_at=0 AND cancelled_at=0",
+                              (time.time(), iid, pid)).rowcount
+            db.commit()
+        if done:
+            say("People: account %d cancelled invite %d for Pi %s." % (pi[1], iid, pid))
+        return self.redirect("/pis/%s/people" % pid)
+
+    def remove_person(self, pid):
+        """POST /pis/<id>/people/remove: take one person's access to this QuietNet away (form field
+        'person', their account number). Owner only. Without sure=yes it only asks first. Their next
+        request is refused: my_pi() reads the table every time. Any invite links still open for this
+        QuietNet are cancelled with it, since the person removed may have seen them."""
+        pi = self.owned_pi(pid)
+        if not pi:
+            return self.not_owner(pid)
+        f = self.body_form()
+        try:
+            person = int(f.get("person", ""))
+        except ValueError:
+            person = 0
+        row = sql("SELECT u.email FROM pi_people pp JOIN users u ON u.id=pp.user_id WHERE pp.pi_id=? AND pp.user_id=?",
+                  (pid, person), one=True)
+        back = "/pis/%s/people" % pid
+        if not row:
+            return self.redirect(back)
+        if f.get("sure") != "yes":
+            return self.confirm_page("Remove %s?" % row[0], "%s will no longer be able to reach %s, from their very next "
+                                     "page or change. Any invite links still open for it are cancelled too. You can "
+                                     "invite them again later." % (row[0], pi[2]),
+                                     "/pis/%s/people/remove" % pid, {"person": person}, "Yes, remove them", back,
+                                     "No, keep them")
+        with db_lock:
+            try:
+                gone = db.execute("DELETE FROM pi_people WHERE pi_id=? AND user_id=?", (pid, person)).rowcount
+                cancelled = db.execute("UPDATE invites SET cancelled_at=? WHERE pi_id=? AND used_at=0 AND cancelled_at=0",
+                                       (time.time(), pid)).rowcount
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        if gone:
+            say("People: account %d removed account %d from Pi %s; %d open invite link%s cancelled with it." % (
+                pi[1], person, pid, cancelled, "" if cancelled == 1 else "s"))
+        return self.done_page("Removed", "%s can no longer reach %s.%s" % (
+            row[0], pi[2], " The invite links still open for it were cancelled too." if cancelled else ""),
+            [(back, "Back to the people for " + pi[2]), ("/", "Back to your QuietNets")])
+
+    def leave_pi(self, pid):
+        """POST /pis/<id>/leave: a person given access to a QuietNet takes themselves off it. Without
+        sure=yes it only asks first. The owner can't leave their own (they can remove it); anyone
+        else, or a Pi that isn't there, gets 404."""
+        uid = self.user()
+        if not uid:
+            return self.redirect("/login")
+        pi = self.my_pi(pid)
+        if not pi:
+            return self.send_error(404)
+        if pi[1] == uid:
+            return self.done_page("This QuietNet is yours", "You own %s, so you can't leave it. To stop using it here, "
+                                  "remove it from your QuietNets page." % pi[2], [("/", "Back to your QuietNets")], 400)
+        if self.body_form().get("sure") != "yes":
+            return self.confirm_page("Leave %s?" % pi[2], "It will no longer be on your QuietNets page, and you won't be "
+                                     "able to open it. To reach it again you would need a new invite link from its owner.",
+                                     "/pis/%s/leave" % pid, {}, "Yes, leave it", "/", "No, keep it")
+        with db_lock:
+            gone = db.execute("DELETE FROM pi_people WHERE pi_id=? AND user_id=?", (pid, uid)).rowcount
+            db.commit()
+        if gone:
+            say("People: account %d left Pi %s, which account %d owns." % (uid, pid, pi[1]))
+        return self.done_page("Done", "You have left %s. It is no longer on your QuietNets page." % pi[2],
+                              [("/", "Back to your QuietNets")])
+
+    # -- invite links ----------------------------------------------------
+
+    def find_invite(self, secret):
+        """Look up the invite link whose secret is `secret`. Returns (what, row): what is 'too-many'
+        (this network address, or everyone together, has made too many wrong guesses; nothing is
+        looked up), 'unknown', 'used', 'cancelled', 'expired' or 'open'; row is (invite number, Pi id,
+        owner's account, Pi name, owner's email) for an invite that exists, else None.
+
+        Only a link that matches no invite at all counts as a wrong guess (per address and overall,
+        like pairing codes): a used or run-out link was a real one. The secret is never written down
+        anywhere: only its hash is looked up, and it is compared again in constant time."""
+        address = self.source_address()
+        if (throttle.blocked("invite-from:" + address, INVITE_LIMIT_PER_ADDRESS)
+                or throttle.blocked("invite", INVITE_LIMIT_OVERALL)):
+            return "too-many", None
+        row = None
+        if isinstance(secret, str) and INVITE_SECRET_RE.match(secret):
+            record = invite_record(secret)
+            row = sql("SELECT i.id, i.pi_id, i.made_by, p.name, u.email, i.made_at, i.used_at, i.cancelled_at, i.secret "
+                      "FROM invites i JOIN pis p ON p.id=i.pi_id AND p.user_id=i.made_by JOIN users u ON u.id=p.user_id "
+                      "WHERE i.secret=?", (record,), one=True)
+            if row and not hmac.compare_digest(row[8], record):
+                row = None
+        if not row:
+            throttle.fail("invite-from:" + address)
+            throttle.fail("invite")
+            return "unknown", None
+        return invite_state(row[5], row[6], row[7], time.time()), row[:5]
+
+    def invite_refused(self, what):
+        """The page for an invite link that can't be used (`what` from find_invite), saying why in
+        plain words and naming nothing: not the QuietNet, not who made it."""
+        if what == "too-many":
+            words, code = TOO_MANY, 429
+        else:
+            words, code = INVITE_WORDS[what], 404 if what == "unknown" else 410
+        go = ("/", "Go to your QuietNets") if self.user() else ("/login", "Sign in")
+        return self.done_page("This invite can't be used", words, [go], code)
+
+    def invite_page(self, secret, uid=None, error="", code=200):
+        """GET /invite/<secret>: the page an invite link opens. For a link that can't be used, why
+        (invite_refused). For one that can: which QuietNet (its name) and who invited them (the
+        owner's email), then, for someone signed in, Accept (or why they need not: it is their own,
+        or they can reach it already), and for someone signed out, a sign-in form and a form to make
+        an account, each of which carries the link's secret in the form's body. Opening the page
+        changes nothing, so a messaging app that fetches the link to show a preview uses nothing up.
+        `uid` names the account when it has just signed in (its cookie is not back yet); `error`
+        is shown above the forms."""
+        what, row = self.find_invite(secret)
+        if what != "open":
+            return self.invite_refused(what)
+        uid = uid or self.user()
+        _, pid, owner, name, email = row
+        hidden = '<input type="hidden" name="invite" value="%s">' % html.escape(secret)
+        lead = ('<h1>You\'re invited to a QuietNet</h1><p class="mt"><b>%s</b> has invited you to help manage '
+                '<b>%s</b>, their QuietNet. Once you accept, it is on your QuietNets page and you can open its '
+                'dashboard from your own phone, as they can: see what each device looks up and change its rules. '
+                'They can take your access away at any time, and you can leave it yourself.</p>') % (
+            html.escape(email), html.escape(name))
+        err = ('<div class="notice danger" role="alert">%s</div>' % html.escape(error)) if error else ""
+        if uid:
+            me = sql("SELECT email FROM users WHERE id=?", (uid,), one=True)
+            me = me[0] if me else ""
+            if uid == owner:
+                rest = ('<div class="notice info" role="status">This is your own QuietNet, so this invite isn\'t for '
+                        'you. Send the link to the person you want to add. If this is their phone, sign out first, '
+                        'then open the link again.</div><div class="btnrow">%s<a class="btn" href="/">Back to your '
+                        'QuietNets</a></div>') % self.sign_out_form("Sign out", "btn")
+            elif reachable_pi(uid, pid):
+                rest = ('<div class="notice info" role="status">You can already reach %s, so there is nothing to '
+                        'accept.</div><p class="mt"><a href="/pi/%s/">Open %s</a><br><a href="/">Back to your '
+                        'QuietNets</a></p>') % (html.escape(name), html.escape(pid), html.escape(name))
+            else:
+                rest = ('%s<p class="meta mt">You are signed in as %s.</p><form method="post" action="/invite/accept" '
+                        'class="btnrow">%s<button class="btn primary" type="submit">Accept</button></form>'
+                        '<p class="meta mt">Not you? Sign out, then open the link again.</p><div class="btnrow">%s'
+                        '</div>') % (err, html.escape(me), hidden, self.sign_out_form("Sign out", "btn"))
+            return self.send_html('<div class="card narrow">%s%s</div>' % (lead, rest), code)
+        forms = ('%s<section class="card authcard" aria-labelledby="inviteIn"><h2 id="inviteIn">Sign in to accept</h2>'
+                 '<p class="meta">If you already have an account on this relay.</p><form method="post" '
+                 'action="/invite/login">%s'
+                 '<div class="fld"><label for="inEmail">Email</label><input id="inEmail" name="email" type="email" '
+                 'autocomplete="email" required></div><div class="fld"><label for="inPassword">Password</label>'
+                 '<input id="inPassword" name="password" type="password" autocomplete="current-password" minlength="8" '
+                 'required></div><button class="btn primary full" type="submit">Sign in</button></form></section>'
+                 '<section class="card authcard" aria-labelledby="inviteNew"><h2 id="inviteNew">New here? Make an account '
+                 'to accept</h2><p class="meta">Choose your email and a password of at least 8 characters. Making the '
+                 'account accepts the invite too.</p><form method="post" action="/invite/signup">%s'
+                 '<div class="fld"><label for="newEmail">Email</label><input id="newEmail" name="email" type="email" '
+                 'autocomplete="email" required></div><div class="fld"><div class="lblrow"><label for="newPassword">'
+                 'Password</label><span class="meta">At least 8 characters</span></div><input id="newPassword" '
+                 'name="password" type="password" autocomplete="new-password" minlength="8" required></div>'
+                 '<button class="btn primary full" type="submit">Make my account and accept</button></form></section>'
+                 ) % (err, hidden, hidden)
+        return self.send_html('<div class="card">%s</div><div class="auth">%s</div>' % (lead, forms), code, wide=True)
+
+    def give_access(self, invite, uid, now):
+        """Use invite `invite` (a row from find_invite) to give account `uid` access to its Pi, in
+        one step holding db_lock: the invite is marked used only if it is still open, and the access
+        row is added in the same transaction. Returns 'added', or why not: 'owner' (it is their own
+        Pi), 'already' (they can reach it already), 'full' (MAX_PEOPLE_PER_PI) or 'used' (someone
+        used, cancelled or outlived the link a moment before). Nothing is used up unless 'added'."""
+        iid, pid, owner = invite[0], invite[1], invite[2]
+        if uid == owner:
+            return "owner"
+        with db_lock:
+            try:
+                if db.execute("SELECT 1 FROM pi_people WHERE pi_id=? AND user_id=?", (pid, uid)).fetchone():
+                    return "already"
+                if db.execute("SELECT COUNT(*) FROM pi_people WHERE pi_id=?", (pid,)).fetchone()[0] >= MAX_PEOPLE_PER_PI:
+                    return "full"
+                if not self.use_invite(iid, uid, now):
+                    db.rollback()
+                    return "used"
+                db.execute("INSERT INTO pi_people(pi_id,user_id,added_by,added_at) VALUES(?,?,?,?)",
+                           (pid, uid, owner, now))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        say("People: account %d was given access to Pi %s through invite %d." % (uid, pid, iid))
+        return "added"
+
+    def use_invite(self, iid, uid, now):
+        """Mark invite `iid` used by account `uid`, but only if it is still open (not used, not
+        cancelled, not run out). For a caller holding db_lock inside its own transaction. True if done."""
+        return db.execute("UPDATE invites SET used_at=?, used_by=? WHERE id=? AND used_at=0 AND cancelled_at=0 "
+                          "AND made_at>?", (now, uid, iid, now - INVITE_HOURS * 3600)).rowcount == 1
+
+    def accepted(self, invite, outcome):
+        """The page after Accept (or after making an account through an invite): what happened."""
+        _, pid, _, name, email = invite
+        if outcome == "added":
+            return self.done_page("Done", "You can now reach %s. It is on your QuietNets page, shared by %s." % (
+                name, email), [("/pi/%s/" % pid, "Open " + name), ("/", "Go to your QuietNets")])
+        if outcome == "owner":
+            return self.done_page("This QuietNet is yours", "This invite is for someone else, so it was left unused. "
+                                  "Send the link to the person you want to add.", [("/", "Back to your QuietNets")], 400)
+        if outcome == "already":
+            return self.done_page("Nothing to accept", "You can already reach %s, so the invite was left unused." % name,
+                                  [("/pi/%s/" % pid, "Open " + name), ("/", "Go to your QuietNets")], 400)
+        if outcome == "full":
+            return self.done_page("No room", "%d people can already reach %s, the most one QuietNet can have. Ask %s to "
+                                  "remove someone first. The invite was left unused." % (MAX_PEOPLE_PER_PI, name, email),
+                                  [("/", "Go to your QuietNets")], 409)
+        return self.invite_refused("used")
+
+    def accept_invite(self):
+        """POST /invite/accept (form field 'invite', the link's secret): give the signed-in account
+        access to the invite's QuietNet and use the invite up, in one step (give_access). Refused from
+        other websites in do_POST, like the relay's other forms; signed out, it shows the invite's
+        page with its sign-in forms instead."""
+        secret = self.body_form().get("invite", "")
+        what, invite = self.find_invite(secret)
+        if what != "open":
+            return self.invite_refused(what)
+        uid = self.user()
+        if not uid:
+            return self.invite_page(secret)
+        return self.accepted(invite, self.give_access(invite, uid, time.time()))
+
+    def invite_login(self):
+        """POST /invite/login (form fields 'invite', 'email', 'password'): sign in from an invite's
+        page, with every limit of the sign-in form (check_sign_in), then show the invite's page again,
+        signed in, with Accept. Nothing is accepted until Accept is pressed."""
+        f = self.body_form()
+        secret = f.get("invite", "")
+        what, _ = self.find_invite(secret)
+        if what != "open":
+            return self.invite_refused(what)
+        uid, error, code = self.check_sign_in(f.get("email", ""), f.get("password", ""))
+        if not uid:
+            return self.invite_page(secret, error=error, code=code)
+        self.signed_in_as(uid)
+        return self.invite_page(secret, uid=uid)
+
+    def invite_signup(self):
+        """POST /invite/signup (form fields 'invite', 'email', 'password'): make an account through an
+        invite, even while sign-up is closed (QUIETNET_SIGNUP), because the invite is the owner's say-so.
+        Only with an invite that is open: the account is made, given access and the invite used, all
+        in one transaction, then the new account is signed in. Every try counts towards the hourly
+        limit on new accounts. An email that already has an account is told to sign in instead, and
+        nothing is used up: only someone holding a working invite can learn that an email has one."""
+        f = self.body_form()
+        secret, email, pw = f.get("invite", ""), f.get("email", "").strip().lower(), f.get("password", "")
+        what, invite = self.find_invite(secret)
+        if what != "open":
+            return self.invite_refused(what)
+        if throttle.blocked("signup", SIGNUP_LIMIT_OVERALL):
+            return self.invite_page(secret, error=TOO_MANY, code=429)
+        if not EMAIL_RE.fullmatch(email) or len(email) > 254 or len(pw) < 8:
+            return self.invite_page(secret, error="Enter a valid email and a password of at least 8 characters.")
+        throttle.fail("signup")
+        record = hash_pw(pw)
+        now = time.time()
+        iid, pid, owner = invite[0], invite[1], invite[2]
+        outcome = "added"
+        with db_lock:
+            try:
+                try:
+                    uid = db.execute("INSERT INTO users(email,pw,created) VALUES(?,?,?)", (email, record, now)).lastrowid
+                except sqlite3.IntegrityError:
+                    uid, outcome = None, "exists"
+                if uid and not self.use_invite(iid, uid, now):
+                    outcome = "used"
+                elif uid and db.execute("SELECT COUNT(*) FROM pi_people WHERE pi_id=?", (pid,)).fetchone()[0] >= MAX_PEOPLE_PER_PI:
+                    outcome = "full"
+                if outcome == "added":
+                    db.execute("INSERT INTO pi_people(pi_id,user_id,added_by,added_at) VALUES(?,?,?,?)",
+                               (pid, uid, owner, now))
+                    db.commit()
+                else:
+                    db.rollback()
+            except BaseException:
+                db.rollback()
+                raise
+        if outcome == "exists":
+            return self.invite_page(secret, error="That email already has an account on this relay. Sign in with it "
+                                                  "below to accept.")
+        if outcome != "added":
+            return self.accepted(invite, outcome)
+        say("People: account %d was made through invite %d and given access to Pi %s." % (uid, iid, pid))
+        self.signed_in_as(uid)
+        return self.accepted(invite, outcome)
 
     # -- the agent (Pi) side -------------------------------------------
 
@@ -2233,6 +2939,11 @@ class Relay(BaseHTTPRequestHandler):
                 else:
                     for old_id in replaced:
                         db.execute("DELETE FROM pis WHERE id=? AND user_id=?", (old_id, uid))
+                        # The same Pi paired again: the people given access to it, and its invite
+                        # links, go with it to its new entry rather than being lost.
+                        db.execute("UPDATE OR IGNORE pi_people SET pi_id=? WHERE pi_id=?", (row[0], old_id))
+                        db.execute("DELETE FROM pi_people WHERE pi_id=?", (old_id,))
+                        db.execute("UPDATE invites SET pi_id=? WHERE pi_id=?", (row[0], old_id))
                     db.commit()
         if outcome == "same identity":
             return self.send_json({"error": SAME_IDENTITY}, 403)
@@ -2355,7 +3066,12 @@ class Relay(BaseHTTPRequestHandler):
 
         The licence check comes after my_pi(), so someone else's Pi is still 'not found' whatever its
         licence. When remote access is not allowed (and the gate is on), the page becomes the paused
-        page and an API call gets a 402 with an 'error' sentence. Nothing here answers 401."""
+        page and an API call gets a 402 with an 'error' sentence. Nothing here answers 401.
+
+        A person the owner gave access to gets exactly what the owner gets, under the owner's licence
+        (pi[1] is always the owner), with one exception: changing the Pi's link to the relay (POST
+        /api/cloud, which can make the Pi forget this relay or pair it to another account) is the
+        owner's alone, and is refused with 403 before it reaches the Pi."""
         parts = path.split("/", 3)          # ['', 'pi', '<id>', 'rest...']
         if len(parts) < 3:
             return self.send_error(404)
@@ -2364,7 +3080,8 @@ class Relay(BaseHTTPRequestHandler):
         pi = self.my_pi(pid)
         if not pi:
             return self.redirect("/login") if method == "GET" and rest == "/" else self.send_error(404)
-        info = account_licence(pi[1])
+        owner = pi[1] == self.user()
+        info = account_licence(pi[1])       # the owner's licence, whoever is asking
         if not licence_gate(pi[1], "remote", info["remote"], info):
             if rest == "/" and method == "GET":
                 return self.paused_page(pi, info)
@@ -2374,12 +3091,17 @@ class Relay(BaseHTTPRequestHandler):
 
         if rest == "/" and method == "GET":        # serve the dashboard, pointed at this Pi
             return self.serve_dashboard(pid, pi[2], bool(pi[4]) and bool(pi[5])
-                                        and time.time() - pi[5] < OFFLINE_AFTER)
+                                        and time.time() - pi[5] < OFFLINE_AFTER, owner=owner)
         if not rest.startswith("/api/"):
             return self.send_error(404)
         # Only our own dashboard sends this header; browsers won't add it cross-site. Blocks CSRF.
         if self.headers.get("X-QuietNet") != "1":
             return self.send_error(403)
+        # For a POST the path passed to the Pi is exactly `rest` (the query is not passed on), and the
+        # Pi's dashboard matches its paths exactly, so this is the only spelling that reaches its
+        # link to the relay.
+        if method == "POST" and rest == "/api/cloud" and not owner:
+            return self.send_json({"error": CLOUD_OWNER_ONLY}, 403)
         if not pi[4] or (pi[5] and time.time() - pi[5] > OFFLINE_AFTER):
             return self.send_json({"error": "Your QuietNet looks offline. Is the Pi switched on?"}, 503)
 
@@ -2416,6 +3138,11 @@ class Relay(BaseHTTPRequestHandler):
         pid = pi[0]
         kind = sql("SELECT agent FROM pis WHERE id=?", (pid,), one=True)
         old_pi = not (kind and kind[0] == 2)
+        shared = ""
+        if pi[1] != self.user():
+            email = sql("SELECT email FROM users WHERE id=?", (pi[1],), one=True)
+            shared = ('<p class="meta">This QuietNet was shared with you by %s. Its licence is theirs, so only they '
+                      'can renew it.</p>' % html.escape(email[0] if email else "its owner"))
 
         def button(what, label, css):
             """One rescue button: a form posting `what` to this Pi's rescue address."""
@@ -2425,7 +3152,7 @@ class Relay(BaseHTTPRequestHandler):
 
         note = (" This Pi runs a QuietNet older than 0.6, so the first button can only turn off the household "
                 "kill switch.") if old_pi else ""
-        body = ('<div class="card rescue"><p class="meta">%s</p><h1>Remote access is paused</h1><p class="mt">%s</p>'
+        body = ('<div class="card rescue"><p class="meta">%s</p><h1>Remote access is paused</h1><p class="mt">%s</p>%s'
                 '<h2>If someone\'s internet is switched off, you can still put it right from here:</h2>'
                 '<div class="btnrow">%s%s</div>'
                 '<p class="meta">Pausing blocking stops the advert list and your own blocked addresses for an hour. '
@@ -2434,7 +3161,7 @@ class Relay(BaseHTTPRequestHandler):
                 'reach it with an SSH tunnel (the line the installer printed). To stop using QuietNet altogether, set '
                 'your router\'s DNS back to its old setting, then unplug the Pi; devices go back to normal within a '
                 'few minutes.</p>%s</div>') % (
-            html.escape(pi[2]), html.escape(paused_lead(info)),
+            html.escape(pi[2]), html.escape(paused_lead(info)), shared,
             button("internet-on", "Turn the internet back on for every device", "primary"),
             button("pause-hour", "Pause blocking for an hour", ""), html.escape(note), self.back_links())
         return self.send_html(body, header_extra=self.sign_out_form("Sign out", "btn ghost"))
@@ -2442,7 +3169,8 @@ class Relay(BaseHTTPRequestHandler):
     def rescue(self, pid):
         """POST /pi/<id>/rescue: send one of the two fixed rescue calls to a Pi, whatever its licence
         and whether or not the gate is on. A signed-in form post (refused from other websites in
-        do_POST), starting with user() then my_pi(), so another account's Pi is 'not found'.
+        do_POST), starting with user() then my_pi(), so another account's Pi is 'not found', and
+        someone the owner gave access to can press it as the owner can.
 
         The form's 'what' must be 'internet-on' or 'pause-hour'; anything else is refused with 400.
         The call itself comes only from RESCUE_CALLS, picked by 'what' and the Pi's agent kind:
@@ -2490,18 +3218,21 @@ class Relay(BaseHTTPRequestHandler):
                 else:
                     code, title, outcome = 502, "Not done", "the Pi answered %d" % status
                     words = "Your Pi couldn't do that just now. Try again in a minute."
-        info = account_licence(uid, now)
-        log_licence(uid, info["id"], "Rescue %s (%s %s) for Pi %s: %s." % (
-            what, call["method"], call["path"], pid, outcome), now)
+        # Written to the owner's licence log, under the owner's licence, whoever pressed (pi[1] is the
+        # owner); a press by someone given access says which account it was.
+        info = account_licence(pi[1], now)
+        by = "" if uid == pi[1] else " Pressed by account %d, which the owner gave access." % uid
+        log_licence(pi[1], info["id"], "Rescue %s (%s %s) for Pi %s: %s.%s" % (
+            what, call["method"], call["path"], pid, outcome, by), now)
         return self.send_html('<div class="card narrow"><h1>%s</h1><p>%s</p>%s</div>' % (
             html.escape(title), html.escape(words), self.back_links(pid, pi[2])), code,
             header_extra=self.sign_out_form("Sign out", "btn ghost"))
 
-    def serve_dashboard(self, pid, name, online=False):
+    def serve_dashboard(self, pid, name, online=False, owner=False):
         """Send the dashboard page, with two additions: a script telling it to send its API
         calls to '/pi/<id>/...', and a bar across the top with the Pi's name, whether it is online,
-        and a way back. The bar's colours come from the dashboard's own look (its --bar- colours),
-        with calm's as the fallback."""
+        and a way back (and, for the owner, a link to the Pi's page of people). The bar's colours
+        come from the dashboard's own look (its --bar- colours), with calm's as the fallback."""
         if not DASHBOARD:
             return self.send_error(500)
         with open(DASHBOARD, encoding="utf-8") as f:
@@ -2520,11 +3251,12 @@ class Relay(BaseHTTPRequestHandler):
                     '#qnbar .qngrow{flex:1}#qnbar form{margin:0}#qnbar button{min-height:44px;background:none;border:0;padding:0 8px;color:inherit;'
                     'font:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}'
                     '#qnbar :focus-visible{outline:2px solid currentColor;outline-offset:2px}</style>')
+        people = ('<a href="/pis/%s/people">People</a>' % html.escape(pid)) if owner else ""
         bar = ('<div id="qnbar"><a href="/">%s Your QuietNets</a><span class="qnsep" aria-hidden="true"></span>'
                '<span class="qnhere"><b>%s</b><span class="qnst"><span class="qndot%s" aria-hidden="true"></span>%s</span></span>'
-               '<span class="qngrow"></span>%s</div>') % (
+               '<span class="qngrow"></span>%s%s</div>') % (
             icon("left"), html.escape(name), "" if online else " off", "Online" if online else "Offline",
-            self.sign_out_form(css="qnsignout"))
+            people, self.sign_out_form(css="qnsignout"))
         html_text = html_text.replace("<head>", "<head>" + inject, 1).replace("<body>", "<body>" + bar, 1)
         data = html_text.encode()
         self.send_response(200)

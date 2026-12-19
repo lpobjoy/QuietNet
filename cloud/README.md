@@ -23,7 +23,7 @@ It uses only the Python standard library.
 
    Railway provides the public HTTPS address and the `PORT`.
 4. Add a **Volume** mounted at `/data` so accounts survive redeploys.
-5. Sign-up needs no setting: by default (`QUIETNET_SIGNUP=first`) only the first account can be created, which should be yours, so create it straight after deploying. The values are `first` (the default), `open` (anyone who finds the address can make an account; they still cannot see your Pi) and `closed`. Any other value, such as a misspelling, switches sign-up off and the relay's log warns about it. The log says at start-up which setting is in force.
+5. Sign-up needs no setting: by default (`QUIETNET_SIGNUP=first`) only the first account can be created, which should be yours, so create it straight after deploying. The values are `first` (the default), `open` (anyone who finds the address can make an account; they still cannot see your Pi) and `closed`. Any other value, such as a misspelling, switches sign-up off and the relay's log warns about it. Whatever the setting, someone you send an invite link to (from **People with access** on the home page) can make an account through that link, to reach that QuietNet only; it counts towards the limit of 10 new accounts an hour. The log says at start-up which setting is in force.
 
    **Upgrading a relay set up before this default changed:** existing accounts are kept and can still sign in, but new sign-ups stop once any account exists. If you relied on the old default to let others sign up, add `QUIETNET_SIGNUP=open`. Everyone will need to sign in again once after the upgrade, because the session cookie changed.
 6. Open the Railway URL, create your account, sign in with it, and choose **Add a QuietNet** to get a
@@ -179,6 +179,6 @@ any other computer must use `https://`.
 
 ## What it stores
 
-Your account (email + a PBKDF2-hashed password), the list of your Pis (with a hash of each Pi's key, never the key itself, and the random install id a Pi sends when it pairs), your account's licence and its log, and recent wrong guesses. It never
+Your account (email + a PBKDF2-hashed password), the list of your Pis (with a hash of each Pi's key, never the key itself, and the random install id a Pi sends when it pairs), who else you have given access to each Pi, and your invite links as hashes only (never the link itself), your account's licence and its log, and recent wrong guesses. It never
 stores browsing history or rules — those stay on the Pi and only pass through while
 you're looking at them.
