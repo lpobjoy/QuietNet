@@ -375,6 +375,29 @@ summary::after{content:"";flex:none;width:8px;height:8px;border-right:2px solid 
 details[open] summary::after{transform:rotate(225deg);margin-bottom:-4px}
 details ol{margin:0 0 12px;padding-left:22px}
 details li{margin:4px 0}
+/* Folding cards: the parts of a device's page and a group's page, and one notice on the home page
+   (see "Folding cards" in the script). The heading is a button at least 44px tall holding the
+   card's title, a one-line summary shown only while the card is folded, and a chevron drawn as the
+   page's other icons are, turned over while the card is open. Whether a card is open is set by the
+   script alone (aria-expanded on the button, the hidden attribute on the part), never by a width:
+   these rules only draw it, from colour and size names every look already sets. */
+.fold-head{margin:16px 0 4px;font-size:var(--fs-h2)}
+.fold{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;margin:0;padding:6px 0;border:0;border-radius:var(--r-sm);
+  background:none;color:var(--ink);text-align:left;cursor:pointer}
+.fold-text{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+.fold-title{font-weight:var(--head-weight);overflow-wrap:anywhere}
+.fold:hover .fold-title{text-decoration:underline;text-underline-offset:2px}
+.fold-sum{font-size:var(--fs-small);font-weight:400;color:var(--muted);overflow-wrap:anywhere}
+.fold-sum:empty,.fold[aria-expanded="true"] .fold-sum{display:none}
+.fold .chevron{width:20px;height:20px;color:var(--muted);transition:transform .15s}
+.fold[aria-expanded="true"] .chevron{transform:rotate(180deg)}
+.notice .fold,.notice .fold .fold-sum,.notice .fold .chevron{color:inherit}
+.fold-notice .fold-head{margin:0}
+.fold-notice .fold-body p{margin:4px 0 0}
+.list-more .btn{margin:8px 0 0}
+@media (prefers-reduced-motion: reduce){
+  .fold .chevron{transition:none}
+}
 .opt{font-weight:400}
 
 .page-title{margin:4px 0 16px}
@@ -460,6 +483,9 @@ details li{margin:4px 0}
 [data-theme="calm"] #homeTiles .card:first-child,[data-theme="calm"] #homeFoot .card:first-child{border-top:1px solid var(--line-2);padding-top:16px}
 /* So is the schedules' notice above the top part: while it is shown, the top part's first card is not the first either. */
 [data-theme="calm"] #homeSchedules:not(:empty)+#homeTop .card:first-child{border-top:1px solid var(--line-2);padding-top:16px}
+/* A folding card: the line goes above its heading, never between the heading and what it opens. */
+[data-theme="calm"] #view .fold-card{border-top:1px solid var(--line-2);padding-top:4px}
+[data-theme="calm"] #view .fold-card .fold-head{margin-top:4px}
 [data-theme="calm"] #view .card.list,[data-theme="calm"] .members .list,[data-theme="calm"] .rows{border:1px solid var(--line);border-radius:8px;padding:0;margin:0 0 12px;overflow:hidden}
 [data-theme="calm"] .tiles{background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:0 0 12px}
 [data-theme="calm"] .tile{display:grid;grid-template-columns:36px minmax(0,1fr) auto 16px;gap:4px 14px;align-items:center;min-height:64px;padding:12px 16px;
@@ -801,6 +827,10 @@ details li{margin:4px 0}
    - A group's page (S.group) is a frame too: viewGroup() holds the group's rules and reads nothing
      about any device, and drawGroup() fills the line at the top and the two lists of devices, each
      replaced only when it changes, so a device coming or going never redraws the rules' switches.
+   - A device's page and a group's page are made of folding cards (foldCard): a heading that is a
+     button, and a part it opens. Whether each is open lives in S.fold, by kind of card, and is set
+     on the page after every drawing (applyFolds), never written into a view's text: so a refresh
+     never folds or unfolds anything and a press draws nothing again (see "Folding cards").
    - refresh() fetches only what the open tab needs, then renders.
    - Buttons carry data-act="name"; one click listener at the bottom looks the name up in `actions`.
      To add a button: give it data-act (plus any data-... values it needs) and add a function to `actions`.
@@ -837,7 +867,8 @@ const S = {tab:'home', device:null, hours:24, filter:'all', search:'', sort:'n',
            blockedOpen:false, blockedMinutes:10, blocked:null, blockedState:'asking', blockedWhy:'',
            blockedAt:0, blockedGot:0, blockedSeq:0, blockedSeen:0, blockedGotSeq:0, blockedSkew:0,
            easeSaid:null, easeBusy:'',
-           homeSearch:'', homeOnly:new Set()};
+           homeSearch:'', homeOnly:new Set(),
+           fold:{}, activityAll:false, activityFor:''};
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num = n => Number(n || 0).toLocaleString();
@@ -894,6 +925,7 @@ const ICON = {
   slash: svg('<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>'),
   x: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
   moon: svg('<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>'),
+  chevron: svg('<path d="M6 9l6 6 6-6"/>', 'chevron'),
 };
 
 // Empty when opened directly on the Pi; set to "/pi/<id>" by the cloud relay so the
@@ -1647,11 +1679,12 @@ function nothingMatches(){
    the frame: it reads nothing from S, so its text never changes and render() puts it on the page
    once and then leaves it alone. In it are the search box, the four filter buttons and the count,
    which are never drawn again while the home page is open: only their marks and numbers are set
-   (drawTiles). Around them are four parts that drawHome() fills and replaces whenever their text
+   (drawTiles). Around them are five parts that drawHome() fills and replaces whenever their text
    changes, on every refresh as before: the notice of schedules on now, with its buttons
-   (homeSchedules, bedtimeNotice()), the notices, switches and heading above the box (homeTop), the
-   list of cards (homeTiles) and the makers' card below (homeFoot). Typing and the filters redraw
-   the list and the count alone.
+   (homeSchedules, bedtimeNotice()), the notice that this computer is joined to the home network
+   more than once, which folds (homeJoined, connectionsNotice()), the notices, switches and heading
+   above the box (homeTop), the list of cards (homeTiles) and the makers' card below (homeFoot).
+   Typing and the filters redraw the list and the count alone.
 
    The schedules' notice has a part of its own because the top part holds the day's figures,
    which change at nearly every refresh in a lived-in house: inside it, "15 more minutes" and the
@@ -1666,6 +1699,7 @@ function nothingMatches(){
 function viewHome(){
   const chip = f => `<button class="chip" data-act="homeonly" data-f="${esc(f[0])}" aria-pressed="false">${esc(f[1])} <span class="chip-n"></span></button>`;
   return `<div id="homeSchedules"></div>
+  <div id="homeJoined"></div>
   <div id="homeTop"></div>
   <div class="finder" id="finder" hidden>
     <div class="controls" role="search">
@@ -1731,7 +1765,6 @@ function homeTop(){
   ${v6Warning(true)}
   ${v6NeighbourNotice()}
   ${firewallNotice()}
-  ${connectionsNotice()}
   ${devicesNotice()}
   ${movedNotices(null)}
   ${deviceEvents()}
@@ -2025,15 +2058,20 @@ function firewallNotice(){
 function connectionWords(c){
   return `by ${esc(c.kind)} at <b>${esc(c.address)}</b> (${esc(c.card)})`;
 }
+// The notice on the home page, in a part of its own (homeJoined, drawn by drawHome()), which is
+// replaced only when the connections change: so its heading's button keeps the keyboard through
+// every refresh. It is a folding card (see "Folding cards"): one line and "More" on a phone, with
+// every word of it there when opened. '' with fewer than two connections or from an older Pi.
 function connectionsNotice(){
   const all = (S.status || {}).connections || [];
   if(all.length < 2) return '';
-  return `<div class="notice warn"><b>This computer is joined to your home network more than once:</b>
+  return `<div class="notice warn fold-notice">${foldHead('homeJoined', 'This computer is joined to your home network more than once', 'More')}
+    <div class="fold-body" id="${esc(foldBody('homeJoined'))}" hidden><p>It is joined
     ${all.map(connectionWords).join(' and ')}. It answers lookups at each address, and uses the ${esc(all[0].kind)}
     connection for everything else, "Cut live connections" included, so <b>${esc(all[0].address)}</b> is the address these
     pages show. Point your router and your devices only at an address that stays put: fix the address of each
     connection you keep (the card on "Set up a device" gives the commands for the one in use), or turn the other off.
-    With both fixed, your router can name one as its first DNS server and the other as its second.</div>`;
+    With both fixed, your router can name one as its first DNS server and the other as its second.</p></div></div>`;
 }
 
 /* ---------- Devices that change address, or come back with a new hardware address ---------- */
@@ -2097,6 +2135,88 @@ function deviceEvents(){
   if(!ev.length) return '';
   return `<div class="card"><h2>Recent changes to devices</h2><ul class="list">${ev.slice(0, 5).map(e =>
     `<li class="item"><div class="meta">${esc(e.text)} · ${esc(ago(e.ts))}</div></li>`).join('')}</ul></div>`;
+}
+
+/* ---------- Folding cards: shorter pages, open only what is needed ----------
+   On a device's page and a group's page each major part is a card whose heading is a button that
+   folds and unfolds it (foldHead), with a chevron that turns over as it opens. The home page's
+   notice that this computer is joined to the home network more than once folds the same way.
+
+   Whether a card is open lives in S.fold, one entry for each kind of card (FOLD_START), never in
+   the view's text: the frame of a group's page and of the home page is compared with what was last
+   drawn at every refresh (render()), and a frame that changed with the fold would be drawn again,
+   taking the keyboard off the button just pressed. So each card is drawn folded, and applyFolds()
+   sets every button's aria-expanded and every folded part's hidden attribute from S.fold after each
+   drawing. A press (the fold action) changes S.fold and calls applyFolds() alone: nothing is drawn
+   again, and the keyboard stays on the heading's button. A refresh, soft or not, reads S.fold and so
+   never folds or unfolds anything. A folded part keeps its content on the page, hidden (the hidden
+   attribute, which screen readers also pass over), so its parts go on being brought up to date.
+
+   One entry per kind of card, not per device: someone looking through several devices for the same
+   thing finds the same parts open on each, and S.fold never grows with the number of devices. Like
+   the rest of S it is gone when the page is loaded again.
+
+   Folding works at every width, with the same markup and the same words for screen readers. What
+   starts open: the rules, everywhere; the long lists ("What it has been talking to", a group's
+   devices) and the home page's notice, on a screen wider than a phone's only (the width the style
+   sheet's phone rules use), so that a laptop's pages start as they were; and a device's addresses,
+   with Merge and Separate, nowhere, as they are rarely needed. That start is worked out once for
+   each kind, the first time a card of that kind is drawn, and kept in S.fold: turning a phone on
+   its side never folds or unfolds anything. Code that opens a part of a card for the person must
+   set S.fold for its kind first. */
+const FOLD_START = {devRules:true, groupRules:true, devDetails:false, devActivity:'wide', groupMembers:'wide', homeJoined:'wide'};
+// The width the style sheet treats as a phone's (its "max-width:760px" rules). Keep the two the same.
+const PHONE_WIDTH = '(max-width:760px)';
+// Is the card of this kind open? The first time a kind is asked about, its start (FOLD_START) is
+// worked out and kept in S.fold, so the answer never changes again unless the person presses.
+function foldOpen(kind){
+  if(!Object.prototype.hasOwnProperty.call(S.fold, kind)){
+    const start = FOLD_START[kind], phone = !!(window.matchMedia && window.matchMedia(PHONE_WIDTH).matches);
+    S.fold[kind] = start === 'wide' ? !phone : !!start;
+  }
+  return !!S.fold[kind];
+}
+// The heading of a folding card: a button (44 pixels tall at least) whose name is the card's title
+// and, while it is folded, a one-line summary of what is inside (`sum`, already escaped; a part
+// filled later when it is ''). It controls the element foldBody(kind). Drawn folded: applyFolds()
+// opens it when S.fold says so. `level` is the heading's level, 2 unless given.
+function foldHead(kind, title, sum, level){
+  const h = 'h' + (level || 2);
+  return `<${h} class="fold-head"><button type="button" class="fold" id="fold-${esc(kind)}" data-act="fold" data-fold="${esc(kind)}"
+    aria-expanded="false" aria-controls="${esc(foldBody(kind))}"><span class="fold-text"><span class="fold-title">${title}</span>
+    <span class="fold-sum" id="foldSum-${esc(kind)}">${sum}</span></span>${ICON.chevron}</button></${h}>`;
+}
+// The id of the part a folding card's heading opens and closes.
+function foldBody(kind){ return 'foldBody-' + kind; }
+// A whole folding card: its heading, then its content in a part that starts hidden. Nothing at all
+// when there is no content, so a card with nothing in it is never offered.
+function foldCard(kind, title, sum, content){
+  if(!content) return '';
+  return `<div class="fold-card">${foldHead(kind, title, sum)}<div class="fold-body" id="${esc(foldBody(kind))}" hidden>${content}</div></div>`;
+}
+// Set every folding card on the page to what S.fold says: the button's aria-expanded (which the
+// style sheet turns the chevron and hides the summary by) and the part's hidden attribute. Only
+// what differs is touched, and nothing is drawn: run after every drawing and on every press.
+function applyFolds(){
+  document.querySelectorAll('button.fold[data-fold]').forEach(b => {
+    const open = foldOpen(b.dataset.fold), body = $(b.getAttribute('aria-controls')), want = open ? 'true' : 'false';
+    if(b.getAttribute('aria-expanded') !== want) b.setAttribute('aria-expanded', want);
+    if(body && body.hidden === open) body.hidden = !open;
+  });
+}
+// The one-line summary of a set of rules (a device's or a group's) for its heading while folded,
+// already escaped: what is switched off, how many services are blocked, Safer searching, and any
+// schedule in force now by its name, by the Pi's own word (x.active), never this browser's clock.
+// Nothing is said of what is not on. '' before the rules have arrived.
+function rulesSummary(scope){
+  const c = S.ctl[scope];
+  if(!c) return '';
+  const say = [], blocked = S.services.filter(v => c.services[v.id] && (c.services[v.id].on || c.services[v.id].from)).length;
+  if(c.off || c.off_from) say.push('Internet off');
+  if(blocked) say.push(num(blocked) + ' blocked');
+  if(safeOn(c)) say.push('Safer searching on');
+  S.schedules.filter(x => forScope(x, scope) && x.active).forEach(x => say.push(esc(x.name) + ' on now'));
+  return say.length ? say.join(' · ') : 'Nothing switched off or blocked';
 }
 
 /* ---------- One device ---------- */
@@ -2188,7 +2308,10 @@ function blockBtn(x, domain){
     ? `<button class="btn" data-act="unblock" data-d="${esc(domain)}">Unblock</button>`
     : `<button class="btn ${x.v === 'ok' || x.needed ? '' : 'primary'}" data-act="block" data-d="${esc(domain)}" data-v="${esc(x.v)}" data-needed="${esc(x.needed || '')}">Block</button>`;
 }
-function activityList(){
+// The rows of "What it has been talking to" that the chips and the search above the list let
+// through, in the order chosen: the whole list, before it is cut to its first rows. The filters and
+// the search work on every row the Pi sent, never only on those shown.
+function activityMatches(){
   const q = S.search.trim().toLowerCase();
   let list = S.activity.filter(g => {
     if(S.filter === 'junk' && !(g.v !== 'ok')) return false;
@@ -2197,9 +2320,18 @@ function activityList(){
     return true;
   });
   if(S.sort === 'last') list = [...list].sort((a,b) => b.last - a.last);
+  return list;
+}
+// How many rows "What it has been talking to" shows until "Show all" is pressed: a phone's page was
+// many screens long with every row of a busy day on it.
+const ACTIVITY_FIRST = 20;
+// The rows of the list, as HTML, every value escaped: the first ACTIVITY_FIRST of those that match,
+// or all of them once "Show all" has been pressed for this device (S.activityAll).
+function activityList(){
+  const list = activityMatches();
   if(!S.activity.length) return `<div class="empty">Nothing recorded for this device in this time period.</div>`;
   if(!list.length) return `<div class="empty">Nothing matches.</div>`;
-  return list.map(g => {
+  return (S.activityAll ? list : list.slice(0, ACTIVITY_FIRST)).map(g => {
     const open = S.open.has(g.base), many = g.hosts.length > 1 || g.hosts[0].d !== g.base;
     const hosts = open ? `<div class="hosts">${g.hosts.map(h => `
       <div class="item"><div class="top"><div class="info"><span class="title">${esc(h.d)}</span>${statusBadges(h)}
@@ -2243,7 +2375,7 @@ function deviceDetails(d){
       changed. Two devices that each have a hardware address can be taken apart again with Separate; one recognised
       only by its number can't, and the box says so before you confirm. QuietNet never merges devices by itself.</p>`;
   if(!rows && !hw && !merge) return '';
-  return `<section class="card details" aria-labelledby="detailsTitle"><h2 id="detailsTitle">This device's addresses</h2>
+  return `<section class="card details" aria-labelledby="fold-devDetails">
     <p class="meta">A device is recognised by its hardware address, the label of its network card. The numbers it uses
       on your network change; its name, rules and history stay with the device.</p>
     ${rows ? `<h3>Network addresses, now and in the last day</h3><ul class="list">${rows}</ul>` : ''}
@@ -2251,6 +2383,15 @@ function deviceDetails(d){
     ${canSeparate ? '<p class="meta">This is one device with more than one hardware address, because you merged them. Separate takes one out again as a device of its own, and asks whether the rules go with it.</p>' : ''}
     ${byNumberOnly(d) ? '<p class="meta">QuietNet recognises this device by its number alone: it is behind a Wi-Fi range extender, or no hardware address has been seen for it. Its name and rules stay with that number.</p>' : ''}
     ${merge}</section>`;
+}
+// The one-line summary of a device's addresses for its folded card, already escaped: how many
+// network addresses it has had in the last day and how many hardware addresses it has. '' when the
+// Pi sends neither (an older Pi), and then the card says only its title.
+function detailsSummary(d){
+  const n = (d.addresses || []).length, m = macsOf(d).length, say = [];
+  if(n) say.push(num(n) + ' network address' + (n === 1 ? '' : 'es') + ' in the last day');
+  if(m) say.push(num(m) + ' hardware address' + (m === 1 ? '' : 'es'));
+  return say.join(' · ');
 }
 function viewDevice(){
   const d = cardOf(S.device) || {ip:addrOf(S.device), name:''};
@@ -2274,11 +2415,10 @@ function viewDevice(){
   ${otherDnsNotice(d)}
   ${sameAsNotice(d)}
   ${v6BypassNotice(d)}
-  ${controls(scopeOf(S.device), 'this device')}
+  ${foldCard('devRules', 'Rules for this device', rulesSummary(scopeOf(S.device)), controls(scopeOf(S.device), 'this device'))}
   ${enforceCard(d)}
-  ${deviceDetails(d)}
-  <h2 class="list-head">What it has been talking to</h2>
-  <div class="controls">
+  ${foldCard('devDetails', 'This device\'s addresses', detailsSummary(d), deviceDetails(d))}
+  ${foldCard('devActivity', 'What it has been talking to', '', `<div class="controls">
     ${chip('all','Everything')}${chip('junk','Adverts &amp; suspicious')}${chip('blocked','Blocked')}
     <span class="spacer"></span>
     <select id="hours" aria-label="Time period">
@@ -2286,9 +2426,10 @@ function viewDevice(){
     <select id="sort" aria-label="Sort by"><option value="n">Most contacted first</option><option value="last">Most recent first</option></select>
     <input type="search" id="search" placeholder="Search…" aria-label="Search" value="${esc(S.search)}">
   </div>
-  <div class="card flush list" id="list">${activityList()}</div>
+  <div class="card flush list" id="list"></div>
+  <p class="list-more"><button class="btn" id="listMore" data-act="listall" aria-controls="list" hidden></button></p>
   <p class="meta">This list updates by itself every few seconds.
-    <button class="btn link" data-act="clear">Forget this device's history</button></p>`;
+    <button class="btn link" data-act="clear">Forget this device's history</button></p>`)}`;
 }
 
 /* ---------- Name your devices: a list of the devices nobody has named, with a box on every row ----------
@@ -2499,14 +2640,38 @@ function namingRowFrame(key){
 function groupNotHere(g){
   return (g.missing || []).map(n => `<span class="badge warn">${esc(n)}: list not here</span>`).join('');
 }
+// What a group's tile says is blocked for it, already escaped: the services and kinds of site by
+// name, in the Pi's order (by name), three at the most and then how many more ("Blocked: Roblox,
+// TikTok, YouTube and 2 more"), the names from the list of services the page holds. Nothing when
+// nothing is blocked. An older Pi sends no `blocked`, only the count, and gets today's words.
+function groupBlocked(g){
+  if(!Array.isArray(g.blocked)) return `${num(g.services)} service${g.services === 1 ? '' : 's'} blocked`;
+  if(!g.blocked.length) return '';
+  const names = g.blocked.map(id => esc((S.services.find(v => v.id === id) || {}).name || id));
+  const shown = names.slice(0, NAMES_IN_A_LINE), more = names.length - shown.length;
+  if(more > 0) return 'Blocked: ' + shown.join(', ') + ' and ' + num(more) + ' more';
+  return 'Blocked: ' + (shown.length > 1 ? shown.slice(0, -1).join(', ') + ' and ' + shown[shown.length - 1] : shown[0]);
+}
+// The labels on a group's tile for what is on for it now, besides "Internet off", already escaped:
+// "Safer searching on" when either switch is on for the group itself (g.safe), and each of its
+// schedules in force now, by name ("Bedtime on now"), by the Pi's own word (x.active, which an
+// eased schedule does not have), never this browser's clock. Nothing for what is not on, and
+// nothing from an older Pi that sends no `safe`.
+function groupOnNow(g){
+  const safe = g.safe && (g.safe.search || g.safe.youtube) ? '<span class="badge accent">Safer searching on</span>' : '';
+  return safe + S.schedules.filter(x => forScope(x, 'group:' + g.id) && x.active)
+    .map(x => `<span class="badge danger">${esc(x.name)} on now</span>`).join('');
+}
+// The Groups list: one tile for each group, saying its state in a few words (how many devices, what
+// is blocked, and what is on now), so a group need not be opened to see it.
 function viewGroups(){
   const tiles = S.groups.map(g => `
     <button class="tile" data-act="opengroup" data-id="${esc(g.id)}">
       <span class="avatar" aria-hidden="true">${esc(initials(g.name))}</span>
       <span class="tile-main"><span class="name">${esc(g.name)}</span>
         <span class="meta">${num(g.members.length)} device${g.members.length === 1 ? '' : 's'}</span></span>
-      <span class="tile-figs">${num(g.services)} service${g.services === 1 ? '' : 's'} blocked</span>
-      <span class="tile-badges">${g.off ? '<span class="badge danger">Internet off</span>' : ''}${groupNotHere(g)}</span>
+      <span class="tile-figs">${groupBlocked(g)}</span>
+      <span class="tile-badges">${g.off ? '<span class="badge danger">Internet off</span>' : ''}${groupOnNow(g)}${groupNotHere(g)}</span>
       ${ICON.go}
     </button>`).join('');
   return `<div class="row section-head"><div class="grow"><h2>Groups</h2>
@@ -2688,8 +2853,9 @@ function groupRow(d, g, inGroup){
       <div class="meta">${meta}</div></div>
     <div class="item-actions">${buttons}</div></div></li>`;
 }
-// The frame of a group's page: everything but the four parts drawGroup fills. It reads the
-// group and its rules, and nothing about any device.
+// The frame of a group's page: everything but the five parts drawGroup fills. It reads the
+// group and its rules, and nothing about any device. The rules and the group's devices are folding
+// cards (foldCard); whether each is open is set after drawing (applyFolds), never in this text.
 function viewGroup(){
   const g = S.groups.find(x => x.id === S.group);
   if(!g) return viewGroups();
@@ -2700,24 +2866,38 @@ function viewGroup(){
       <div class="actions"><button class="btn" data-act="grouprename">Rename</button>
         <button class="btn danger-outline group-delete" data-act="groupdelete">Delete group</button></div></div>
     <div id="groupReach"></div>
-    ${controls('group:' + g.id, 'this group')}
-    <section class="card members" aria-labelledby="membersTitle">
-      <h2 id="membersTitle">Devices in this group</h2>
+    ${foldCard('groupRules', 'Rules for this group', rulesSummary('group:' + g.id), controls('group:' + g.id, 'this group'))}
+    ${foldCard('groupMembers', 'Devices in this group', '', `<section class="card members" aria-labelledby="fold-groupMembers">
       <p class="meta">The rules above are for these devices.</p>
       <ul class="list" id="groupInside"></ul>
       <h3>Add a device to ${esc(g.name)}</h3>
       <ul class="list others" id="groupOthers"></ul>
       <p class="meta">Not seeing a device? Use <button class="btn link" data-act="tab" data-tab="home">Find devices on my network</button> on the Devices page.</p>
-    </section>`;
+    </section>`)}`;
 }
-// Fill a group's page's four parts from the device list: the line, the devices "Safer searching"
-// may not reach (safeReach), the group's devices and the rest. Each is replaced only when its own
-// text has changed, so the rules above are left alone.
+// The one-line summary of a group's devices for its folded card, already escaped: how many there
+// are and, where the Pi sends its word with every card (coverageKnown), how many have asked
+// QuietNet something in the last day, counted by coverageCounts() exactly as the line at the top of
+// the page (reachLine) counts them, never by a test of its own. Worded as the line is: "no record"
+// when none has, and nothing about asking in a house whose lookups seem to arrive through the
+// router (throughRouter), where that would be true and beside the point.
+function membersSummary(members){
+  if(!members.length) return 'No devices in this group yet';
+  const n = coverageCounts(members), said = num(members.length) + (members.length === 1 ? ' device' : ' devices');
+  if(!coverageKnown() || !n.all || throughRouter(coverageCounts(S.devices))) return said;
+  if(!n.using) return said + ', no record of ' + (n.all === 1 ? 'it' : 'any') + ' asking QuietNet in the last day';
+  return said + ', ' + num(n.using) + ' asked QuietNet in the last day';
+}
+// Fill a group's page's five parts from the device list: the line, the summary in the heading of
+// its devices' card, the devices "Safer searching" may not reach (safeReach), the group's devices
+// and the rest. Each is replaced only when its own text has changed, so the rules above are left
+// alone, and a summary that changes leaves its heading's button, and the keyboard on it, in place.
 function drawGroup(){
   const g = S.groups.find(x => x.id === S.group);
   if(!g) return;
   const inside = groupMembers(g), others = byName(S.devices.filter(d => d.group !== g.id));
   drawPart('groupReach', reachLine(inside));
+  drawPart('foldSum-groupMembers', membersSummary(inside));
   drawPart('safeReach', safeReach('group:' + g.id));
   drawPart('groupInside', inside.map(d => groupRow(d, g, true)).join('') || '<li class="empty">No devices in this group yet.</li>');
   drawPart('groupOthers', others.map(d => groupRow(d, g, false)).join('')
@@ -3533,7 +3713,31 @@ function viewSetup(){
 
 /* ---------- drawing & refreshing ---------- */
 let lastView = '';
-function drawList(){ const h = activityList(), el = $('list'); if(el && el.dataset.h !== h){ el.innerHTML = h; el.dataset.h = h; } }
+// Draw "What it has been talking to" on a device's page: the rows (replaced only when their text
+// has changed), the "Show all" button below them, which is kept and only has its words and whether
+// it is shown set in place, so that the keyboard stays on it once pressed, and the summary in the
+// card's heading (a part of its own). Called after every drawing of the page and at every refresh.
+function drawList(){
+  const h = activityList(), el = $('list'), more = $('listMore');
+  if(el && el.dataset.h !== h){ el.innerHTML = h; el.dataset.h = h; }
+  if(more){
+    const n = activityMatches().length, hide = n <= ACTIVITY_FIRST;
+    if(more.hidden !== hide) more.hidden = hide;
+    sayIn(more, S.activityAll ? 'Show the first ' + num(ACTIVITY_FIRST) + ' only' : 'Show all ' + num(n));
+  }
+  drawPart('foldSum-devActivity', activitySummary());
+}
+// The one-line summary of "What it has been talking to" for its folded card, already escaped: how
+// many sites the device contacted in the period chosen and how many of them were blocked, from the
+// list the page already holds. '' until the Pi has answered for this device and period, so that a
+// list still on its way is never summed up as nothing.
+function activitySummary(){
+  if(S.activityFor !== S.device + '|' + S.hours) return '';
+  const when = ({0.1667:'in the last 10 minutes', 1:'in the last hour', 24:'in the last 24 hours', 168:'in the last 7 days'})[S.hours] || '';
+  const n = S.activity.length, b = S.activity.filter(g => g.b || g.some_blocked).length;
+  if(!n) return esc('Nothing recorded ' + when);
+  return esc('Contacted ' + num(n) + (n === 1 ? ' site ' : ' sites ') + when + (b ? ', ' + num(b) + ' of them blocked' : ''));
+}
 // The home page's parts (see "Devices (home)"). A part is replaced only when its text has changed.
 // The text last put into each is remembered against the element itself, so a frame that has just
 // been put on the page afresh, whose parts are new and empty, is always filled.
@@ -3566,11 +3770,12 @@ function drawTiles(){
     if(n.textContent !== total) n.textContent = total;
   });
 }
-// Fill the home page's frame: the part above the search box, the list with the kept controls, and
+// Fill the home page's frame: the parts above the search box, the list with the kept controls, and
 // the foot. Every part is still brought up to date on every refresh; only the box and the buttons
 // themselves are left as they are.
 function drawHome(){
   drawPart('homeSchedules', bedtimeNotice());
+  drawPart('homeJoined', connectionsNotice());
   drawPart('homeTop', homeTop());
   drawTiles();
   drawPart('homeFoot', homeFoot());
@@ -3819,8 +4024,10 @@ function render(){
   if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
   if(S.tab === 'rules') drawHouseRules(); // and the whole house's rules: the devices Safer searching may not reach
   if(S.tab === 'home' && S.device) drawDeviceRules();   // and so for a device's own page
+  if($('list')) drawList();               // and its list of what it has been talking to, a part of its own
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
   fillEaseSaid();                         // what the last "15 more minutes" or "Back on now" did, as text
+  applyFolds();                           // every folding card open or folded as S.fold says, never by the drawing
 }
 function softRender(){
   // Refresh without disturbing anything the person is typing into or reading. The home page needs
@@ -3869,7 +4076,8 @@ async function refresh(hard, tick){
     if(!S.services.length) jobs.push(api('/api/services').then(x => S.services = x));
     // Schedules are listed on their own tab and, for the scope shown, beside a device's, a group's
     // or the whole house's rules; and the home page shows those in force or eased (bedtimeNotice).
-    if(S.tab === 'schedules' || S.tab === 'rules' || S.tab === 'home' || (S.tab === 'groups' && S.group))
+    // The Groups list names each group's schedules in force now (groupOnNow), so it needs them too.
+    if(S.tab === 'schedules' || S.tab === 'rules' || S.tab === 'home' || S.tab === 'groups')
       jobs.push(api('/api/schedules').then(x => S.schedules = x));
     if(S.tab === 'setup') jobs.push(api('/api/cloud').then(x => S.cloud = x).catch(() => {}));
     // The commands for a fixed address: asked for when the page is opened or the button pressed,
@@ -3914,6 +4122,7 @@ async function refresh(hard, tick){
             if(!(x.unchanged && since)) S.activity = x.groups || [];       // unchanged: keep what is shown
             S.activityKey = key; S.activityMark = String(x.marker || '');
           }
+          S.activityFor = dev + '|' + hours;                              // the summary may now be said
           activityAt = Date.now();
         });
       }));
@@ -4372,7 +4581,7 @@ const actions = {
   },
   // Put a device into the open group (data-in="1") or take it out (data-in="").
   async member(d){ await api('/api/device-group', Object.assign(byDevice(d.device), {group:d.in ? S.group : null})).catch(oops); refresh(true); },
-  open(d){ S.device = d.device; S.activity = []; S.activityKey = ''; S.open.clear(); S.search = ''; S.filter = 'all'; S.svcOpen = false; refresh(true); },
+  open(d){ S.device = d.device; S.activity = []; S.activityKey = ''; S.activityFor = ''; S.activityAll = false; S.open.clear(); S.search = ''; S.filter = 'all'; S.svcOpen = false; refresh(true); },
   // Back from a device's page: to the list of devices, or to "Blocked in the last 10 minutes" when
   // the device was opened from there (see backToBlocked).
   back(){ S.device = null; if(S.blockedOpen) backToBlocked(); refresh(true); },
@@ -4451,6 +4660,12 @@ const actions = {
     if($('findCount')) $('findCount').focus();
   },
   expand(d){ S.open.has(d.b) ? S.open.delete(d.b) : S.open.add(d.b); drawList(); },
+  // "Show all 200" below a device's list, and "Show the first 20 only" once pressed. The button is
+  // kept (drawList sets its words in place), so the keyboard stays on it.
+  listall(){ S.activityAll = !S.activityAll; drawList(); },
+  // A folding card's heading (see "Folding cards"): only S.fold and the marks change, nothing is
+  // drawn again, and the keyboard stays on the heading's button.
+  fold(d){ if(!Object.prototype.hasOwnProperty.call(FOLD_START, d.fold)) return; S.fold[d.fold] = !foldOpen(d.fold); applyFolds(); },
   async block(d){
     // A needed name skips this general question: the server asks a fuller one (see blockAddress).
     if(d.v === 'ok' && !d.needed){

@@ -778,7 +778,8 @@ class DashboardSiteLists(unittest.TestCase):
                       self.part("groupNotHere"))
 
     def test_the_group_tiles_carry_that_word(self):
-        self.assertIn("'<span class=\"badge danger\">Internet off</span>' : ''}${groupNotHere(g)}</span>", self.part("viewGroups"))
+        self.assertIn("'<span class=\"badge danger\">Internet off</span>' : ''}${groupOnNow(g)}${groupNotHere(g)}</span>",
+                      self.part("viewGroups"))
 
     def test_the_home_pages_schedule_notice_names_each_kind_whose_list_is_missing(self):
         words = self.part("bedtimeNotHere")
@@ -902,9 +903,14 @@ class DashboardConnections(unittest.TestCase):
         cls.page = page
         cls.notice = page[page.index("function connectionWords(c){"):page.index("/* ---------- Devices that change address")]
 
-    def test_the_notice_is_on_the_home_page(self):
-        home = self.page[self.page.index("function viewHome(){"):self.page.index("function connectionWords(c){")]
-        self.assertIn("  ${firewallNotice()}\n  ${connectionsNotice()}\n", home)
+    def test_the_notice_is_on_the_home_page_in_a_part_of_its_own(self):
+        # Not in the top part, which the day's figures redraw at nearly every refresh: its fold
+        # button would lose the keyboard each time.
+        self.assertIn("drawPart('homeJoined', connectionsNotice());", self.page)
+        frame = self.page[self.page.index("function viewHome(){"):self.page.index("function tileFigs(d){")]
+        self.assertIn('<div id="homeJoined"></div>', frame)
+        top = self.page[self.page.index("function homeTop(){"):self.page.index("function homeFoot(){")]
+        self.assertNotIn("connectionsNotice", top)
 
     def test_one_connection_shows_nothing(self):
         self.assertIn("if(all.length < 2) return '';", self.notice)
@@ -2026,7 +2032,7 @@ class DashboardFindADevice(unittest.TestCase):
 
     def test_what_was_typed_and_the_filters_are_kept_in_the_pages_state(self):
         state = self.page[self.page.index("const S = {"):]
-        self.assertIn("homeSearch:'', homeOnly:new Set()};", state[:state.index("};") + 2])
+        self.assertIn("homeSearch:'', homeOnly:new Set(),", state[:state.index("};") + 2])
 
     def test_they_are_not_kept_in_the_address_a_cookie_or_the_browsers_storage(self):
         for store in ("localStorage", "sessionStorage", "location.hash", "pushState", "replaceState"):
@@ -2832,7 +2838,7 @@ class DashboardGroupReach(unittest.TestCase):
 
     def test_the_line_sits_above_the_rules(self):
         frame = self.part("viewGroup")
-        self.assertLess(frame.index('<div id="groupReach"></div>'), frame.index("${controls('group:' + g.id, 'this group')}"))
+        self.assertLess(frame.index('<div id="groupReach"></div>'), frame.index("controls('group:' + g.id, 'this group')"))
 
     def test_the_groups_list_carries_no_count_that_changes_as_devices_come_and_go(self):
         tiles = self.part("viewGroups")
@@ -3805,13 +3811,13 @@ class DashboardBedtimeEase(unittest.TestCase):
         self.assertIn("${easeControls(x, 'home')}", self.part("bedtimeNotice"))
 
     def test_the_home_page_asks_the_pi_for_the_schedules(self):
-        self.assertIn("if(S.tab === 'schedules' || S.tab === 'rules' || S.tab === 'home' || (S.tab === 'groups' && S.group))",
+        self.assertIn("if(S.tab === 'schedules' || S.tab === 'rules' || S.tab === 'home' || S.tab === 'groups')",
                       self.page)
 
     def test_the_group_pages_frame_gets_nothing_new_but_its_rules(self):
         frame = self.part("viewGroup")
         self.assertNotRegex(frame, r"ease|bedtime")
-        self.assertIn("${controls('group:' + g.id, 'this group')}", frame)
+        self.assertIn("controls('group:' + g.id, 'this group'))}", frame)
 
     # ----- a press
 
@@ -4557,6 +4563,335 @@ class Readme(unittest.TestCase):
         versions = re.findall(r"^## (\d+\.\d+)", read("CHANGELOG.md"), flags=re.M)
         self.assertEqual(versions, sorted(versions, key=lambda v: [int(x) for x in v.split(".")], reverse=True))
         self.assertGreaterEqual(len(versions), 5)
+
+
+class DashboardFoldingCards(unittest.TestCase):
+    """Shorter pages: the parts of a device's page and a group's page are cards that fold, "What it
+    has been talking to" shows its first 20 rows until "Show all" is pressed, and the home page's
+    notice that this computer is joined to the network more than once folds to one line. These checks
+    read the page's text: nothing is run in a browser, so how the cards look in each look, that the
+    keyboard stays on a heading's button and what a screen reader says are tried by hand
+    (docs/TESTING.md, manual step 125)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+        cls.styles = cls.css[cls.css.index("/* Folding cards:"):cls.css.index("@media (prefers-reduced-motion: reduce){")]
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start + 1:])
+        return self.page[start:start + 1 + end.start()]
+
+    def action(self, name):
+        """One line of the page's `actions`: the entry that opens with this name."""
+        start = self.page.index("\n  %s(" % name) + 1
+        return self.page[start:self.page.index("\n", start)]
+
+    # ----- the heading: a button that says whether it is open and what it opens
+
+    def test_a_cards_heading_is_a_button_inside_a_heading(self):
+        self.assertIn('<${h} class="fold-head"><button type="button" class="fold" id="fold-${esc(kind)}" data-act="fold"',
+                      self.part("foldHead"))
+
+    def test_a_cards_button_says_whether_it_is_open(self):
+        self.assertIn('aria-expanded="false"', self.part("foldHead"))
+
+    def test_a_cards_button_names_the_part_it_opens(self):
+        self.assertIn('aria-controls="${esc(foldBody(kind))}"', self.part("foldHead"))
+        self.assertIn('<div class="fold-body" id="${esc(foldBody(kind))}" hidden>', self.part("foldCard"))
+
+    def test_a_cards_button_carries_a_chevron_drawn_as_the_other_icons_are(self):
+        self.assertIn("chevron: svg('<path d=\"M6 9l6 6 6-6\"/>', 'chevron'),", self.page)
+        self.assertIn("${ICON.chevron}</button>", self.part("foldHead"))
+
+    def test_a_cards_button_is_at_least_44_pixels_tall(self):
+        self.assertRegex(self.styles, r"\n\.fold\{[^}]*min-height:44px")
+
+    def test_the_chevron_turns_over_while_the_card_is_open(self):
+        self.assertIn('.fold[aria-expanded="true"] .chevron{transform:rotate(180deg)}', self.styles)
+
+    def test_the_summary_is_shown_only_while_the_card_is_folded(self):
+        self.assertIn('.fold-sum:empty,.fold[aria-expanded="true"] .fold-sum{display:none}', self.styles)
+
+    def test_the_cards_styles_carry_no_fixed_colours(self):
+        self.assertNotRegex(self.styles, r"#[0-9a-fA-F]{3,8}\b")
+
+    def test_the_cards_markup_carries_no_inline_styles(self):
+        for name in ("foldHead", "foldCard", "viewDevice", "viewGroup", "connectionsNotice"):
+            self.assertNotIn("style=", self.part(name), name)
+
+    # ----- folded means hidden, and whether a card is open lives in S
+
+    def test_a_card_is_drawn_folded_with_its_part_hidden(self):
+        # The hidden attribute: screen readers pass a folded part over as well.
+        self.assertIn(" hidden>${content}</div></div>`;", self.part("foldCard"))
+
+    def test_whether_a_card_is_open_is_kept_in_the_pages_state(self):
+        state = self.page[self.page.index("const S = {"):]
+        self.assertIn("fold:{}", state[:state.index("};")])
+
+    def test_whether_a_card_is_open_is_kept_for_each_kind_of_card_not_each_device(self):
+        self.assertIn("S.fold[kind] = start === 'wide' ? !phone : !!start;", self.part("foldOpen"))
+        self.assertNotIn("S.device", self.part("foldOpen"))
+
+    def test_a_kinds_start_is_worked_out_once_and_then_kept(self):
+        self.assertIn("if(!Object.prototype.hasOwnProperty.call(S.fold, kind)){", self.part("foldOpen"))
+
+    def test_the_marks_are_set_from_the_pages_state(self):
+        folds = self.part("applyFolds")
+        self.assertIn("const open = foldOpen(b.dataset.fold)", folds)
+        self.assertIn("b.setAttribute('aria-expanded', want)", folds)
+        self.assertIn("body.hidden = !open;", folds)
+
+    def test_every_drawing_sets_the_cards_after_it_has_drawn(self):
+        render = self.part("render")
+        self.assertLess(render.index("$('view').innerHTML = v;"), render.index("applyFolds();"))
+        self.assertLess(render.index("drawGroup();"), render.index("applyFolds();"))
+        self.assertLess(render.index("drawHome();"), render.index("applyFolds();"))
+
+    def test_no_view_writes_whether_a_card_is_open_into_its_text(self):
+        # In the text, a press would change the frame, and the next refresh would draw it again
+        # and take the keyboard off the button just pressed.
+        for name in ("foldHead", "foldCard", "viewDevice", "viewGroup", "connectionsNotice", "viewHome"):
+            for word in ("S.fold", "foldOpen("):
+                self.assertNotIn(word, self.part(name), name)
+
+    def test_only_a_press_and_the_first_look_change_whether_a_card_is_open(self):
+        self.assertEqual(len(re.findall(r"S\.fold\[[^\]]+\] =", self.page)), 2)
+        self.assertIn("S.fold[d.fold] = !foldOpen(d.fold);", self.action("fold"))
+
+    def test_no_refresh_folds_or_unfolds_a_card(self):
+        for name in ("refresh", "softRender", "drawList", "drawGroup", "drawHome"):
+            self.assertNotIn("S.fold", self.part(name), name)
+
+    def test_a_press_draws_nothing_again_so_the_keyboard_stays_on_the_button(self):
+        press = self.action("fold")
+        self.assertIn("applyFolds(); },", press)
+        for drawing in ("render(", "refresh(", "drawPart(", "innerHTML"):
+            self.assertNotIn(drawing, press)
+
+    def test_a_press_on_an_unknown_kind_of_card_changes_nothing(self):
+        self.assertIn("if(!Object.prototype.hasOwnProperty.call(FOLD_START, d.fold)) return;", self.action("fold"))
+
+    # ----- what starts open
+
+    def test_the_rules_start_open_on_every_screen(self):
+        self.assertIn("devRules:true, groupRules:true", self.page)
+
+    def test_a_devices_addresses_start_folded_on_every_screen(self):
+        self.assertIn("devDetails:false", self.page)
+
+    def test_the_long_lists_and_the_notice_start_folded_on_a_phone_only(self):
+        self.assertIn("devActivity:'wide', groupMembers:'wide', homeJoined:'wide'", self.page)
+
+    def test_a_phone_is_the_width_the_style_sheet_takes_for_one(self):
+        self.assertIn("const PHONE_WIDTH = '(max-width:760px)';", self.page)
+        self.assertIn("@media (max-width:760px){", self.css)
+        self.assertIn("window.matchMedia(PHONE_WIDTH).matches", self.part("foldOpen"))
+
+    # ----- a device's page
+
+    def test_a_devices_rules_are_a_card(self):
+        self.assertIn("${foldCard('devRules', 'Rules for this device', rulesSummary(scopeOf(S.device)), "
+                      "controls(scopeOf(S.device), 'this device'))}", self.part("viewDevice"))
+
+    def test_a_devices_addresses_are_a_card(self):
+        self.assertIn("${foldCard('devDetails', 'This device\\'s addresses', detailsSummary(d), deviceDetails(d))}",
+                      self.part("viewDevice"))
+
+    def test_what_a_device_has_been_talking_to_is_a_card_holding_its_history_tools(self):
+        device = self.part("viewDevice")
+        card = device[device.index("${foldCard('devActivity', 'What it has been talking to', '',"):]
+        self.assertIn('data-act="clear">Forget this device\'s history</button></p>`)}', card)
+
+    def test_the_addresses_card_is_named_by_its_heading(self):
+        self.assertIn('<section class="card details" aria-labelledby="fold-devDetails">', self.part("deviceDetails"))
+
+    def test_the_activity_summary_counts_the_sites_and_those_blocked(self):
+        summary = self.part("activitySummary")
+        self.assertIn("const n = S.activity.length, b = S.activity.filter(g => g.b || g.some_blocked).length;", summary)
+        self.assertIn("return esc('Contacted ' + num(n) + (n === 1 ? ' site ' : ' sites ') + when + (b ? ', ' + num(b) + ' of them blocked' : ''));",
+                      summary)
+
+    def test_the_activity_summary_says_nothing_until_the_pi_has_answered(self):
+        self.assertIn("if(S.activityFor !== S.device + '|' + S.hours) return '';", self.part("activitySummary"))
+        self.assertIn("S.activityFor = dev + '|' + hours;", self.part("refresh"))
+
+    def test_the_activity_summary_is_a_part_of_its_own(self):
+        # Its heading's button keeps the keyboard while the summary changes at a refresh.
+        self.assertIn("drawPart('foldSum-devActivity', activitySummary());", self.part("drawList"))
+
+    def test_the_addresses_summary_counts_with_num(self):
+        summary = self.part("detailsSummary")
+        self.assertIn("num(n) + ' network address'", summary)
+        self.assertIn("num(m) + ' hardware address'", summary)
+
+    def test_the_rules_summary_names_a_schedule_by_the_pis_word_escaped(self):
+        summary = self.part("rulesSummary")
+        self.assertIn("S.schedules.filter(x => forScope(x, scope) && x.active).forEach(x => say.push(esc(x.name) + ' on now'));", summary)
+        self.assertNotIn("Date", summary)
+
+    # ----- a shorter list
+
+    def test_the_list_shows_its_first_20_rows(self):
+        self.assertIn("const ACTIVITY_FIRST = 20;", self.page)
+        self.assertIn("(S.activityAll ? list : list.slice(0, ACTIVITY_FIRST))", self.part("activityList"))
+
+    def test_the_filters_and_the_search_work_on_the_whole_list(self):
+        self.assertIn("const list = activityMatches();", self.part("activityList"))
+        self.assertNotIn("slice", self.part("activityMatches"))
+
+    def test_the_rows_keep_the_order_chosen(self):
+        self.assertIn("if(S.sort === 'last') list = [...list].sort((a,b) => b.last - a.last);", self.part("activityMatches"))
+
+    def test_a_row_can_still_be_opened_to_show_its_addresses(self):
+        self.assertIn('data-act="expand" data-b="${esc(g.base)}" aria-expanded="${open}"', self.part("activityList"))
+
+    def test_show_all_is_a_button_kept_in_the_frame(self):
+        self.assertIn('<button class="btn" id="listMore" data-act="listall" aria-controls="list" hidden></button>',
+                      self.part("viewDevice"))
+
+    def test_show_all_counts_every_row_that_matches(self):
+        draw = self.part("drawList")
+        self.assertIn("const n = activityMatches().length, hide = n <= ACTIVITY_FIRST;", draw)
+        self.assertIn("'Show all ' + num(n)", draw)
+
+    def test_show_all_has_only_its_words_set_so_it_keeps_the_keyboard(self):
+        self.assertIn("sayIn(more, S.activityAll ?", self.part("drawList"))
+
+    def test_show_all_shows_every_row(self):
+        self.assertIn("listall(){ S.activityAll = !S.activityAll; drawList(); },", self.page)
+
+    def test_opening_a_device_shows_only_its_first_rows_again(self):
+        self.assertIn("S.activityAll = false;", self.action("open"))
+
+    def test_the_rows_are_a_part_of_their_own_and_not_in_the_frame(self):
+        self.assertIn('<div class="card flush list" id="list"></div>', self.part("viewDevice"))
+        self.assertNotIn("activityList()", self.part("viewDevice"))
+        self.assertIn("if($('list')) drawList();", self.part("render"))
+
+    # ----- a group's page
+
+    def test_a_groups_rules_are_a_card(self):
+        self.assertIn("${foldCard('groupRules', 'Rules for this group', rulesSummary('group:' + g.id), "
+                      "controls('group:' + g.id, 'this group'))}", self.part("viewGroup"))
+
+    def test_a_groups_devices_are_a_card_named_by_its_heading(self):
+        self.assertIn("${foldCard('groupMembers', 'Devices in this group', '', `<section class=\"card members\" "
+                      "aria-labelledby=\"fold-groupMembers\">", self.part("viewGroup"))
+
+    def test_a_groups_frame_still_reads_nothing_about_any_device(self):
+        frame = self.part("viewGroup")
+        for word in ("S.devices", "membersSummary", "coverage", "groupMembers("):
+            self.assertNotIn(word, frame, word)
+
+    def test_the_devices_summary_is_drawn_into_a_part_of_its_own(self):
+        self.assertIn("drawPart('foldSum-groupMembers', membersSummary(inside));", self.part("drawGroup"))
+
+    def test_the_devices_summary_counts_with_the_coverage_tests_and_no_test_of_its_own(self):
+        summary = self.part("membersSummary")
+        self.assertIn("const n = coverageCounts(members)", summary)
+        self.assertIn("if(!coverageKnown() || !n.all || throughRouter(coverageCounts(S.devices))) return said;", summary)
+        for own in ("coverageOf(", "d.coverage", "d.last", "notUsingQuietNet("):
+            self.assertNotIn(own, summary, own)
+
+    def test_the_devices_summary_says_no_record_when_none_has_asked(self):
+        self.assertIn("' asking QuietNet in the last day'", self.part("membersSummary"))
+        self.assertIn("', no record of '", self.part("membersSummary"))
+
+    def test_the_devices_summary_writes_its_numbers_with_num(self):
+        summary = self.part("membersSummary")
+        self.assertIn("num(members.length)", summary)
+        self.assertIn("num(n.using)", summary)
+
+    # ----- the home page's notice
+
+    def test_the_joined_notice_folds_to_one_line_with_more(self):
+        self.assertIn("${foldHead('homeJoined', 'This computer is joined to your home network more than once', 'More')}",
+                      self.part("connectionsNotice"))
+
+    def test_every_word_of_the_joined_notice_is_in_its_folded_part(self):
+        notice = self.part("connectionsNotice")
+        body = notice[notice.index('<div class="fold-body" id="${esc(foldBody(\'homeJoined\'))}" hidden>'):]
+        for words in ("${all.map(connectionWords).join(' and ')}", "It answers lookups at each address",
+                      "With both fixed, your router can name one as its first DNS server and the other as its second."):
+            self.assertIn(words, body)
+
+    def test_the_home_pages_frame_gains_only_an_empty_part(self):
+        frame = self.part("viewHome")
+        self.assertIn('<div id="homeSchedules"></div>\n  <div id="homeJoined"></div>\n  <div id="homeTop"></div>', frame)
+
+    def test_the_cards_have_no_emoji(self):
+        for name in ("foldHead", "foldCard", "applyFolds", "rulesSummary", "activitySummary", "detailsSummary",
+                     "membersSummary", "connectionsNotice", "groupBlocked", "groupOnNow"):
+            self.assertNotRegex(self.part(name), "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", name)
+
+
+class DashboardGroupSummaries(unittest.TestCase):
+    """Each group's state in a few words on the Groups list: how many devices, what is blocked by
+    name, Safer searching, the internet switched off and a schedule in force now, from the fields
+    GET /api/groups and GET /api/schedules send, and today's words from an older Pi. Reads the
+    page's text; the list was tried by hand as well (docs/TESTING.md, manual step 125)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start + 1:])
+        return self.page[start:start + 1 + end.start()]
+
+    def test_a_tile_says_what_is_blocked(self):
+        self.assertIn('<span class="tile-figs">${groupBlocked(g)}</span>', self.part("viewGroups"))
+
+    def test_what_is_blocked_is_named_from_the_list_of_services_escaped(self):
+        self.assertIn("const names = g.blocked.map(id => esc((S.services.find(v => v.id === id) || {}).name || id));",
+                      self.part("groupBlocked"))
+
+    def test_three_are_named_and_the_rest_are_counted(self):
+        blocked = self.part("groupBlocked")
+        self.assertIn("const shown = names.slice(0, NAMES_IN_A_LINE), more = names.length - shown.length;", blocked)
+        self.assertIn("if(more > 0) return 'Blocked: ' + shown.join(', ') + ' and ' + num(more) + ' more';", blocked)
+
+    def test_nothing_is_said_when_nothing_is_blocked(self):
+        self.assertIn("if(!g.blocked.length) return '';", self.part("groupBlocked"))
+
+    def test_an_older_pi_gets_todays_words(self):
+        self.assertIn("if(!Array.isArray(g.blocked)) return `${num(g.services)} service${g.services === 1 ? '' : 's'} blocked`;",
+                      self.part("groupBlocked"))
+
+    def test_a_kind_of_site_whose_list_is_missing_is_still_said_so(self):
+        self.assertIn("${groupOnNow(g)}${groupNotHere(g)}</span>", self.part("viewGroups"))
+
+    def test_a_tile_says_safer_searching_is_on_when_either_switch_is_on(self):
+        self.assertIn("const safe = g.safe && (g.safe.search || g.safe.youtube) ? '<span class=\"badge accent\">Safer searching on</span>' : '';",
+                      self.part("groupOnNow"))
+
+    def test_a_tile_still_says_the_internet_is_off(self):
+        self.assertIn("${g.off ? '<span class=\"badge danger\">Internet off</span>' : ''}", self.part("viewGroups"))
+
+    def test_a_tile_names_each_schedule_in_force_now_escaped(self):
+        self.assertIn("return safe + S.schedules.filter(x => forScope(x, 'group:' + g.id) && x.active)\n"
+                      "    .map(x => `<span class=\"badge danger\">${esc(x.name)} on now</span>`).join('');",
+                      self.part("groupOnNow"))
+
+    def test_a_schedule_in_force_is_the_pis_word_never_this_browsers_clock(self):
+        on_now = self.part("groupOnNow")
+        for clock in ("Date", "getHours", "x.start", "x.end"):
+            self.assertNotIn(clock, on_now, clock)
+
+    def test_the_groups_list_asks_the_pi_for_the_schedules(self):
+        self.assertIn("if(S.tab === 'schedules' || S.tab === 'rules' || S.tab === 'home' || S.tab === 'groups')", self.part("refresh"))
+
+    def test_the_tile_still_counts_its_devices_with_num(self):
+        self.assertIn("${num(g.members.length)} device${g.members.length === 1 ? '' : 's'}", self.part("viewGroups"))
 
 
 class DashboardBlockedJustNow(unittest.TestCase):
