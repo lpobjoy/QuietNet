@@ -1864,6 +1864,15 @@ class SigningInIsCounted(PasskeyCase):
         status, reply, _ = self.sign_in(jar=self.jar)      # signed in here with the password, so it has the marker
         self.assertEqual((status, reply), (200, {"ok": True, "go": "/"}))
 
+    def test_a_browser_signed_in_to_any_account_here_passes_the_shared_limit(self):
+        self.limit("PASSKEY_LIMIT_OVERALL", (3, 900))
+        for _ in range(3):
+            relay.throttle.fail("passkey")
+        self.make_account("stranger@example.com")       # an account of their own, with no passkey
+        jar = self.jar_for("stranger@example.com")
+        status, _, _ = jar.passkey_post("/login/passkey/begin")
+        self.assertEqual(status, 200)
+
     def test_a_browser_that_signed_in_here_before_is_still_held_to_its_addresss_limit(self):
         for _ in range(relay.PASSKEY_LIMIT_PER_ADDRESS[0]):
             relay.throttle.fail("passkey-from:127.0.0.1")

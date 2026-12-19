@@ -4158,7 +4158,10 @@ class Relay(BaseHTTPRequestHandler):
     def known_browser(self):
         """True if this browser carries a good 'signed in here before' marker (the qn_known cookie, see
         known_device_token) for some account and that account's current password. Only a sign-in sets
-        it, so it is no help to a stranger."""
+        it, so it is no help to someone with no account here; but it may be any account, since a passkey
+        sign-in names none until it is checked, so someone who has made an account of their own (while
+        sign-up is open, or through an invite link) passes the shared limit too. They are still held to
+        their address's limit, and no passkey can be guessed this way."""
         value = self.cookie("qn_known") or ""
         number = value.partition(".")[0]
         if not (number.isascii() and number.isdigit() and len(number) <= 12):
