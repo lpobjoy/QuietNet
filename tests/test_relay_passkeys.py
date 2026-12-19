@@ -38,6 +38,7 @@ its RS256 signatures were byte for byte openssl's own for all six RSA fixtures (
 chance in it), and the first P-256 key's private number gives openssl's public key. Tests here check
 all three again. The signer is for tests only: the relay never signs anything.
 """
+import calendar
 import hashlib
 import hmac
 import html
@@ -933,6 +934,33 @@ class CoseKeys(unittest.TestCase):
         with self.assertRaises(relay.PasskeyProblem):
             relay.cose_key([1, 2, 3])
 
+    def test_an_rs256_key_with_an_even_modulus_is_refused(self):
+        n, _ = FIRST_RSA
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.cose_key({1: 3, 3: -257, -1: (n ^ 1).to_bytes(256, "big"), -2: b"\x01\x00\x01"})
+
+    def test_an_rs256_key_of_4096_bits_is_taken(self):
+        n = (1 << 4095) | 1
+        self.assertEqual(relay.cose_key({1: 3, 3: -257, -1: n.to_bytes(512, "big"), -2: b"\x01\x00\x01"}),
+                         ("RS256", (n, 65537)))
+
+    def test_an_rs256_key_over_4096_bits_is_refused(self):
+        n = (1 << 4096) | 1
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.cose_key({1: 3, 3: -257, -1: n.to_bytes(513, "big"), -2: b"\x01\x00\x01"})
+
+    def test_an_rs256_key_with_an_exponent_just_below_2_to_the_32_is_taken(self):
+        n, _ = FIRST_RSA
+        e = (1 << 32) - 1
+        self.assertEqual(relay.cose_key({1: 3, 3: -257, -1: n.to_bytes(256, "big"), -2: e.to_bytes(4, "big")}),
+                         ("RS256", (n, e)))
+
+    def test_an_rs256_key_with_an_exponent_of_2_to_the_32_or_more_is_refused(self):
+        n, _ = FIRST_RSA
+        for e in ((1 << 32) + 1, n - 2):        # the second: a huge exponent, the most the old check let through
+            with self.assertRaises(relay.PasskeyProblem):
+                relay.cose_key({1: 3, 3: -257, -1: n.to_bytes(256, "big"), -2: e.to_bytes(256, "big")})
+
 
 class AuthenticatorData(unittest.TestCase):
     """parse_auth_data(): the layout read strictly."""
@@ -1004,8 +1032,8 @@ class SmallPieces(unittest.TestCase):
         self.assertEqual(len(relay.passkey_words("x" * 500)), relay.PASSKEY_NAME_MOST)
 
     def test_a_passkey_with_no_name_is_named_by_the_day_it_was_added(self):
-        self.assertEqual(relay.passkey_name("  ", time.mktime((2026, 12, 19, 12, 0, 0, 0, 0, 0))),
-                         "Passkey added 19 December 2026")
+        noon = calendar.timegm((2026, 12, 19, 12, 0, 0, 0, 0, 0))      # noon in UTC, whatever this computer's time zone
+        self.assertEqual(relay.passkey_name("  ", noon), "Passkey added 19 December 2026")
 
     def test_the_public_address_comes_from_quietnet_relay_url(self):
         self.assertEqual(relay.passkey_site({"QUIETNET_RELAY_URL": "https://Relay.Example.com/"}),
@@ -1187,7 +1215,8 @@ class AddingAPasskey(PasskeyCase):
 
     def test_a_passkey_with_no_name_typed_is_named_by_the_day_it_was_added(self):
         self.added(name="")
-        self.assertEqual(self.stored()[0][1], "Passkey added " + relay.long_date(time.time()))
+        name, created = relay.sql("SELECT name, created FROM passkeys", one=True)
+        self.assertEqual(name, "Passkey added " + relay.long_date(created))
 
     def test_an_rs256_passkey_is_added(self):
         self.added(device=Device("RS256"))
@@ -1293,6 +1322,39 @@ class AddingRefusals(PasskeyCase):
     def test_an_rsa_key_under_2048_bits_is_refused(self):
         n, e = FIRST_RSA
         self.refused_adding(cose=cbor({1: 3, 3: -257, -1: (n >> 16).to_bytes(254, "big"), -2: b"\x01\x00\x01"}))
+
+    def test_an_rsa_key_with_a_huge_exponent_is_refused(self):
+        n, _ = FIRST_RSA
+        self.refused_adding(cose=cbor({1: 3, 3: -257, -1: n.to_bytes(256, "big"), -2: (n - 2).to_bytes(256, "big")}))
+
+    def test_an_rsa_key_over_4096_bits_is_refused(self):
+        n = (1 << 8191) | (FIRST_RSA[0] << 1) | 1
+        self.refused_adding(cose=cbor({1: 3, 3: -257, -1: n.to_bytes(1024, "big"), -2: b"\x01\x00\x01"}))
+
+    def test_an_attestation_whose_kind_is_not_short_text_is_refused(self):
+        for fmt in (7, "", "x" * 33):
+            with self.subTest(fmt=fmt):
+                self.refused_adding(fmt=fmt)
+
+    def test_an_attestation_whose_statement_is_not_a_map_is_refused(self):
+        self.refused_adding(statement=[])
+
+    def test_extensions_that_are_not_a_map_are_refused(self):
+        self.refused_adding(flags=UP_UV | 0x40 | 0x80, extra=cbor(["credProtect", 2]))
+
+    def test_a_credential_whose_type_is_not_public_key_is_refused(self):
+        credential = self.device.create(self.begin_adding())
+        credential["type"] = "password"
+        status, answer, _ = self.jar.passkey_post("/passkeys/finish", credential)
+        self.assertEqual((status, answer), (400, {"error": relay.PASSKEY_NOT_ADDED}))
+        self.assertEqual(self.stored(), [])
+
+    def test_a_credential_whose_id_is_not_its_raw_id_is_refused(self):
+        credential = self.device.create(self.begin_adding())
+        credential["id"] = b64(b"another id")
+        status, answer, _ = self.jar.passkey_post("/passkeys/finish", credential)
+        self.assertEqual((status, answer), (400, {"error": relay.PASSKEY_NOT_ADDED}))
+        self.assertEqual(self.stored(), [])
 
     def test_an_attestation_object_with_more_than_its_three_parts_is_refused(self):
         self.refused_adding(more={"authData2": b"x"})
@@ -1442,6 +1504,15 @@ class AddingNeedsARecentSignIn(PasskeyCase):
         self.jar.post("/passkeys/confirm", form={"password": "not it at all"})
         self.assertEqual(len(relay.throttle.failures.get("login-known:" + EMAIL, [])), 1)   # it signed in here before
 
+    def test_giving_the_password_again_at_the_sign_in_limit_is_refused_as_too_many(self):
+        self.not_recent()
+        for _ in range(relay.LOGIN_LIMIT_KNOWN_BROWSER[0]):     # this browser signed in here before
+            relay.throttle.fail("login-known:" + EMAIL)
+        status, text, _ = self.jar.post("/passkeys/confirm", form={"password": PASSWORD})
+        self.assertEqual(status, 429)
+        self.assertIn(html_text(relay.TOO_MANY), text)
+        self.assertNotIn("Wrong password.", text)
+
     def test_signing_in_with_a_passkey_counts_as_a_recent_sign_in(self):
         self.added()
         status, _, jar = self.sign_in()
@@ -1484,7 +1555,8 @@ class SigningIn(PasskeyCase):
 
     def test_the_passkeys_page_says_when_a_passkey_was_last_used(self):
         self.sign_in()
-        self.assertIn("Last used " + relay.long_date(time.time()), self.jar.get("/passkeys")[1])
+        used = relay.sql("SELECT last_used FROM passkeys", one=True)[0]
+        self.assertIn("Last used " + relay.long_date(used), self.jar.get("/passkeys")[1])
 
     def test_the_sign_in_options_name_no_account(self):
         options = self.begin_signing_in(Jar(self.port))
@@ -1496,8 +1568,9 @@ class SigningIn(PasskeyCase):
         jar = Jar(self.port)
         self.begin_signing_in(jar)
         flags = jar.flags["qn_passkey"]
-        for part in ("HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=300"):
+        for part in ("HttpOnly", "SameSite=Lax", "Path=/"):
             self.assertIn(part, flags)
+        self.assertRegex(flags, r"Max-Age=300\b")
 
     def test_the_pre_login_cookie_is_cleared_once_answered(self):
         _, _, jar = self.sign_in()
@@ -1530,12 +1603,53 @@ class SigningIn(PasskeyCase):
         status, _, r = jar.post("/login", form={"email": EMAIL, "password": PASSWORD})
         self.assertEqual((status, r.getheader("Location")), (303, "/"))
 
-    def test_a_person_given_access_signs_in_with_their_own_passkey_to_their_own_account(self):
+    def test_a_second_account_signs_in_with_its_own_passkey_to_its_own_account(self):
         sam = self.make_account("sam@example.com")
         device = Device(seed=b"sam")
         self.added(jar=self.jar_for("sam@example.com"), device=device)
         _, _, jar = self.sign_in(device=device)
         self.assertEqual(relay.read_session(jar.cookies["qn_session"]), sam)
+
+
+class PersonGivenAccess(PasskeyCase):
+    """Someone the owner gave access to a QuietNet (pi_people) has passkeys of their own, and only
+    their own: the access is to the Pi, never to the owner's account."""
+
+    def setUp(self):
+        """The owner (this test's account) pairs a Pi, adds a passkey, and gives sam access to the Pi;
+        sam adds a passkey of his own."""
+        super().setUp()
+        self.added(name="Owner's phone")
+        self.pid, _ = self.paired_pi(self.jar)
+        self.sam = self.make_account("sam@example.com")
+        relay.sql("INSERT INTO pi_people(pi_id,user_id,added_by,added_at) VALUES(?,?,?,?)",
+                  (self.pid, self.sam, self.uid, time.time()), commit=True)
+        self.sam_jar = self.jar_for("sam@example.com")
+        self.sam_device = Device(seed=b"sam")
+        self.added(jar=self.sam_jar, device=self.sam_device, name="Sam's phone")
+        self.owners = self.stored()[0][0]
+
+    def test_sam_has_been_given_access_to_the_owners_pi(self):
+        self.assertIsNotNone(relay.reachable_pi(self.sam, self.pid))
+
+    def test_a_person_given_access_signs_in_with_their_own_passkey_to_their_own_account(self):
+        _, _, jar = self.sign_in(device=self.sam_device)
+        self.assertEqual(relay.read_session(jar.cookies["qn_session"]), self.sam)
+
+    def test_a_person_given_access_sees_only_their_own_passkeys(self):
+        text = self.sam_jar.get("/passkeys")[1]
+        self.assertIn(html_text("Sam's phone"), text)
+        self.assertNotIn(html_text("Owner's phone"), text)
+
+    def test_a_person_given_access_cannot_rename_the_owners_passkey(self):
+        status, _, _ = self.sam_jar.post("/passkeys/rename", form={"passkey": self.owners, "name": "Mine now"})
+        self.assertEqual(status, 404)
+        self.assertEqual(self.stored()[0][1], "Owner's phone")
+
+    def test_a_person_given_access_cannot_remove_the_owners_passkey(self):
+        status, _, _ = self.sam_jar.post("/passkeys/remove", form={"passkey": self.owners, "sure": "yes"})
+        self.assertEqual(status, 404)
+        self.assertEqual(len(self.stored()), 1)
 
 
 class SigningInRefusals(PasskeyCase):
@@ -1730,6 +1844,41 @@ class SigningInIsCounted(PasskeyCase):
         status, reply, _ = Jar(self.port).passkey_post("/login/passkey/begin", headers={"X-Forwarded-For": "203.0.113.9"})
         self.assertEqual((status, reply), (429, {"error": relay.TOO_MANY}))
 
+    def test_an_answer_with_no_challenge_waiting_is_counted_for_its_address_only(self):
+        status, reply, _ = Jar(self.port).passkey_post("/login/passkey/finish", {})
+        self.assertEqual((status, reply), (400, {"error": relay.PASSKEY_SIGN_IN_FAILED}))
+        self.assertEqual(len(relay.throttle.failures["passkey-from:127.0.0.1"]), 1)
+        self.assertNotIn("passkey", relay.throttle.failures)
+
+    def test_strangers_answering_with_no_challenge_from_many_addresses_do_not_stop_passkey_sign_ins(self):
+        for n in range(15):
+            for _ in range(relay.PASSKEY_LIMIT_PER_ADDRESS[0]):
+                Jar(self.port).passkey_post("/login/passkey/finish", {},
+                                            headers={"X-Forwarded-For": "2001:db8:%x::1" % n})
+        self.assertEqual(self.sign_in()[0], 200)
+
+    def test_a_browser_that_signed_in_here_before_passes_the_shared_limit(self):
+        self.limit("PASSKEY_LIMIT_OVERALL", (3, 900))
+        for _ in range(3):
+            relay.throttle.fail("passkey")
+        status, reply, _ = self.sign_in(jar=self.jar)      # signed in here with the password, so it has the marker
+        self.assertEqual((status, reply), (200, {"ok": True, "go": "/"}))
+
+    def test_a_browser_that_signed_in_here_before_is_still_held_to_its_addresss_limit(self):
+        for _ in range(relay.PASSKEY_LIMIT_PER_ADDRESS[0]):
+            relay.throttle.fail("passkey-from:127.0.0.1")
+        status, reply, _ = self.jar.passkey_post("/login/passkey/begin")
+        self.assertEqual((status, reply), (429, {"error": relay.TOO_MANY}))
+
+    def test_a_made_up_signed_in_before_marker_does_not_pass_the_shared_limit(self):
+        self.limit("PASSKEY_LIMIT_OVERALL", (3, 900))
+        for _ in range(3):
+            relay.throttle.fail("passkey")
+        jar = Jar(self.port)
+        jar.cookies["qn_known"] = "%d.%s" % (self.uid, "0" * 32)
+        status, reply, _ = jar.passkey_post("/login/passkey/begin")
+        self.assertEqual((status, reply), (429, {"error": relay.TOO_MANY}))
+
     def test_failures_from_another_address_do_not_stop_this_one(self):
         for _ in range(relay.PASSKEY_LIMIT_PER_ADDRESS[0]):
             relay.throttle.fail("passkey-from:203.0.113.9")
@@ -1771,8 +1920,9 @@ class Managing(PasskeyCase):
 
     def test_the_passkeys_page_lists_the_accounts_passkeys(self):
         text = self.jar.get("/passkeys")[1]
+        created = relay.sql("SELECT created FROM passkeys", one=True)[0]
         self.assertIn("Kitchen tablet", text)
-        self.assertIn("Added " + relay.long_date(time.time()) + ". Not used to sign in yet.", text)
+        self.assertIn("Added " + relay.long_date(created) + ". Not used to sign in yet.", text)
 
     def test_a_passkeys_name_is_escaped_on_the_page(self):
         relay.sql("UPDATE passkeys SET name=?", ('<script>alert("x")</script>',), commit=True)
@@ -1986,6 +2136,29 @@ class PasskeyHeaders(PasskeyCase):
     def test_the_create_account_page_has_no_passkey_button(self):
         self.assertNotIn('id="passkeySignIn"', Jar(self.port).get("/signup")[1])
 
+    def script_part(self, name):
+        """The text of one function in /passkey.js, from its name to the next function at its level."""
+        script = relay.PASSKEY_SCRIPT
+        start = script.index("  function %s(" % name)
+        end = script.find("\n  function ", start + 1)
+        return script[start:end if end > 0 else len(script)]
+
+    def test_adding_words_a_cancelled_passkey_for_adding(self):
+        self.assertIn("No passkey was made: it was cancelled or took too long, or this device may already have one "
+                      "for this account. Press Add a passkey to try again.", self.script_part("whyNot"))
+        self.assertIn("throw problem(whyNot(err, true));", self.script_part("addPasskey"))
+        self.assertIn("throw problem(whyNot(null, true));", self.script_part("addPasskey"))
+
+    def test_adding_never_says_to_use_the_password_instead(self):
+        part = self.script_part("addPasskey")
+        self.assertNotIn("whyNot(err)", part)
+        self.assertNotIn("whyNot(null)", part)
+
+    def test_signing_in_words_a_cancelled_passkey_for_signing_in(self):
+        self.assertIn("No passkey was used: it was cancelled, it took too long, or this device has no passkey for "
+                      "this relay. You can try again, or use your password.", self.script_part("whyNot"))
+        self.assertIn("throw problem(whyNot(err)); });", self.script_part("signIn"))
+
     def test_the_relays_style_sheet_keeps_hidden_things_hidden(self):
         self.assertIn("[hidden]{display:none!important}", relay.RELAY_CSS)
 
@@ -2039,6 +2212,16 @@ class NoPublicAddress(RelayCase):
     def test_the_host_a_request_names_is_never_used_instead(self):
         status, _, _ = self.jar.passkey_post("/passkeys/begin", headers={"Host": "relay.example.com"})
         self.assertEqual(status, 404)
+
+    def test_an_invites_sign_in_says_nothing_of_passkeys(self):
+        owner = self.signed_in("owner@example.com")
+        pid, _ = self.paired_pi(owner)
+        text = owner.post("/pis/%s/invite" % pid)[1]
+        secret = re.search(r"/invite/([A-Za-z0-9_-]{43,64})</pre>", text).group(1)
+        page = Jar(self.port).get("/invite/" + secret)[1]
+        self.assertIn('name="password"', page)
+        self.assertNotIn("Have a passkey?", page)
+        self.assertNotIn('href="/login"', page)
 
 
 class TheLooks(unittest.TestCase):

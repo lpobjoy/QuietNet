@@ -1411,7 +1411,13 @@ PASSKEY_ALGORITHMS = (ES256, RS256)
 CLIENT_DATA_MOST = 2048
 ATTESTATION_MOST = 12 * 1024
 AUTH_DATA_MOST = 4096
-SIGNATURE_MOST = 1024               # an RSA signature for an 8192-bit key; an ES256 one is at most 72
+SIGNATURE_MOST = 512                # an RSA signature for a 4096-bit key; an ES256 one is at most 72
+# The RSA keys taken (cose_key()). Checking a signature costs about as many steps as the exponent has
+# bits, in one call that holds up every other thread of the relay, and anyone signed in can store a
+# key of their own making; so the exponent is held to a small number (real keys use 65537) and the
+# modulus to 4096 bits (real ones are 2048).
+RSA_BITS_FEWEST, RSA_BITS_MOST = 2048, 4096
+RSA_EXPONENT_BELOW = 2 ** 32
 CREDENTIAL_ID_MOST = 1023           # WebAuthn's own limit on a passkey's id
 USER_HANDLE_MOST = 64
 # The bits of the authenticator data's flags byte the relay reads.
@@ -1703,9 +1709,10 @@ def cose_key(value):
     these are the two the relay asks for (PASSKEY_ALGORITHMS), and every check here is written for them.
 
     ES256: key type 2, algorithm -7, curve 1 (P-256), x and y 32 bytes each, a point on the curve.
-    RS256: key type 3, algorithm -257, a modulus n of 2048 to 8192 bits, and the exponent e as the
-    device gives it, as long as it is odd and from 3 to below n (anything else is no RSA key). Other
-    labels in the map are left alone: they are not used."""
+    RS256: key type 3, algorithm -257, an odd modulus n of 2048 to 4096 bits, and an odd exponent e
+    from 3 to below 2**32 (RSA_BITS_FEWEST, RSA_BITS_MOST, RSA_EXPONENT_BELOW). Real keys use 65537;
+    a huge exponent would make each signature check hold up the whole relay for about a second, and
+    the key is chosen by whoever adds it. Other labels in the map are left alone: they are not used."""
     if not isinstance(value, dict):
         raise PasskeyProblem("a key that is not a COSE map")
 
@@ -1729,8 +1736,10 @@ def cose_key(value):
         if kty != 3 or not isinstance(n, bytes) or not isinstance(e, bytes):
             raise PasskeyProblem("an RS256 key that is not an RSA key")
         n, e = int.from_bytes(n, "big"), int.from_bytes(e, "big")
-        if not 2048 <= n.bit_length() <= 8192 or not n % 2 or not 3 <= e < n or not e % 2:
-            raise PasskeyProblem("an RS256 key with a modulus under 2048 bits, or numbers no RSA key has")
+        if not RSA_BITS_FEWEST <= n.bit_length() <= RSA_BITS_MOST or not n % 2:
+            raise PasskeyProblem("an RS256 key whose modulus is not an odd number of 2048 to 4096 bits")
+        if not 3 <= e < RSA_EXPONENT_BELOW or not e % 2:
+            raise PasskeyProblem("an RS256 key whose exponent is not an odd number from 3 to below 2**32")
         return "RS256", (n, e)
     raise PasskeyProblem("a kind of key the relay does not take")
 
@@ -1977,17 +1986,25 @@ PASSKEY_SCRIPT = r'''/* QuietNet relay: passkeys (sign in with Face ID or Touch 
     box.hidden = !words;
   }
 
-  /* A plain sentence for an error the browser's passkey call gave. */
-  function whyNot(err) {
+  /* A plain sentence for an error the browser's passkey call gave. `adding` is true on the Passkeys
+     page, where the person is signed in already and is making a passkey, so the words differ from
+     the sign-in page's. Some browsers report a device that already has one of the account's
+     passkeys as NotAllowedError, so that case is named there too. */
+  function whyNot(err, adding) {
     var name = err && err.name;
     if (name === "NotAllowedError") {
-      return "No passkey was used: it was cancelled, it took too long, or this device has no passkey for this relay. You can try again, or use your password.";
+      return adding ? "No passkey was made: it was cancelled or took too long, or this device may already have one for this account. Press Add a passkey to try again."
+                    : "No passkey was used: it was cancelled, it took too long, or this device has no passkey for this relay. You can try again, or use your password.";
     }
     if (name === "InvalidStateError") { return "This device already has a passkey for this account, so another wasn't made."; }
     if (name === "SecurityError") { return "This browser wouldn't use a passkey on this web address. Open the relay at its usual address and try again."; }
-    if (name === "NotSupportedError") { return "This device can't make or use the kind of passkey this relay takes. Use your password, or try another device."; }
+    if (name === "NotSupportedError") {
+      return adding ? "This device can't make the kind of passkey this relay takes. Try another device; your password still works."
+                    : "This device can't make or use the kind of passkey this relay takes. Use your password, or try another device.";
+    }
     if (name === "AbortError") { return "The passkey request was stopped. You can try again."; }
-    return "Something went wrong with the passkey. You can try again, or use your password.";
+    return adding ? "Something went wrong making the passkey. Press Add a passkey to try again."
+                  : "Something went wrong with the passkey. You can try again, or use your password.";
   }
 
   /* Post `body` as JSON to the relay's own `path`. Resolves to {ok, data}; never to the page's own words. */
@@ -2059,9 +2076,9 @@ PASSKEY_SCRIPT = r'''/* QuietNet relay: passkeys (sign in with Face ID or Touch 
         user: {id: fromB64url(o.user.id), name: o.user.name, displayName: o.user.displayName},
         pubKeyCredParams: o.pubKeyCredParams, timeout: o.timeout, attestation: o.attestation,
         authenticatorSelection: o.authenticatorSelection, excludeCredentials: avoid
-      }}).catch(function (err) { throw problem(whyNot(err)); });
+      }}).catch(function (err) { throw problem(whyNot(err, true)); });
     }).then(function (cred) {
-      if (!cred) { throw problem(whyNot(null)); }
+      if (!cred) { throw problem(whyNot(null, true)); }
       say(box, "Checking...", "info");
       var sent = credentialJson(cred, ["clientDataJSON", "attestationObject"]);
       sent.name = nameBox ? nameBox.value : "";
@@ -3096,7 +3113,8 @@ class Relay(BaseHTTPRequestHandler):
 
     def theme_form(self):
         """The Appearance card on the home page: the three looks as radio buttons, the current one
-        ticked, in a form that posts to /theme (the relay's pages have no scripts, so it has a button)."""
+        ticked, in a form that posts to /theme. It has a button because the look needs no script: the
+        only script the relay serves is /passkey.js, and the home page does not load it."""
         current = self.theme()
         options = "".join(
             '<label class="theme-opt"><input type="radio" name="theme" value="%s"%s>'
@@ -3369,7 +3387,8 @@ class Relay(BaseHTTPRequestHandler):
     def confirm_page(self, title, words, action, fields, yes, back, back_words):
         """A page that asks before something is taken away: `words`, then a form posting `fields`
         (with sure=yes added) to `action` behind the button `yes`, and a link `back` to change
-        nothing. The relay's pages carry no scripts, so asking first is a page of its own."""
+        nothing. Asking first is a page of its own, with no script: the only script the relay serves
+        is /passkey.js, which only the sign-in pages and the Passkeys page load."""
         hidden = "".join('<input type="hidden" name="%s" value="%s">' % (html.escape(k), html.escape(str(v)))
                          for k, v in sorted(fields.items()))
         return self.send_html('<div class="card narrow"><h1>%s</h1><p>%s</p><div class="btnrow"><form class="inline" '
@@ -4102,7 +4121,7 @@ class Relay(BaseHTTPRequestHandler):
           - its flags say the person was present (UP) and checked by the device (UV), and that it
             carries a new passkey (AT);
           - that passkey's id is the one the browser named, and its key one of the two kinds taken
-            (cose_key: ES256 on the curve, or RS256 of at least 2048 bits)."""
+            (cose_key: ES256 on the curve, or RS256 of 2048 to 4096 bits with a small exponent)."""
         raw_id, parts = self.credential_parts(body, (("clientDataJSON", CLIENT_DATA_MOST),
                                                      ("attestationObject", ATTESTATION_MOST)))
         check_client_data(parts["clientDataJSON"], "webauthn.create", challenge, origin)
@@ -4128,9 +4147,24 @@ class Relay(BaseHTTPRequestHandler):
 
     def passkey_limited(self, address):
         """True when failed passkey sign-ins have reached a limit: from this network address, or from
-        everyone together (PASSKEY_LIMIT_PER_ADDRESS, PASSKEY_LIMIT_OVERALL)."""
-        return (throttle.blocked("passkey-from:" + address, PASSKEY_LIMIT_PER_ADDRESS)
-                or throttle.blocked("passkey", PASSKEY_LIMIT_OVERALL))
+        everyone together (PASSKEY_LIMIT_PER_ADDRESS, PASSKEY_LIMIT_OVERALL). A browser that has signed
+        in here before (known_browser) is held to the limit for its address only, as the password form
+        does with its own marker: otherwise strangers with many addresses could fill the shared limit on
+        purpose and keep everyone from signing in with a passkey."""
+        if throttle.blocked("passkey-from:" + address, PASSKEY_LIMIT_PER_ADDRESS):
+            return True
+        return throttle.blocked("passkey", PASSKEY_LIMIT_OVERALL) and not self.known_browser()
+
+    def known_browser(self):
+        """True if this browser carries a good 'signed in here before' marker (the qn_known cookie, see
+        known_device_token) for some account and that account's current password. Only a sign-in sets
+        it, so it is no help to a stranger."""
+        value = self.cookie("qn_known") or ""
+        number = value.partition(".")[0]
+        if not (number.isascii() and number.isdigit() and len(number) <= 12):
+            return False
+        row = sql("SELECT pw FROM users WHERE id=?", (int(number),), one=True)
+        return bool(row) and is_known_device(value, int(number), row[0])
 
     def passkey_login_begin(self):
         """POST /login/passkey/begin (JSON from /passkey.js on the sign-in page): a challenge for signing
@@ -4141,7 +4175,8 @@ class Relay(BaseHTTPRequestHandler):
         PASSKEY_CHALLENGE_SECONDS), so only the browser that asked can answer it, once.
 
         Every one counts towards PASSKEY_TRIES_PER_ADDRESS, and none is given while failed passkey
-        sign-ins are at a limit (429), so nobody can make the relay check signatures without end."""
+        sign-ins are at a limit that applies to this browser (passkey_limited; 429), so nobody can make
+        the relay check signatures without end."""
         refused = self.passkey_post_refusal()
         if refused:
             return self.send_json({"error": refused[1]}, refused[0])
@@ -4166,7 +4201,9 @@ class Relay(BaseHTTPRequestHandler):
         Every failure gives the same one sentence (PASSKEY_SIGN_IN_FAILED, 400), which says nothing about
         which check failed; is counted like a wrong password, per network address and overall
         (passkey_limited, 429 once at a limit); and is written to the relay's log with its reason, which
-        never holds a passkey id, a challenge, a cookie or anything else secret."""
+        never holds a passkey id, a challenge, a cookie or anything else secret. An answer with no
+        challenge waiting for it is counted for its address only: it costs the relay nothing, and anyone
+        can send one, so counted overall it would let strangers stop everyone's passkey sign-ins."""
         refused = self.passkey_post_refusal()
         if refused:
             return self.send_json({"error": refused[1]}, refused[0])
@@ -4183,7 +4220,8 @@ class Relay(BaseHTTPRequestHandler):
             uid = self.check_passkey_sign_in(self.body_json(), record["challenge"], origin, rp_id)
         except PasskeyProblem as problem:
             throttle.fail("passkey-from:" + address)
-            throttle.fail("passkey")
+            if record:
+                throttle.fail("passkey")
             say("Passkeys: a sign-in with a passkey was refused: %s." % problem)
             return self.send_json({"error": PASSKEY_SIGN_IN_FAILED}, 400)
         self.signed_in_as(uid)
