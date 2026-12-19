@@ -683,8 +683,9 @@ details li{margin:4px 0}
    (aria-current). The bar is 64px tall, and taller by the room the iPhone's home bar needs where
    the browser gives one (env(), 0 elsewhere); the page keeps exactly that room free at its foot,
    so its last row is never under the bar, and the browser keeps the same room clear when it
-   scrolls something into view (scroll-padding-bottom), so a button given the keyboard by Tab, a
-   screen reader or the page's own focus() never stops beneath the bar. At 360px or less the bar's
+   scrolls something into view (scroll-padding-bottom), so that a button given the keyboard by Tab,
+   a screen reader or the page's own focus() does not stop beneath the bar where the browser follows
+   that; whether iPhone Safari and the screen readers do is not known (known issue 121). At 360px or less the bar's
    names lose their side room and close up a little, so "Schedules" is not cut off on a 320px
    screen. It sits under a dialog (the dialog's z-index is 60), so
    a dialog's buttons are never beneath it. While a box that brings up the keyboard has it, the
