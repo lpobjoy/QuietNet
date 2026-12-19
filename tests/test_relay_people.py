@@ -352,6 +352,61 @@ class AcceptingInvites(PeopleCase):
         self.assertIsNone(relay.sql("SELECT id FROM users WHERE email='sam@example.com'", one=True))
         self.assertEqual(self.people_rows(), [])
 
+    def repaired_after_its_check(self):
+        """A stand-in for Relay.find_invite that finds the invite as it is, then has the owner's Pi
+        paired again straight after, as agent_pair() does for the same Pi: a new entry, the invite
+        and the people moved to it, the old entry deleted. Use it as
+        `with self.repaired_after_its_check() as moved:`; moved[0] is the new entry's id once the
+        stand-in has run. No timing is involved."""
+        real = relay.Relay.find_invite
+        moved = []
+
+        def find_then_repaired(handler, secret):
+            """Look the invite up, then move the Pi to a new entry behind the handler's back."""
+            found = real(handler, secret)
+            new = "f" * 16
+            relay.sql("INSERT INTO pis(id,user_id,name,token,paired,last_seen) SELECT ?,user_id,name,'t',paired,0 "
+                      "FROM pis WHERE id=?", (new, self.pid), commit=True)
+            relay.sql("UPDATE invites SET pi_id=? WHERE pi_id=?", (new, self.pid), commit=True)
+            relay.sql("UPDATE pi_people SET pi_id=? WHERE pi_id=?", (new, self.pid), commit=True)
+            relay.sql("DELETE FROM pis WHERE id=?", (self.pid,), commit=True)
+            moved.append(new)
+            return found
+        patch = mock.patch.object(relay.Relay, "find_invite", find_then_repaired)
+
+        class Moved(object):
+            """Enter the stand-in and hand back the list the new entry's id is put in."""
+            def __enter__(self):
+                """Start the stand-in."""
+                patch.start()
+                return moved
+
+            def __exit__(self, *exc):
+                """Put the real find_invite back."""
+                patch.stop()
+        return Moved()
+
+    def test_an_accept_overtaken_by_a_re_pair_leaves_the_link_open_for_the_new_entry(self):
+        secret = self.invite()
+        b = self.account("sam@example.com")
+        with self.repaired_after_its_check() as moved:
+            status, text, _ = self.accept(b, secret)
+        self.assertNotIn("You can now reach", text)
+        self.assertEqual(relay.sql("SELECT pi_id, used_at FROM invites"), [(moved[0], 0)])
+        self.assertEqual(relay.sql("SELECT pi_id FROM pi_people"), [])
+        status, text, _ = self.accept(b, secret)
+        self.assertIn("You can now reach", text)
+        self.assertEqual(self.people_rows(moved[0]), [self.uid("sam@example.com")])
+
+    def test_a_sign_up_overtaken_by_a_re_pair_makes_no_account_and_leaves_the_link_open(self):
+        secret = self.invite()
+        with self.repaired_after_its_check() as moved:
+            Browser(self.port).post("/invite/signup", form={"invite": secret, "email": "sam@example.com",
+                                                            "password": PASSWORD})
+        self.assertIsNone(relay.sql("SELECT id FROM users WHERE email='sam@example.com'", one=True))
+        self.assertEqual(relay.sql("SELECT pi_id, used_at FROM invites"), [(moved[0], 0)])
+        self.assertEqual(relay.sql("SELECT pi_id FROM pi_people"), [])
+
     def test_an_invite_that_has_run_out_is_refused(self):
         secret = self.invite()
         relay.sql("UPDATE invites SET made_at=made_at-?", (48 * HOUR,), commit=True)
@@ -809,6 +864,26 @@ class TheOwnersLicence(PeopleCase):
         text = b.get("/pi/%s/" % self.pid)[1]
         self.assertNotIn("Your QuietNet licence", text)
         self.assertIn("because its owner&#x27;s licence ended on", text)
+
+
+    def test_a_dashboard_call_refused_for_a_person_given_access_speaks_of_the_owners_licence(self):
+        b = self.given_access()
+        relay.sql("DELETE FROM licences WHERE user_id=?", (self.uid(),), commit=True)
+        self.licence("sam@example.com", state="active")
+        self.gate(True)
+        status, text, _ = b.get("/pi/%s/api/status" % self.pid, headers=API)
+        self.assertEqual(status, 402)
+        self.assertNotIn("Your Pi", text)
+        self.assertIn("its owner has no QuietNet licence", text)
+
+    def test_a_dashboard_call_refused_for_a_person_given_access_says_the_owners_licence_ended(self):
+        b = self.given_access()
+        self.licence(state="expired", period_end=time.time() - 30 * 86400)
+        self.gate(True)
+        status, text, _ = b.get("/pi/%s/api/status" % self.pid, headers=API)
+        self.assertEqual(status, 402)
+        self.assertNotIn("Your Pi", text)
+        self.assertIn("its owner's licence ended on", text)
 
 
 # ------------------------------------------------------------------ taking access away

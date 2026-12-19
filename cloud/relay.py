@@ -1102,8 +1102,20 @@ def licence_sentence(info):
     return "This account has no QuietNet licence yet. Remote access needs one; filtering at home doesn't."
 
 
-def paused_api_sentence(info):
-    """The 'error' sentence in the 402 answer to a dashboard call made while remote access is paused."""
+def paused_api_sentence(info, shared=False):
+    """The 'error' sentence in the 402 answer to a dashboard call made while remote access is paused.
+    `shared` is true for a person the owner gave access to: `info` is then the owner's licence, so
+    the words speak of the owner's licence and 'this QuietNet', never of 'your Pi' (as
+    shared_paused_lead() does for the paused page)."""
+    if shared:
+        if info["state"] == "revoked":
+            return ("Remote access to this QuietNet has been switched off for its owner's licence. "
+                    "It is still blocking at home.")
+        if info["state"] == "expired":
+            return ("Remote access to this QuietNet is paused because its owner's licence %s. "
+                    "It is still blocking at home." % ended_on(info))
+        return ("Remote access to this QuietNet is paused because its owner has no QuietNet licence. "
+                "It is still blocking at home.")
     if info["state"] == "revoked":
         return "Remote access has been switched off for this licence. Your Pi is still blocking at home."
     if info["state"] == "expired":
@@ -2801,7 +2813,7 @@ class Relay(BaseHTTPRequestHandler):
                     return "already"
                 if db.execute("SELECT COUNT(*) FROM pi_people WHERE pi_id=?", (pid,)).fetchone()[0] >= MAX_PEOPLE_PER_PI:
                     return "full"
-                if not self.use_invite(iid, uid, now):
+                if not self.use_invite(iid, uid, now, pid, owner):
                     db.rollback()
                     return "used"
                 db.execute("INSERT INTO pi_people(pi_id,user_id,added_by,added_at) VALUES(?,?,?,?)",
@@ -2813,11 +2825,18 @@ class Relay(BaseHTTPRequestHandler):
         say("People: account %d was given access to Pi %s through invite %d." % (uid, pid, iid))
         return "added"
 
-    def use_invite(self, iid, uid, now):
+    def use_invite(self, iid, uid, now, pid, owner):
         """Mark invite `iid` used by account `uid`, but only if it is still open (not used, not
-        cancelled, not run out). For a caller holding db_lock inside its own transaction. True if done."""
-        return db.execute("UPDATE invites SET used_at=?, used_by=? WHERE id=? AND used_at=0 AND cancelled_at=0 "
-                          "AND made_at>?", (now, uid, iid, now - INVITE_HOURS * 3600)).rowcount == 1
+        cancelled, not run out) and still for Pi `pid` of account `owner`, as find_invite() read it
+        before db_lock was taken. A re-pair in between moves the invite to the Pi's new entry
+        (agent_pair()); without the check the link would be spent and access given to the old,
+        deleted entry, so the person would be told they can reach it and reach nothing. Then nothing is
+        used up, and pressing again finds the invite under its new entry. For a caller holding db_lock
+        inside its own transaction. True if done."""
+        return db.execute("UPDATE invites SET used_at=?, used_by=? WHERE id=? AND pi_id=? AND made_by=? "
+                          "AND used_at=0 AND cancelled_at=0 AND made_at>? AND EXISTS "
+                          "(SELECT 1 FROM pis WHERE id=? AND user_id=?)",
+                          (now, uid, iid, pid, owner, now - INVITE_HOURS * 3600, pid, owner)).rowcount == 1
 
     def accepted(self, invite, outcome):
         """The page after Accept (or after making an account through an invite): what happened."""
@@ -2900,7 +2919,7 @@ class Relay(BaseHTTPRequestHandler):
                                      (email, record, now, invited)).lastrowid
                 except sqlite3.IntegrityError:
                     uid, outcome = None, "exists"
-                if uid and not self.use_invite(iid, uid, now):
+                if uid and not self.use_invite(iid, uid, now, pid, owner):
                     outcome = "used"
                 elif uid and db.execute("SELECT COUNT(*) FROM pi_people WHERE pi_id=?", (pid,)).fetchone()[0] >= MAX_PEOPLE_PER_PI:
                     outcome = "full"
@@ -3151,7 +3170,7 @@ class Relay(BaseHTTPRequestHandler):
             if rest == "/" and method == "GET":
                 return self.paused_page(pi, info)
             if rest.startswith("/api/"):
-                return self.send_json({"error": paused_api_sentence(info)}, 402)
+                return self.send_json({"error": paused_api_sentence(info, shared=not owner)}, 402)
             return self.send_error(404)
 
         if rest == "/" and method == "GET":        # serve the dashboard, pointed at this Pi
