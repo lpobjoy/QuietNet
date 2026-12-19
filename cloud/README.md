@@ -136,6 +136,15 @@ Two settings shape it, and on Railway neither is usually needed:
   line shows the wrong address. Each of these is used only if it is a plain address (letters,
   digits, dots, dashes and an optional port), since the line is pasted into a shell; if none is,
   the line shows `https://your-relay-address` with a note to replace it.
+  The same address (from `QUIETNET_RELAY_URL` or `RAILWAY_PUBLIC_DOMAIN` only, never the address
+  the browser asked for, and only an `https://` one with a name rather than a number) is what
+  passkeys are made for: with it, each person can add a passkey on the **Passkeys** page and sign
+  in with Face ID, Touch ID, a phone or a security key, beside their password. Without one, the
+  pages say passkeys can't be used yet. If the address changes later, passkeys made for the old
+  one stop working and each person adds a new one (passwords still work). With a domain of your
+  own set here, the relay's Railway name still opens it, but passkeys are offered at your domain
+  only: the pages at the other name link to it. An `http://localhost` address here (for trying the
+  relay on one computer) turns passkeys off, even with `RAILWAY_PUBLIC_DOMAIN` set.
 - `QUIETNET_INSTALL_URL`: where the line fetches `install.sh` from. The default is the copy on
   GitHub's `main` branch. Point it at a copy you have checked, or a tagged release, if you would
   rather not have new Pis run whatever is on `main` (see known issue 86 in `docs/KNOWN_ISSUES.md`).
@@ -179,6 +188,6 @@ any other computer must use `https://`.
 
 ## What it stores
 
-Your account (email + a PBKDF2-hashed password), the list of your Pis (with a hash of each Pi's key, never the key itself, and the random install id a Pi sends when it pairs), who else you have given access to each Pi, and your invite links as hashes only (never the link itself), your account's licence and its log, and recent wrong guesses. It never
+Your account (email + a PBKDF2-hashed password), the list of your Pis (with a hash of each Pi's key, never the key itself, and the random install id a Pi sends when it pairs), who else you have given access to each Pi, and your invite links as hashes only (never the link itself), your passkeys' public halves (which can't sign in by themselves), your account's licence and its log, and recent wrong guesses. It never
 stores browsing history or rules — those stay on the Pi and only pass through while
 you're looking at them.

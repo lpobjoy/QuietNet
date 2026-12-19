@@ -128,6 +128,8 @@ Because the Pi can't usually be reached from the internet directly, it works the
 
 After that, sign in to the relay from anywhere to control your Pi. Only your account, and the people you give access to, can reach it, and the relay never stores your history or rules — it just passes your requests through to the Pi while you're looking. **Sign out** signs you out on every browser and device at once.
 
+Each person can also add a passkey on the relay's **Passkeys** page (Face ID or Touch ID, a phone's screen lock, Windows Hello or a security key), then press **Sign in with a passkey** instead of typing their password. The password keeps working. Passkeys need the relay's public https address, which Railway provides (or `QUIETNET_RELAY_URL` for your own domain).
+
 To let another adult in your home manage it from their own phone, open **People with access** on the relay's home page, choose your QuietNet and press **Make an invite link**, then send them the link yourself. It works once, for 48 hours. They sign in or make an account and press **Accept**; they can then do everything on the dashboard that you can, but only you can add or remove people or remove the QuietNet. You can take their access away at any time, and they can leave it themselves.
 
 ## Watching it work
