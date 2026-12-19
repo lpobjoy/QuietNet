@@ -4318,6 +4318,15 @@ class DashboardPhoneSections(unittest.TestCase):
         start = self.page.index("\n  %s(" % name) + 1
         return self.page[start:self.page.index("\n", start)]
 
+    def entry(self, name):
+        """The whole of one entry of the page's `actions`, over as many lines as it takes: from the
+        line that opens it (plain or async) to the line that opens the next entry or a comment."""
+        found = re.search(r"\n  (?:async )?%s\(" % re.escape(name), self.page)
+        self.assertIsNotNone(found, name)
+        start = found.start() + 3                                     # past the line break and the indent
+        end = re.search(r"\n  (?:async )?[A-Za-z_]\w*\(|\n  // ", self.page[start:])
+        return self.page[start:start + end.start()]
+
     # ----- where the bar is
 
     def test_on_a_phone_the_sections_are_a_bar_fixed_along_the_bottom_of_the_screen(self):
@@ -4342,6 +4351,16 @@ class DashboardPhoneSections(unittest.TestCase):
         self.assertEqual(height, room)
         self.assertIn("padding-bottom:%spx;" % height[0], foot)       # for a browser that has no env()
         self.assertIn("height:%spx;" % height[0], bar)
+
+    def test_the_browser_keeps_as_much_room_clear_as_the_bar_takes_when_it_scrolls_to_something(self):
+        # A button given the keyboard by Tab, a screen reader or the page's own focus() is scrolled
+        # only just into view; without this it can stop beneath the bar.
+        bar, view = self.rule("[data-theme] .tabs"), self.rule("html")
+        height = re.findall(r"height:calc\((\d+)px \+ env\(safe-area-inset-bottom, 0px\)\)", bar)
+        clear = re.findall(r"scroll-padding-bottom:calc\((\d+)px \+ env\(safe-area-inset-bottom, 0px\)\)", view)
+        self.assertEqual(height, clear)
+        self.assertIn("scroll-padding-bottom:%spx;" % height[0], view)   # for a browser that has no env()
+        self.assertNotIn("scroll-padding", self.wide)
 
     def test_a_dialog_covers_the_bar(self):
         bar = int(re.search(r"z-index:(\d+)", self.rule("[data-theme] .tabs")).group(1))
@@ -4386,6 +4405,16 @@ class DashboardPhoneSections(unittest.TestCase):
             self.assertIn(part, hidden)
         self.assertNotIn("display:none", hidden)
         self.assertIn("display:inline", self.rule("[data-theme] .tabs .tab-short"))
+
+    def test_on_the_narrowest_phones_the_names_on_the_bar_close_up_to_fit(self):
+        # At 320 pixels "Schedules" was cut off by 2 or 3 pixels in Calm and Household.
+        narrow = re.search(r"@media \(max-width:360px\)\{(.*?)\n  \}", self.phone, re.S)
+        self.assertIsNotNone(narrow)
+        bar, tab = self.rule("[data-theme] .tabs", narrow.group(1)), self.rule("[data-theme] .tabs .tab", narrow.group(1))
+        for side in ("padding-right:0", "padding-left:0"):
+            self.assertIn(side, bar)
+            self.assertIn(side, tab)
+        self.assertRegex(tab, r"letter-spacing:-\.0\d+em")
 
     def test_wider_screens_show_only_the_full_name(self):
         self.assertIn("display:none", self.rule(".tab-short", self.wide))
@@ -4477,9 +4506,21 @@ class DashboardPhoneSections(unittest.TestCase):
         chrome = self.part("renderChrome")
         self.assertLess(chrome.index("classList.toggle('off-home'"), chrome.index("if(!st) return;"))
 
-    def test_the_kill_switch_still_asks_first(self):
+    def test_the_kill_switch_button_still_opens_a_dialog(self):
         self.assertIn('<button class="btn danger-outline" id="killBtn" data-act="kill" aria-haspopup="dialog" aria-describedby="killNote">',
                       self.page)
+
+    def test_the_kill_switch_still_asks_first(self):
+        kill = self.entry("kill")
+        self.assertTrue(kill.startswith("async kill(){"), kill[:40])
+        parts = ("const yes = await ask({title:'Stop all internet now?'", "if(!yes) return;", "api('/api/kill', {on:true})")
+        for part in parts:
+            self.assertIn(part, kill)
+        asks, stops, cuts = (kill.index(part) for part in parts)
+        self.assertLess(asks, stops)
+        self.assertLess(stops, cuts)
+        # Nothing else on the page cuts the house's internet, so no other way round the question.
+        self.assertEqual(self.page.count("api('/api/kill', {on:true})"), 1)
 
     # ----- wider screens
 
