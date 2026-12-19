@@ -2400,10 +2400,12 @@ class PasskeyNumbers(PasskeyCase):
         self.assertIn(html_text(relay.NO_SUCH_PASSKEY), text)
         self.assertEqual(len(self.stored()), 1)
 
-    def test_the_largest_number_the_database_holds_is_looked_up(self):
-        status, text, _ = self.jar.post("/passkeys/rename", form={"passkey": str(2 ** 63 - 1), "name": "x"})
-        self.assertEqual(status, 404)
-        self.assertIn(html_text(relay.NO_SUCH_PASSKEY), text)
+    def test_a_passkey_numbered_the_largest_the_database_holds_is_found_and_renamed(self):
+        largest = 2 ** 63 - 1
+        relay.sql("UPDATE passkeys SET id=? WHERE id=?", (largest, self.number()), commit=True)
+        status, _, r = self.jar.post("/passkeys/rename", form={"passkey": str(largest), "name": "Hall phone"})
+        self.assertEqual((status, r.getheader("Location")), (303, "/passkeys?done=renamed"))
+        self.assertEqual([row[:2] for row in self.stored()], [(largest, "Hall phone")])
 
     def test_a_number_written_with_anything_but_digits_is_answered_as_no_such_passkey(self):
         for text in (" %d" % self.number(), "+%d" % self.number(), "%d.0" % self.number(), "0", "-1", ""):

@@ -1747,6 +1747,17 @@ class SignInCost(RelayCase):
         self.assertEqual(self.login("made-up@example.com")[0], 503)
         self.assertEqual(len(relay.throttle.failures.get("login", [])), 1)
 
+    def test_a_sign_in_turned_away_busy_from_a_browser_that_signed_in_before_is_not_counted_overall(self):
+        self.signed_in()
+        _, _, r = self.login()
+        marker = [v for k, v in r.getheaders() if k.lower() == "set-cookie" and v.startswith("qn_known=")][0]
+        self.limit("password_checks", threading.BoundedSemaphore(1))
+        self.limit("PASSWORD_CHECK_WAIT", 0.1)
+        relay.password_checks.acquire()                 # another sign-in is checking a password right now
+        self.addCleanup(relay.password_checks.release)
+        self.assertEqual(self.login(headers={"Cookie": marker.split(";")[0]})[0], 503)
+        self.assertEqual(len(relay.throttle.failures.get("login", [])), 0)
+
     def test_only_a_few_passwords_are_checked_at_once(self):
         self.signed_in()
         self.limit("password_checks", threading.BoundedSemaphore(1))
