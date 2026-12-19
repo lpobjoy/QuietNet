@@ -2134,7 +2134,8 @@ class TheDashboardPage(unittest.TestCase):
 
     def test_the_page_keeps_a_devices_rules_under_its_number_when_it_has_one(self):
         self.assertIn("return id ? 'dev:' + id : 'device:' + addrOf(key);", self.page)
-        self.assertIn("controls(scopeOf(S.device), 'this device'))}", self.page)
+        self.assertIn("const scope = scopeOf(S.device), rules = $('deviceRules');", self.page)
+        self.assertIn("drawPart('deviceRules', controls(scope, 'this device'));", self.page)
         # The controls are asked for only once the device list has arrived, so the number is the right one.
         self.assertIn("jobs.push(devices.then(() => S.device ? ctl(scopeOf(S.device)) : null))", self.page)
 

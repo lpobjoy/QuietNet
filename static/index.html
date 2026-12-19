@@ -153,7 +153,7 @@ a{color:var(--accent)}
   background:var(--surface);color:var(--ink-2);border-radius:var(--r-btn);font-size:14px;font-weight:500;line-height:1.25;cursor:pointer;
   white-space:nowrap;text-decoration:none;vertical-align:middle}
 .btn:hover{border-color:var(--field-line)}
-.btn:disabled{opacity:.65;cursor:default}
+.btn:disabled,.btn[aria-disabled="true"]{opacity:.65;cursor:default}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
 .btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
 .btn.danger{background:var(--danger);border-color:var(--danger);color:var(--on-danger);font-weight:600}
@@ -827,10 +827,14 @@ details li{margin:4px 0}
    - A group's page (S.group) is a frame too: viewGroup() holds the group's rules and reads nothing
      about any device, and drawGroup() fills the line at the top and the two lists of devices, each
      replaced only when it changes, so a device coming or going never redraws the rules' switches.
+     The Groups list is one as well: viewGroups() holds each group's id and name, and drawGroups()
+     fills each tile's words, so a bedtime starting never redraws a tile with the keyboard on it.
+   - A device's rules are a part of their own (deviceRules, drawDeviceRules()): a refresh brings
+     them up to date, but never while anything in them has the keyboard.
    - A device's page and a group's page are made of folding cards (foldCard): a heading that is a
      button, and a part it opens. Whether each is open lives in S.fold, by kind of card, and is set
      on the page after every drawing (applyFolds), never written into a view's text: so a refresh
-     never folds or unfolds anything and a press draws nothing again (see "Folding cards").
+     never folds or unfolds anything and a press draws no heading again (see "Folding cards").
    - refresh() fetches only what the open tab needs, then renders.
    - Buttons carry data-act="name"; one click listener at the bottom looks the name up in `actions`.
      To add a button: give it data-act (plus any data-... values it needs) and add a function to `actions`.
@@ -2147,9 +2151,10 @@ function deviceEvents(){
    drawn at every refresh (render()), and a frame that changed with the fold would be drawn again,
    taking the keyboard off the button just pressed. So each card is drawn folded, and applyFolds()
    sets every button's aria-expanded and every folded part's hidden attribute from S.fold after each
-   drawing. A press (the fold action) changes S.fold and calls applyFolds() alone: nothing is drawn
-   again, and the keyboard stays on the heading's button. A refresh, soft or not, reads S.fold and so
-   never folds or unfolds anything. A folded part keeps its content on the page, hidden (the hidden
+   drawing. A press (the fold action) changes S.fold and calls applyFolds(): nothing is drawn again
+   but a device's rules below their heading (drawDeviceRules), and the keyboard stays on the
+   heading's button. A refresh, soft or not, reads S.fold and so never folds or unfolds anything.
+   A folded part keeps its content on the page, hidden (the hidden
    attribute, which screen readers also pass over), so its parts go on being brought up to date.
 
    One entry per kind of card, not per device: someone looking through several devices for the same
@@ -2207,13 +2212,18 @@ function applyFolds(){
 // The one-line summary of a set of rules (a device's or a group's) for its heading while folded,
 // already escaped: what is switched off, how many services are blocked, Safer searching, and any
 // schedule in force now by its name, by the Pi's own word (x.active), never this browser's clock.
-// Nothing is said of what is not on. '' before the rules have arrived.
+// Nothing is said of what is not on. '' before the rules have arrived. A kind of site switched on
+// whose list is not on this computer (x.missing) blocks nothing, so it is never counted as blocked:
+// it is named with "list not here" instead ("Adult sites: list not here"), since the warning that
+// says so is inside the folded part.
 function rulesSummary(scope){
   const c = S.ctl[scope];
   if(!c) return '';
-  const say = [], blocked = S.services.filter(v => c.services[v.id] && (c.services[v.id].on || c.services[v.id].from)).length;
+  const on = S.services.filter(v => c.services[v.id] && (c.services[v.id].on || c.services[v.id].from));
+  const gone = on.filter(v => c.services[v.id].missing), blocked = on.length - gone.length, say = [];
   if(c.off || c.off_from) say.push('Internet off');
   if(blocked) say.push(num(blocked) + ' blocked');
+  gone.forEach(v => say.push(esc(v.name) + ': list not here'));
   if(safeOn(c)) say.push('Safer searching on');
   S.schedules.filter(x => forScope(x, scope) && x.active).forEach(x => say.push(esc(x.name) + ' on now'));
   return say.length ? say.join(' · ') : 'Nothing switched off or blocked';
@@ -2310,12 +2320,17 @@ function blockBtn(x, domain){
 }
 // The rows of "What it has been talking to" that the chips and the search above the list let
 // through, in the order chosen: the whole list, before it is cut to its first rows. The filters and
-// the search work on every row the Pi sent, never only on those shown.
+// the search work on every row the Pi sent, never only on those shown. "Blocked" lets through a
+// site that today's rules block (g.b, g.some_blocked) and every site with a lookup blocked in the
+// period (wasBlocked()), so that it lists every site the card's summary counts as "blocked at least
+// once": after a bedtime that is over, those sites are no longer blocked, and the summary must not
+// point to a filter that says "Nothing matches".
+function wasBlocked(g){ return Number(g.nb) > 0; }
 function activityMatches(){
   const q = S.search.trim().toLowerCase();
   let list = S.activity.filter(g => {
     if(S.filter === 'junk' && !(g.v !== 'ok')) return false;
-    if(S.filter === 'blocked' && !(g.b || g.some_blocked)) return false;
+    if(S.filter === 'blocked' && !(g.b || g.some_blocked || wasBlocked(g))) return false;
     if(q && !(g.base.includes(q) || g.owner.toLowerCase().includes(q) || g.hosts.some(h => h.d.includes(q)))) return false;
     return true;
   });
@@ -2415,7 +2430,7 @@ function viewDevice(){
   ${otherDnsNotice(d)}
   ${sameAsNotice(d)}
   ${v6BypassNotice(d)}
-  ${foldCard('devRules', 'Rules for this device', '', controls(scopeOf(S.device), 'this device'))}
+  ${S.ctl[scopeOf(S.device)] ? foldCard('devRules', 'Rules for this device', '', '<div id="deviceRules"></div>') : ''}
   ${enforceCard(d)}
   ${foldCard('devDetails', 'This device\'s addresses', detailsSummary(d), deviceDetails(d))}
   ${foldCard('devActivity', 'What it has been talking to', '', `<div class="controls">
@@ -2643,15 +2658,24 @@ function groupNotHere(g){
 // What a group's tile says is blocked for it, already escaped: the services and kinds of site by
 // name, in the Pi's order (by name), three at the most and then how many more ("Blocked: Roblox,
 // TikTok, YouTube and 2 more"), the names from the list of services the page holds. Nothing when
-// nothing is blocked. An older Pi sends no `blocked`, only the count, and gets today's words.
+// nothing is blocked. An older Pi sends no `blocked`, only the count, and gets today's words. A
+// kind of site whose list is not on this computer (g.missing, by the Pi's name for it) blocks
+// nothing, so it is never put after "Blocked:" or counted: its badge says "list not here".
 function groupBlocked(g){
-  if(!Array.isArray(g.blocked)) return `${num(g.services)} service${g.services === 1 ? '' : 's'} blocked`;
-  if(!g.blocked.length) return '';
-  const names = g.blocked.map(id => esc((S.services.find(v => v.id === id) || {}).name || id));
+  if(!Array.isArray(g.blocked)){
+    const n = groupBlocking(g);
+    return `${num(n)} service${n === 1 ? '' : 's'} blocked`;
+  }
+  const gone = new Set(g.missing || []), nameOf = id => (S.services.find(v => v.id === id) || {}).name || id;
+  const names = g.blocked.filter(id => !gone.has(nameOf(id)) && !gone.has(id)).map(id => esc(nameOf(id)));
+  if(!names.length) return '';
   const shown = names.slice(0, NAMES_IN_A_LINE), more = names.length - shown.length;
   if(more > 0) return 'Blocked: ' + shown.join(', ') + ' and ' + num(more) + ' more';
   return 'Blocked: ' + (shown.length > 1 ? shown.slice(0, -1).join(', ') + ' and ' + shown[shown.length - 1] : shown[0]);
 }
+// How many services a group's rules block (g.services, which counts a kind of site whose list is
+// missing, less those: g.missing). For an older Pi's tile and the line under a group's name.
+function groupBlocking(g){ return Math.max(0, (Number(g.services) || 0) - (g.missing || []).length); }
 // The labels on a group's tile for what is on for it now, besides "Internet off", already escaped:
 // "Safer searching on" when either switch is on for the group itself (g.safe), and each of its
 // schedules in force now, by name ("Bedtime on now"), by the Pi's own word (x.active, which an
@@ -2662,16 +2686,29 @@ function groupOnNow(g){
   return safe + S.schedules.filter(x => forScope(x, 'group:' + g.id) && x.active)
     .map(x => `<span class="badge danger">${esc(x.name)} on now</span>`).join('');
 }
+// How many devices a group has, for its tile, already escaped.
+function groupCount(g){ return `${num(g.members.length)} device${g.members.length === 1 ? '' : 's'}`; }
+// The labels on a group's tile, already escaped: "Internet off", what is on now (groupOnNow) and
+// each kind of site whose list is missing (groupNotHere).
+function groupBadges(g){
+  return `${g.off ? '<span class="badge danger">Internet off</span>' : ''}${groupOnNow(g)}${groupNotHere(g)}`;
+}
 // The Groups list: one tile for each group, saying its state in a few words (how many devices, what
-// is blocked, and what is on now), so a group need not be opened to see it.
+// is blocked, and what is on now), so a group need not be opened to see it. This is a frame, as a
+// group's page is: it holds each group's id and name and nothing else that changes, so it is drawn
+// again only when a group is added, removed or renamed. A tile's words (groupCount, groupBlocked,
+// groupBadges) and the card below the list (newDeviceCard) are parts of their own, filled by
+// drawGroups() and each replaced only when its own text changes; a tile is never drawn again by a
+// refresh, so the keyboard stays on it when a bedtime starts or ends, Safer searching changes or a
+// device joins.
 function viewGroups(){
   const tiles = S.groups.map(g => `
     <button class="tile" data-act="opengroup" data-id="${esc(g.id)}">
       <span class="avatar" aria-hidden="true">${esc(initials(g.name))}</span>
       <span class="tile-main"><span class="name">${esc(g.name)}</span>
-        <span class="meta">${num(g.members.length)} device${g.members.length === 1 ? '' : 's'}</span></span>
-      <span class="tile-figs">${groupBlocked(g)}</span>
-      <span class="tile-badges">${g.off ? '<span class="badge danger">Internet off</span>' : ''}${groupOnNow(g)}${groupNotHere(g)}</span>
+        <span class="meta" id="groupTileCount-${esc(g.id)}"></span></span>
+      <span class="tile-figs" id="groupTileFigs-${esc(g.id)}"></span>
+      <span class="tile-badges" id="groupTileBadges-${esc(g.id)}"></span>
       ${ICON.go}
     </button>`).join('');
   return `<div class="row section-head"><div class="grow"><h2>Groups</h2>
@@ -2679,7 +2716,16 @@ function viewGroups(){
     <button class="btn primary" data-act="newgroup">New group</button></div>
     ${tiles ? `<div class="thead" aria-hidden="true"><span>Group</span><span>Blocked</span><span></span></div><div class="tiles">${tiles}</div>`
       : '<div class="card empty">No groups yet.</div>'}
-    ${newDeviceCard()}`;
+    <div id="groupsNewDevice"></div>`;
+}
+// Fill the Groups list's parts (see viewGroups): each tile's words and the card below the list.
+function drawGroups(){
+  S.groups.forEach(g => {
+    drawPart('groupTileCount-' + g.id, groupCount(g));
+    drawPart('groupTileFigs-' + g.id, groupBlocked(g));
+    drawPart('groupTileBadges-' + g.id, groupBadges(g));
+  });
+  drawPart('groupsNewDevice', newDeviceCard());
 }
 // The household setting "New devices go into group": st.new_device_group is a group id or null.
 function newDeviceCard(){
@@ -2692,12 +2738,13 @@ function newDeviceCard(){
       straight away, so a child's phone with a new address stays covered. Devices already known are not changed.</p></div>`;
 }
 /* ---------- A group's page ----------
-   The page is a frame (viewGroup) holding the group's name, its rules and the headings, and three
-   parts filled from the device list (drawGroup): the line at the top that says how many of the
-   group's devices have lookups reaching QuietNet (reachLine), the rows of its devices, and the rows
-   of the devices that can be added. render() replaces the frame only when its own text changes,
-   which is when the rules or the group change; each part is replaced only when its own text
-   changes (drawPart). The device words change as devices come and go ("active 3 min ago", "last
+   The page is a frame (viewGroup) holding the group's name, its rules and the headings, and parts
+   filled by drawGroup: the line under the name that counts its devices and services, the line at
+   the top that says how many of the group's devices have lookups reaching QuietNet (reachLine), the
+   summary of its devices' card, the devices Safer searching may not reach, the rows of its devices,
+   and the rows of the devices that can be added. render() replaces the frame only when its own
+   text changes, which is when the rules or the group change; each part is replaced only when its
+   own text changes (drawPart). The device words change as devices come and go ("active 3 min ago", "last
    seen 14 minutes ago", a member that has gone out), so in the frame they would have replaced the
    rules with them, and taken the keyboard off a switch or a service button, at every such change.
 
@@ -2853,16 +2900,17 @@ function groupRow(d, g, inGroup){
       <div class="meta">${meta}</div></div>
     <div class="item-actions">${buttons}</div></div></li>`;
 }
-// The frame of a group's page: everything but the five parts drawGroup fills. It reads the
-// group and its rules, and nothing about any device. The rules and the group's devices are folding
-// cards (foldCard); whether each is open is set after drawing (applyFolds), never in this text.
+// The frame of a group's page: everything but the six parts drawGroup fills. It reads the
+// group and its rules, and nothing about any device: not even how many it has, which is a part.
+// The rules and the group's devices are folding cards (foldCard); whether each is open is set
+// after drawing (applyFolds), never in this text.
 function viewGroup(){
   const g = S.groups.find(x => x.id === S.group);
   if(!g) return viewGroups();
   return `<button class="btn link back" data-act="groupback">${ICON.back}All groups</button>
     <div class="pagehead"><span class="avatar lg" aria-hidden="true">${esc(initials(g.name))}</span>
       <div class="grow"><h1>${esc(g.name)}</h1>
-        <div class="meta">${num(g.members.length)} device${g.members.length === 1 ? '' : 's'} · ${num(g.services)} service${g.services === 1 ? '' : 's'} blocked</div></div>
+        <div class="meta" id="groupCounts"></div></div>
       <div class="actions"><button class="btn" data-act="grouprename">Rename</button>
         <button class="btn danger-outline group-delete" data-act="groupdelete">Delete group</button></div></div>
     <div id="groupReach"></div>
@@ -2898,14 +2946,17 @@ function membersSummary(members){
   if(n.all === 1) return start + 'the other asked QuietNet in the last day';
   return start + num(n.using) + ' of ' + rest + ' asked QuietNet in the last day';
 }
-// Fill a group's page's five parts from the device list: the line, the summary in the heading of
-// its devices' card, the devices "Safer searching" may not reach (safeReach), the group's devices
-// and the rest. Each is replaced only when its own text has changed, so the rules above are left
-// alone, and a summary that changes leaves its heading's button, and the keyboard on it, in place.
+// Fill a group's page's six parts: the line under its name (how many devices and services, from
+// the group as the Pi lists it), the line at the top, the summary in the heading of its devices'
+// card, the devices "Safer searching" may not reach (safeReach), the group's devices and the rest.
+// Each is replaced only when its own text has changed, so a device joining or leaving never draws
+// the frame again: the rules above, and the fold buttons, are left alone with the keyboard on them,
+// and a summary that changes leaves its heading's button in place.
 function drawGroup(){
   const g = S.groups.find(x => x.id === S.group);
   if(!g) return;
-  const inside = groupMembers(g), others = byName(S.devices.filter(d => d.group !== g.id));
+  const inside = groupMembers(g), others = byName(S.devices.filter(d => d.group !== g.id)), n = groupBlocking(g);
+  drawPart('groupCounts', `${groupCount(g)} · ${num(n)} service${n === 1 ? '' : 's'} blocked`);
   drawPart('groupReach', reachLine(inside));
   drawPart('foldSum-groupMembers', membersSummary(inside));
   drawPart('safeReach', safeReach('group:' + g.id));
@@ -2919,15 +2970,22 @@ function drawGroup(){
 // changed (drawPart()), so a device coming or going, or being marked "Can bypass over IPv6", leaves
 // the rest of the view, its switches and its services, where they are, with the keyboard on them.
 function drawHouseRules(){ drawPart('safeReach', safeReach('all')); }
-// The same for a device's own page: the devices "Safer searching" may not reach (the device itself,
-// or nothing), and the summary in the heading of its rules' card (foldSum-devRules, a part of its
-// own). Called after every render and every soft refresh of the page (softRender(), which draws
-// only the activity list there), so both stay current without the view being drawn again: a summary
-// in the view's text would go on saying "Nothing switched off or blocked" under a folded heading
-// after a bedtime started or the kill switch went on from another phone.
-function drawDeviceRules(){
-  drawPart('safeReach', safeReach(scopeOf(S.device)));
-  drawPart('foldSum-devRules', rulesSummary(scopeOf(S.device)));
+// The same for a device's own page, where the rules themselves are a part as well: the rules
+// (deviceRules, from controls()), the devices "Safer searching" may not reach (the device itself, or
+// nothing) and the summary in the heading of its rules' card (foldSum-devRules). Called after every
+// render (`force`), every soft refresh of the page (softRender(), which draws nothing else there but
+// the activity list) and a press on the card's heading, so the three never disagree: a folded
+// heading that says "Internet off" opens on rules that say so. Each part is replaced only when its
+// text has changed. A soft refresh or a press never replaces the rules while anything in them has
+// the keyboard, so a switch or a service someone is on keeps it; they are brought up to date at the
+// first refresh after the keyboard leaves them. A folded card's rules are hidden and can hold no
+// keyboard, so they are always up to date under their summary. render() (`force`) follows a press
+// on the page or a change of device, and replaces them whatever has the keyboard, as it always did.
+function drawDeviceRules(force){
+  const scope = scopeOf(S.device), rules = $('deviceRules');
+  if(rules && (force || !rules.contains(document.activeElement))) drawPart('deviceRules', controls(scope, 'this device'));
+  drawPart('safeReach', safeReach(scope));
+  drawPart('foldSum-devRules', rulesSummary(scope));
 }
 
 /* ---------- Schedules ---------- */
@@ -3733,29 +3791,46 @@ let lastView = '';
 // has changed), the "Show all" button below them, which is kept and only has its words and whether
 // it is shown set in place, so that the keyboard stays on it once pressed, and the summary in the
 // card's heading (a part of its own). Called after every drawing of the page and at every refresh.
+// The button is not needed once every row that matches is shown, but a button that has the
+// keyboard is never hidden: the list drops to 20 rows or fewer at a refresh (a site ageing out of
+// the period), and hiding it then would drop the keyboard to the top of the page. It stays, marked
+// aria-disabled, saying that every row is shown (listMoreWords()), until the keyboard has left it;
+// the next drawing after that hides it.
 function drawList(){
   const h = activityList(), el = $('list'), more = $('listMore');
   if(el && el.dataset.h !== h){ el.innerHTML = h; el.dataset.h = h; }
   if(more){
-    const n = activityMatches().length, hide = n <= ACTIVITY_FIRST;
-    if(more.hidden !== hide) more.hidden = hide;
-    sayIn(more, S.activityAll ? 'Show the first ' + num(ACTIVITY_FIRST) + ' only' : 'Show all ' + num(n));
+    const n = activityMatches().length, few = n <= ACTIVITY_FIRST, kept = few && document.activeElement === more;
+    if(more.hidden !== (few && !kept)) more.hidden = few && !kept;
+    if(more.getAttribute('aria-disabled') !== String(kept)) more.setAttribute('aria-disabled', String(kept));
+    sayIn(more, listMoreWords(n, kept));
   }
   drawPart('foldSum-devActivity', activitySummary());
+}
+// The words of the button below "What it has been talking to", as text: "Show all 200", "Show the
+// first 20 only" once pressed, and, while it is kept only because it has the keyboard (`kept`, see
+// drawList()), that every row that matches is shown, so that a screen reader on it hears why
+// pressing it does nothing.
+function listMoreWords(n, kept){
+  if(kept) return n === 0 ? 'Nothing to show' : n === 1 ? 'The only row is shown' : 'All ' + num(n) + ' are shown';
+  return S.activityAll ? 'Show the first ' + num(ACTIVITY_FIRST) + ' only' : 'Show all ' + num(n);
 }
 // The one-line summary of "What it has been talking to" for its folded card, already escaped: how
 // many sites the device contacted in the period chosen and how many of them had a lookup refused
 // in it, from the list the page already holds. The refused count is the history's (g.nb, as each
-// row's "(N blocked)" says), never what today's rules would do (g.b, g.some_blocked): with the
-// internet switched off or a bedtime in force every site would read as blocked, though every
-// lookup in the period was answered. '' until the Pi has answered for this device and period, so
-// that a list still on its way is never summed up as nothing.
+// row's "(N blocked)" says, through wasBlocked()), never what today's rules would do (g.b,
+// g.some_blocked): with the internet switched off or a bedtime in force every site would read as
+// blocked, though every lookup in the period was answered. It is worded "blocked at least once", a
+// fact about the period, and the "Blocked" filter lets every such site through (activityMatches()),
+// so pressing it lists every site counted here. '' until the Pi has answered for this device and
+// period, so that a list still on its way is never summed up as nothing.
 function activitySummary(){
   if(S.activityFor !== S.device + '|' + S.hours) return '';
   const when = ({0.1667:'in the last 10 minutes', 1:'in the last hour', 24:'in the last 24 hours', 168:'in the last 7 days'})[S.hours] || '';
-  const n = S.activity.length, b = S.activity.filter(g => Number(g.nb) > 0).length;
+  const n = S.activity.length, b = S.activity.filter(wasBlocked).length;
   if(!n) return esc('Nothing recorded ' + when);
-  return esc('Contacted ' + num(n) + (n === 1 ? ' site ' : ' sites ') + when + (b ? ', ' + num(b) + ' of them blocked' : ''));
+  return esc('Contacted ' + num(n) + (n === 1 ? ' site ' : ' sites ') + when
+    + (b ? ', ' + (n === 1 ? 'blocked' : num(b) + ' of them blocked') + ' at least once' : ''));
 }
 // The home page's parts (see "Devices (home)"). A part is replaced only when its text has changed.
 // The text last put into each is remembered against the element itself, so a frame that has just
@@ -4041,8 +4116,9 @@ function render(){
   if($('namingRows')) drawNaming();       // and so for "Name your devices": its rows are kept, and brought up to date in place
   if($('blockedRows')) drawBlocked();     // and for "Blocked in the last 10 minutes": rows kept, new ones announced
   if($('groupInside')) drawGroup();       // and a group's page: its line and rows, each replaced only when changed
+  if($('groupsNewDevice')) drawGroups();  // and the Groups list: each tile's words, the tiles kept
   if(S.tab === 'rules') drawHouseRules(); // and the whole house's rules: the devices Safer searching may not reach
-  if(S.tab === 'home' && S.device) drawDeviceRules();   // and so for a device's own page, with its rules' summary
+  if(S.tab === 'home' && S.device) drawDeviceRules(true);   // and so for a device's own page: its rules and their summary
   if($('list')) drawList();               // and its list of what it has been talking to, a part of its own
   if($('hours')){ $('hours').value = S.hours; $('sort').value = S.sort; }
   fillEaseSaid();                         // what the last "15 more minutes" or "Back on now" did, as text
@@ -4059,14 +4135,15 @@ function softRender(){
   // its devices is in parts of its own (drawGroup), so a device coming or going leaves its rules,
   // their switches and their buttons where they are. Nor do the whole house's rules: the one thing
   // there about devices is in a part of its own (drawHouseRules). A device's own page is not drawn
-  // again here at all: only its activity list (drawList()), and the devices Safer searching may not
-  // reach and the summary of its rules' card (drawDeviceRules()), each a part of its own, are
-  // brought up to date.
+  // again here at all: only its activity list (drawList()), and its rules, the devices Safer
+  // searching may not reach and the summary of its rules' card (drawDeviceRules()), each a part of
+  // its own, are brought up to date; the rules only while nothing in them has the keyboard, so a
+  // switch keeps it (fillEaseSaid() then puts back what the last "15 more minutes" did).
   renderChrome();
   if(S.edit) return;                      // never redraw a form someone is filling in
   const a = document.activeElement;
   if(a && (a.id === 'addBox' || a.tagName === 'SELECT')) return;
-  if(S.tab === 'home' && S.device && $('list')){ drawList(); drawDeviceRules(); }
+  if(S.tab === 'home' && S.device && $('list')){ drawList(); drawDeviceRules(); fillEaseSaid(); }
   else if(S.tab !== 'setup' && !document.querySelector('details[open]')) render();
 }
 // The 4-second timer passes tick=true. A tick is skipped while the last refresh is still waiting
@@ -4682,10 +4759,13 @@ const actions = {
   expand(d){ S.open.has(d.b) ? S.open.delete(d.b) : S.open.add(d.b); drawList(); },
   // "Show all 200" below a device's list, and "Show the first 20 only" once pressed. The button is
   // kept (drawList sets its words in place), so the keyboard stays on it.
-  listall(){ S.activityAll = !S.activityAll; drawList(); },
-  // A folding card's heading (see "Folding cards"): only S.fold and the marks change, nothing is
-  // drawn again, and the keyboard stays on the heading's button.
-  fold(d){ if(!Object.prototype.hasOwnProperty.call(FOLD_START, d.fold)) return; S.fold[d.fold] = !foldOpen(d.fold); applyFolds(); },
+  // While it only says every row is shown (aria-disabled, see drawList), a press changes nothing.
+  listall(){ const more = $('listMore'); if(more && more.getAttribute('aria-disabled') === 'true') return; S.activityAll = !S.activityAll; drawList(); },
+  // A folding card's heading (see "Folding cards"): only S.fold and the marks change, the heading is
+  // not drawn again, and the keyboard stays on its button. A device's rules are brought up to date
+  // first (drawDeviceRules(), which leaves the heading alone), so they never open on rules that
+  // disagree with the summary just read.
+  fold(d){ if(!Object.prototype.hasOwnProperty.call(FOLD_START, d.fold)) return; S.fold[d.fold] = !foldOpen(d.fold); if(d.fold === 'devRules' && S.device) drawDeviceRules(); applyFolds(); },
   async block(d){
     // A needed name skips this general question: the server asks a fuller one (see blockAddress).
     if(d.v === 'ok' && !d.needed){
