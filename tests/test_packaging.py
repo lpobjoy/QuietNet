@@ -4277,6 +4277,266 @@ class DashboardThemes(unittest.TestCase):
         self.assertGreaterEqual(int(pad.group(1)), 6)
 
 
+class DashboardPhoneSections(unittest.TestCase):
+    """On a phone the five sections are a bar along the bottom of the screen, always in reach. These
+    checks read the page's text: nothing is run in a browser, so how the bar looks in each look, that
+    it stays clear of the last row and of a dialog, and what a real phone's keyboard does are tried
+    by hand (docs/TESTING.md, manual step 123)."""
+
+    LOOKS = ("calm", "household", "control")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = read("static", "index.html")
+        cls.css = cls.page[cls.page.index("<style>"):cls.page.index("</style>")]
+        start = cls.css.index("@media (max-width:760px){", cls.css.index("/* Phones: the sections are a bar"))
+        depth, at = 0, start
+        for at in range(start, len(cls.css)):                       # to the brace that closes the rule
+            depth += {"{": 1, "}": -1}.get(cls.css[at], 0)
+            if depth == 0 and cls.css[at] == "}":
+                break
+        cls.phone = cls.css[start:at + 1]
+        cls.wide = re.sub(r"/\*.*?\*/", "", cls.css.replace(cls.phone, ""), flags=re.S)   # the rest, without comments
+        cls.nav = cls.page[cls.page.index('<nav class="tabs"'):cls.page.index("</nav>")]
+
+    def rule(self, selector, text=None):
+        """The declarations of the style rule whose selector list is exactly this text, in the
+        phone rule unless other text is given."""
+        m = re.search(r"(?:^|[{}\n])\s*" + re.escape(selector) + r"\{([^}]*)\}", self.phone if text is None else text)
+        self.assertIsNotNone(m, selector)
+        return m.group(1)
+
+    def part(self, name):
+        """The script of one function on the page: up to the next function, constant or comment
+        that starts a line."""
+        start = self.page.index("function %s(" % name)
+        end = re.search(r"\n(?:async function |function |const |// |/\* )", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    def action(self, name):
+        """One line of the page's `actions`: the entry that opens with this name."""
+        start = self.page.index("\n  %s(" % name) + 1
+        return self.page[start:self.page.index("\n", start)]
+
+    def entry(self, name):
+        """The whole of one entry of the page's `actions`, over as many lines as it takes: from the
+        line that opens it (plain or async) to the line that opens the next entry or a comment."""
+        found = re.search(r"\n  (?:async )?%s\(" % re.escape(name), self.page)
+        self.assertIsNotNone(found, name)
+        start = found.start() + 3                                     # past the line break and the indent
+        end = re.search(r"\n  (?:async )?[A-Za-z_]\w*\(|\n  // ", self.page[start:])
+        return self.page[start:start + end.start()]
+
+    # ----- where the bar is
+
+    def test_on_a_phone_the_sections_are_a_bar_fixed_along_the_bottom_of_the_screen(self):
+        bar = self.rule("[data-theme] .tabs")
+        for part in ("position:fixed", "right:0", "bottom:0", "left:0", "flex-direction:row", "flex-wrap:nowrap"):
+            self.assertIn(part, bar)
+
+    def test_the_bar_is_used_at_the_width_the_page_already_takes_for_a_phone(self):
+        self.assertTrue(self.phone.startswith("@media (max-width:760px){"))
+        self.assertIn("/* Phones: 16px text in boxes stops iPhones zooming in; long button labels may wrap. */\n"
+                      "@media (max-width:760px){", self.css)
+
+    def test_the_bar_leaves_room_for_the_iphones_home_bar(self):
+        bar = self.rule("[data-theme] .tabs")
+        self.assertIn("height:calc(64px + env(safe-area-inset-bottom, 0px))", bar)
+        self.assertIn("padding-bottom:calc(4px + env(safe-area-inset-bottom, 0px))", bar)
+
+    def test_the_page_keeps_as_much_room_free_at_its_foot_as_the_bar_takes(self):
+        bar, foot = self.rule("[data-theme] .tabs"), self.rule("body")
+        height = re.findall(r"height:calc\((\d+)px \+ env\(safe-area-inset-bottom, 0px\)\)", bar)
+        room = re.findall(r"padding-bottom:calc\((\d+)px \+ env\(safe-area-inset-bottom, 0px\)\)", foot)
+        self.assertEqual(height, room)
+        self.assertIn("padding-bottom:%spx;" % height[0], foot)       # for a browser that has no env()
+        self.assertIn("height:%spx;" % height[0], bar)
+
+    def test_the_browser_keeps_as_much_room_clear_as_the_bar_takes_when_it_scrolls_to_something(self):
+        # A button given the keyboard by Tab, a screen reader or the page's own focus() is scrolled
+        # only just into view; without this it can stop beneath the bar.
+        bar, view = self.rule("[data-theme] .tabs"), self.rule("html")
+        height = re.findall(r"height:calc\((\d+)px \+ env\(safe-area-inset-bottom, 0px\)\)", bar)
+        clear = re.findall(r"scroll-padding-bottom:calc\((\d+)px \+ env\(safe-area-inset-bottom, 0px\)\)", view)
+        self.assertEqual(height, clear)
+        self.assertIn("scroll-padding-bottom:%spx;" % height[0], view)   # for a browser that has no env()
+        self.assertNotIn("scroll-padding", self.wide)
+
+    def test_a_dialog_covers_the_bar(self):
+        bar = int(re.search(r"z-index:(\d+)", self.rule("[data-theme] .tabs")).group(1))
+        dialog = int(re.search(r"z-index:(\d+)", self.rule(".modal", self.css)).group(1))
+        self.assertLess(bar, dialog)
+
+    def test_each_section_button_is_at_least_44_pixels_tall(self):
+        self.assertIn("min-height:44px", self.rule("[data-theme] .tabs .tab"))
+        bar = self.rule("[data-theme] .tabs")
+        # The bar's height holds the buttons, the room above and below them and the line along its top.
+        self.assertIn("box-sizing:border-box", bar)
+        height = int(re.search(r"height:(\d+)px;", bar).group(1))
+        room = int(re.search(r"padding:(\d+)px;", bar).group(1))
+        line = int(re.search(r"border-top:(\d+)px solid", bar).group(1))
+        self.assertGreaterEqual(height - 2 * room - line, 44)
+
+    def test_each_section_button_is_an_icon_above_its_name(self):
+        self.assertIn("flex-direction:column", self.rule("[data-theme] .tabs .tab"))
+        self.assertIn("display:block", self.rule("[data-theme] .tabs .tab .ico"))
+        self.assertEqual(self.nav.count('<svg class="ico"'), 5)
+
+    def test_the_bar_is_still_named_sections_for_screen_readers(self):
+        self.assertEqual(self.page.count('<nav class="tabs" aria-label="Sections">'), 1)
+
+    # ----- the names on the bar
+
+    def test_two_sections_have_a_short_name_on_the_bar(self):
+        self.assertIn('<span class="tab-long">Blocked list</span><span class="tab-short" aria-hidden="true">Blocked</span>', self.nav)
+        self.assertIn('<span class="tab-long">Set up a device</span><span class="tab-short" aria-hidden="true">Set up</span>', self.nav)
+        self.assertEqual(self.nav.count('class="tab-short"'), 2)
+
+    def test_a_short_name_is_the_start_of_the_full_name(self):
+        # Someone who speaks to their phone says what they see; the name the button is known by must hold it.
+        for long, short in re.findall(r'<span class="tab-long">([^<]+)</span><span class="tab-short" aria-hidden="true">([^<]+)</span>', self.nav):
+            self.assertTrue(long.startswith(short), long)
+
+    def test_the_full_name_is_what_a_screen_reader_says_on_a_phone(self):
+        for tab, name in (("rules", "Blocked list"), ("setup", "Set up a device")):
+            self.assertIn('data-tab="%s" aria-label="%s">' % (tab, name), self.nav)
+        hidden = self.rule("[data-theme] .tabs .tab-long")
+        for part in ("position:absolute", "width:1px", "height:1px", "overflow:hidden", "clip:rect(0,0,0,0)"):
+            self.assertIn(part, hidden)
+        self.assertNotIn("display:none", hidden)
+        self.assertIn("display:inline", self.rule("[data-theme] .tabs .tab-short"))
+
+    def test_on_the_narrowest_phones_the_names_on_the_bar_close_up_to_fit(self):
+        # At 320 pixels "Schedules" was cut off by 2 or 3 pixels in Calm and Household.
+        narrow = re.search(r"@media \(max-width:360px\)\{(.*?)\n  \}", self.phone, re.S)
+        self.assertIsNotNone(narrow)
+        bar, tab = self.rule("[data-theme] .tabs", narrow.group(1)), self.rule("[data-theme] .tabs .tab", narrow.group(1))
+        for side in ("padding-right:0", "padding-left:0"):
+            self.assertIn(side, bar)
+            self.assertIn(side, tab)
+        self.assertRegex(tab, r"letter-spacing:-\.0\d+em")
+
+    def test_wider_screens_show_only_the_full_name(self):
+        self.assertIn("display:none", self.rule(".tab-short", self.wide))
+        self.assertNotIn(".tab-long{", self.wide)
+
+    # ----- the three looks
+
+    def test_the_section_open_is_marked_on_the_bar_in_every_look(self):
+        for look in self.LOOKS:
+            mark = self.rule('[data-theme="%s"] .tabs .tab[aria-current="page"]' % look)
+            self.assertIn("font-weight:600", mark, look)
+            self.assertRegex(mark, r"(?:background|box-shadow):[^;]*var\(--accent", look)
+        self.assertIn("if(on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');", self.part("renderChrome"))
+
+    def test_every_look_colours_the_bar_with_its_own_colour_names(self):
+        for look in self.LOOKS:
+            bar = self.rule('[data-theme="%s"] .tabs' % look)
+            self.assertRegex(bar, r"background:var\(--[a-z0-9-]+\)", look)
+            self.assertRegex(bar, r"border-top-color:var\(--[a-z0-9-]+\)", look)
+
+    def test_the_bar_uses_only_colour_and_size_names_every_look_sets(self):
+        used = set(re.findall(r"var\((--[a-z0-9-]+)\)", self.phone))
+        self.assertTrue(used)
+        looks = [self.css[self.css.index(start):] for start in
+                 (':root, [data-theme="calm"]{', '[data-theme="household"]{', '[data-theme="control"]{')]
+        for name in used:
+            for look in looks:
+                self.assertIn(name + ":", look[:look.index("}")], name)
+
+    def test_the_bar_carries_no_fixed_colours_or_inline_styles(self):
+        self.assertNotRegex(self.phone, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertNotRegex(self.phone, r"rgba?\(")
+        self.assertNotIn("style=", self.nav)
+
+    # ----- while typing
+
+    def test_the_bar_is_hidden_while_a_box_has_the_keyboard(self):
+        self.assertIn("display:none", self.rule("[data-theme].typing .tabs"))
+
+    def test_the_page_is_marked_while_a_box_that_brings_up_the_keyboard_has_it(self):
+        self.assertIn("document.addEventListener('focusin', e => noteTyping(e.target));", self.page)
+        self.assertIn("document.addEventListener('focusout', e => noteTyping(e.relatedTarget));", self.page)
+        self.assertIn("document.documentElement.classList.toggle('typing', takesTyping(el));", self.part("noteTyping"))
+
+    def test_only_boxes_that_bring_up_the_keyboard_hide_the_bar(self):
+        self.assertIn("const KEYBOARD_BOXES = ['text', 'search', 'email', 'number', 'password', 'tel', 'url'];", self.page)
+        typing = self.part("takesTyping")
+        self.assertIn("el.tagName === 'TEXTAREA' || el.isContentEditable", typing)
+        self.assertIn("el.tagName === 'INPUT' && KEYBOARD_BOXES.indexOf(String(el.type || 'text').toLowerCase()) >= 0", typing)
+        self.assertNotIn("SELECT", typing)
+
+    def test_marking_the_keyboard_draws_nothing_again_and_moves_no_focus(self):
+        # The home page's search box and the boxes of "Name your devices" must keep the keyboard.
+        for name in ("noteTyping", "takesTyping"):
+            for not_here in ("render(", "innerHTML", ".focus(", ".blur(", "drawPart(", "scroll"):
+                self.assertNotIn(not_here, self.part(name), name + " " + not_here)
+
+    def test_a_refresh_puts_the_mark_right_after_a_box_goes_away_with_the_keyboard(self):
+        chrome = self.part("renderChrome")
+        self.assertIn("noteTyping(document.activeElement);", chrome)
+        self.assertLess(chrome.index("noteTyping(document.activeElement);"), chrome.index("if(!st) return;"))
+
+    # ----- pressing a section
+
+    def test_pressing_a_section_opens_its_first_screen(self):
+        tab = self.action("tab")
+        for cleared in ("S.device = null;", "S.group = null;", "S.naming = false;", "S.blockedOpen = false;", "S.edit = null;"):
+            self.assertIn(cleared, tab)
+        self.assertIn("S.tab = d.tab;", tab)
+
+    def test_pressing_a_section_goes_to_the_top_of_the_page(self):
+        tab = self.action("tab")
+        self.assertIn("window.scrollTo(0, 0); refresh(true);", tab)
+
+    def test_pressing_a_section_moves_no_focus(self):
+        self.assertNotIn(".focus(", self.action("tab"))
+
+    # ----- the whole house's controls
+
+    def test_on_a_phone_the_whole_house_controls_are_shown_on_the_list_of_devices_only(self):
+        self.assertIn("display:none", self.rule(".shell.off-home .house"))
+        self.assertNotIn("off-home", self.wide)
+        self.assertIn("document.querySelector('.shell').classList.toggle('off-home', !onDeviceList());", self.part("renderChrome"))
+
+    def test_the_list_of_devices_is_the_devices_sections_first_screen_only(self):
+        self.assertIn("return S.tab === 'home' && !S.device && !S.naming && !S.blockedOpen;", self.part("onDeviceList"))
+
+    def test_the_house_controls_are_put_away_before_the_status_arrives(self):
+        chrome = self.part("renderChrome")
+        self.assertLess(chrome.index("classList.toggle('off-home'"), chrome.index("if(!st) return;"))
+
+    def test_the_kill_switch_button_still_opens_a_dialog(self):
+        self.assertIn('<button class="btn danger-outline" id="killBtn" data-act="kill" aria-haspopup="dialog" aria-describedby="killNote">',
+                      self.page)
+
+    def test_the_kill_switch_still_asks_first(self):
+        kill = self.entry("kill")
+        self.assertTrue(kill.startswith("async kill(){"), kill[:40])
+        parts = ("const yes = await ask({title:'Stop all internet now?'", "if(!yes) return;", "api('/api/kill', {on:true})")
+        for part in parts:
+            self.assertIn(part, kill)
+        asks, stops, cuts = (kill.index(part) for part in parts)
+        self.assertLess(asks, stops)
+        self.assertLess(stops, cuts)
+        # Nothing else on the page cuts the house's internet, so no other way round the question.
+        self.assertEqual(self.page.count("api('/api/kill', {on:true})"), 1)
+
+    # ----- wider screens
+
+    def test_wider_screens_keep_their_sections_where_they_were(self):
+        self.assertNotIn("position:fixed", "".join(re.findall(r"\.tabs[^{,]*\{[^}]*\}", self.wide)))
+        self.assertIn("flex-direction:column;gap:2px;padding:0 16px 16px", self.rule('[data-theme="calm"] .tabs', self.wide))
+        self.assertIn("flex-wrap:wrap;gap:4px;padding:8px 0 12px", self.rule('[data-theme="household"] .tabs', self.wide))
+        self.assertIn("flex-wrap:wrap;border-bottom:1px solid var(--line-2);padding:0 var(--band-pad)",
+                      self.rule('[data-theme="control"] .tabs', self.wide))
+        self.assertNotIn("padding-bottom", self.rule("body", self.wide))
+
+    def test_the_bar_rules_are_inside_the_phone_rule_only(self):
+        self.assertNotIn("[data-theme] .tabs", self.wide)
+        self.assertNotIn(".typing", self.wide)
+
+
 class Readme(unittest.TestCase):
     def test_the_readme_does_not_send_people_to_an_address_that_is_refused(self):
         # The dashboard answers on localhost only (see test_dashboard_api.Guards).

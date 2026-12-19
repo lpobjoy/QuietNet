@@ -423,6 +423,9 @@ details li{margin:4px 0}
 .tabs{grid-area:tabs;display:flex}
 .tab{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 12px;border:0;background:none;color:var(--ink-2);font-size:14px;font-weight:500;
   cursor:pointer;white-space:nowrap;border-radius:var(--r-md)}
+/* Two sections have a shorter name for the bar along the bottom of a phone's screen (below); on
+   wider screens the short name is not shown, and the full name is what everyone sees and hears. */
+.tab-short{display:none}
 .strip{grid-area:strip;display:none}
 .fig-label,.fig-num{display:block}
 .house{grid-area:house}
@@ -476,8 +479,6 @@ details li{margin:4px 0}
 [data-theme="calm"] .members .item{padding:8px 12px}
 @media (max-width:760px){
   [data-theme="calm"] .shell{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-template-areas:"top" "tabs" "house" "content"}
-  [data-theme="calm"] .tabs{flex-direction:row;flex-wrap:wrap;gap:4px}
-  [data-theme="calm"] .tab{flex:1 1 auto;width:auto}
   [data-theme="calm"] .house{grid-template-columns:minmax(0,1fr)}
   [data-theme="calm"] .kill-box .house-note:not(.small){display:none}
   [data-theme="calm"] .content{padding:16px 16px 48px}
@@ -675,6 +676,54 @@ details li{margin:4px 0}
 @media (max-width:760px){
   input[type=search],input[type=text],input[type=time],select{font-size:16px}
 }
+/* Phones: the sections are a bar along the bottom of the screen, always in view however far down
+   a long page someone has scrolled (a device's page can be many screens long). The same width as
+   the rule above, the width the page already takes to be a phone's, in every look. Each button is an
+   icon above a short name, at least 44px tall, and the section open is marked as on wider screens
+   (aria-current). The bar is 64px tall, and taller by the room the iPhone's home bar needs where
+   the browser gives one (env(), 0 elsewhere); the page keeps exactly that room free at its foot,
+   so its last row is never under the bar, and the browser keeps the same room clear when it
+   scrolls something into view (scroll-padding-bottom), so that a button given the keyboard by Tab,
+   a screen reader or the page's own focus() does not stop beneath the bar where the browser follows
+   that; whether iPhone Safari and the screen readers do is not known (known issue 121). At 360px or less the bar's
+   names lose their side room and close up a little, so "Schedules" is not cut off on a 320px
+   screen. It sits under a dialog (the dialog's z-index is 60), so
+   a dialog's buttons are never beneath it. While a box that brings up the keyboard has it, the
+   page is marked 'typing' (noteTyping in the script) and the bar is hidden, so that it never
+   covers what is typed on a phone whose screen shrinks to the keyboard; nothing on the page moves
+   or is drawn again, since the bar takes no room in it. Away from the list of devices, the whole
+   house's controls are not shown ('off-home', set in renderChrome), so a section's own page starts
+   near the top of the screen: the Devices button, always in reach, brings them back. The rules
+   that every look shares come first; each look then colours the bar and marks the open section
+   in its own way. */
+@media (max-width:760px){
+  [data-theme] .tabs{position:fixed;right:0;bottom:0;left:0;z-index:50;display:flex;flex-direction:row;flex-wrap:nowrap;align-items:stretch;gap:0;
+    box-sizing:border-box;height:64px;height:calc(64px + env(safe-area-inset-bottom, 0px));margin:0;
+    padding:4px;padding-bottom:calc(4px + env(safe-area-inset-bottom, 0px));
+    border:0;border-top:1px solid var(--line);background:var(--surface);box-shadow:none;-webkit-clip-path:none;clip-path:none}
+  [data-theme] .tabs .tab{flex:1 1 0;min-width:0;width:auto;min-height:44px;margin:0;flex-direction:column;justify-content:center;align-items:center;gap:2px;
+    padding:2px;border:0;border-radius:var(--r-md);background:none;color:var(--muted);font-size:var(--fs-xs);font-weight:500;line-height:1.2;
+    text-align:center;white-space:nowrap;overflow:hidden}
+  [data-theme] .tabs .tab .ico{display:block;width:22px;height:22px;margin:0}
+  [data-theme] .tabs .tab-long{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  [data-theme] .tabs .tab-short{display:inline}
+  [data-theme].typing .tabs{display:none}
+  body{padding-bottom:64px;padding-bottom:calc(64px + env(safe-area-inset-bottom, 0px))}
+  html{scroll-padding-bottom:64px;scroll-padding-bottom:calc(64px + env(safe-area-inset-bottom, 0px))}
+  @media (max-width:360px){
+    [data-theme] .tabs{padding-right:0;padding-left:0}
+    [data-theme] .tabs .tab{padding-right:0;padding-left:0;letter-spacing:-.03em}
+  }
+  .shell.off-home .house{display:none}
+  [data-theme="calm"] .tabs{background:var(--surface);border-top-color:var(--line)}
+  [data-theme="calm"] .tabs .tab[aria-current="page"]{background:var(--accent-soft);color:var(--accent-soft-ink);font-weight:600}
+  [data-theme="household"] .tabs{background:var(--surface);border-top-color:var(--line-strong)}
+  [data-theme="household"] .tabs .tab{font-family:var(--font-head);border-radius:var(--r-md)}
+  [data-theme="household"] .tabs .tab[aria-current="page"]{background:var(--accent-soft);color:var(--accent-soft-ink);font-weight:600}
+  [data-theme="control"] .tabs{background:var(--surface-2);border-top-color:var(--line-2)}
+  [data-theme="control"] .tabs .tab{border-radius:0}
+  [data-theme="control"] .tabs .tab[aria-current="page"]{color:var(--ink);box-shadow:inset 0 2px 0 var(--accent);font-weight:600}
+}
 @media (max-width:480px){
   .btn{white-space:normal;text-align:center;padding-top:6px;padding-bottom:6px}
   .home-stats{gap:8px}
@@ -706,8 +755,8 @@ details li{margin:4px 0}
     <button class="tab" data-act="tab" data-tab="home"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Devices</button>
     <button class="tab" data-act="tab" data-tab="groups"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.5 3.2-5.5 6.5-5.5s5.9 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.8c2 .7 3.2 2.5 3.5 5.2"/></svg>Groups</button>
     <button class="tab" data-act="tab" data-tab="schedules"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Schedules</button>
-    <button class="tab" data-act="tab" data-tab="rules"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>Blocked list</button>
-    <button class="tab" data-act="tab" data-tab="setup"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Set up a device</button>
+    <button class="tab" data-act="tab" data-tab="rules" aria-label="Blocked list"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg><span class="tab-long">Blocked list</span><span class="tab-short" aria-hidden="true">Blocked</span></button>
+    <button class="tab" data-act="tab" data-tab="setup" aria-label="Set up a device"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="tab-long">Set up a device</span><span class="tab-short" aria-hidden="true">Set up</span></button>
   </nav>
   <section class="strip" id="strip" aria-label="The last 24 hours"></section>
   <section class="house" aria-label="Whole house">
@@ -1094,6 +1143,10 @@ function renderChrome(){
     b.classList.toggle('on', on);
     if(on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
+  // On a phone the whole house's controls are shown on the list of devices only (see the style
+  // sheet). Set before the status arrives, so a page opened elsewhere never shows them first.
+  document.querySelector('.shell').classList.toggle('off-home', !onDeviceList());
+  noteTyping(document.activeElement);     // put the mark right if a box went away with the keyboard in it
   if(!st) return;
   const pill = $('pill');
   let banners = startNotice(st.start_fault);
@@ -3736,6 +3789,24 @@ async function saveNamingRow(row, moveOn){
   if(calls.length) refresh();
 }
 
+// True on the Devices section's first screen, the list of devices: not a device's page, "Name
+// your devices" or "Blocked in the last 10 minutes".
+function onDeviceList(){ return S.tab === 'home' && !S.device && !S.naming && !S.blockedOpen; }
+// The kinds of box that bring up a phone's keyboard. A choice list (SELECT), a time box, a switch
+// or a button do not: a phone shows its own picker for those, over the page, and a choice list
+// keeps the keyboard's place after a choice, which would leave the bar hidden until the next tap.
+const KEYBOARD_BOXES = ['text', 'search', 'email', 'number', 'password', 'tel', 'url'];
+// True when this element brings up a phone's keyboard while it has the focus.
+function takesTyping(el){
+  if(!el || !el.tagName) return false;
+  if(el.tagName === 'TEXTAREA' || el.isContentEditable) return true;
+  return el.tagName === 'INPUT' && KEYBOARD_BOXES.indexOf(String(el.type || 'text').toLowerCase()) >= 0;
+}
+// Mark the page 'typing' while a box that brings up the keyboard has it, so that on a phone the
+// bar of sections along the bottom is hidden (see the style sheet) and never covers what is typed.
+// It only sets a class on the page's root: nothing is drawn again and the keyboard is not moved,
+// so the home page's search box and the boxes of "Name your devices" keep it.
+function noteTyping(el){ document.documentElement.classList.toggle('typing', takesTyping(el)); }
 function render(){
   renderChrome();
   const v = S.tab === 'rules' ? viewRules() : S.tab === 'setup' ? viewSetup()
@@ -4121,7 +4192,11 @@ async function mergeFlow(device, other){
 const NEEDS_UPDATE = 'This QuietNet needs updating before devices can be ';
 
 const actions = {
-  tab(d){ S.easeSaid = null; S.tab = d.tab; S.device = null; S.naming = false; S.blockedOpen = false; S.group = null; S.svcOpen = false; S.edit = null; refresh(true); },
+  // A section's button (along the bottom on a phone) and the links that lead to a section. It
+  // always opens the section's first screen, also when pressed in that section: Devices on a
+  // device's page goes back to the list, Groups on a group's page to the groups. The page goes to
+  // its top at once: on a phone the button is pressed at the foot of a page that may be long.
+  tab(d){ S.easeSaid = null; S.tab = d.tab; S.device = null; S.naming = false; S.blockedOpen = false; S.group = null; S.svcOpen = false; S.edit = null; window.scrollTo(0, 0); refresh(true); },
   // Open the Appearance chooser at the end of "Set up a device", with the current look focused.
   appearance(){
     S.tab = 'setup'; S.device = null; S.naming = false; S.blockedOpen = false; S.group = null; S.svcOpen = false; S.edit = null;
@@ -4506,6 +4581,12 @@ document.addEventListener('keydown', e => {
   S.homeSearch = '';
   drawTiles();
 });
+
+// Hide the bar of sections on a phone while a box that brings up the keyboard has it (noteTyping).
+// Where the keyboard goes next is known as it leaves a box (relatedTarget), so the bar comes back
+// at once when it goes anywhere else, and stays hidden as it moves from one box to the next.
+document.addEventListener('focusin', e => noteTyping(e.target));
+document.addEventListener('focusout', e => noteTyping(e.relatedTarget));
 
 // Safari before 14.1 ignores 'gap' on flex rows. A one-pixel gap between two empty boxes stacked
 // in a column makes the column one pixel tall only where it works; elsewhere add 'nogap' so the
