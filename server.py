@@ -11565,19 +11565,26 @@ def api_groups():
     no address of its own now), so its length is the number of members. On an older database not
     moved to the device tables yet the members are addresses and "devices" is empty. "missing"
     names each kind of site blocked for the group whose list is not on this computer ("Adult
-    sites"), which blocks nothing though it is counted in "services"."""
+    sites"), which blocks nothing though it is counted in "services". "blocked" is the service
+    ids blocked for the group itself, in the order of their names, and "safe" whether each
+    "Safer searching" switch is on for the group itself ({"search", "youtube"}), so the Groups
+    list can say a group's state in a few words. Every field is read from S with dictionary
+    lookups only: nothing here touches the database."""
     out = []
     for gid, name in sorted(S.group_names.items(), key=lambda x: x[1].lower()):
         scope = "group:%d" % gid
         keys = [who for who, g in list(S.dev_group.items()) if g == gid]
         numbers = sorted(who for who in keys if isinstance(who, int))
         members = sorted([(device_addresses(n) + [""])[0] for n in numbers] + [who for who in keys if isinstance(who, str)])
+        own = list(S.svc_blocks.get(scope, ()))      # a set changed in place by set_service_block(): copied once
+        safe = S.safe.get(scope, ())                 # replaced whole, never changed in place: read once
         out.append({"id": gid, "name": name, "off": scope in S.off, "members": members, "devices": numbers,
-                    "services": len(S.svc_blocks.get(scope, ())),
+                    "services": len(own),
                     # The kinds of site blocked for the group whose list is not on this computer, by
                     # name: counted among "services", but blocking nothing (site_list_missing()).
-                    "missing": [S.svc_names.get(v, v) for v in sorted(S.svc_blocks.get(scope, ()))
-                                if site_list_missing(v)]})
+                    "missing": [S.svc_names.get(v, v) for v in sorted(own) if site_list_missing(v)],
+                    "blocked": sorted(own, key=lambda v: (S.svc_names.get(v, v).lower(), v)),
+                    "safe": {"search": "search" in safe, "youtube": "youtube" in safe}})
     return out
 
 
