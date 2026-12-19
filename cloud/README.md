@@ -141,7 +141,10 @@ Two settings shape it, and on Railway neither is usually needed:
   passkeys are made for: with it, each person can add a passkey on the **Passkeys** page and sign
   in with Face ID, Touch ID, a phone or a security key, beside their password. Without one, the
   pages say passkeys can't be used yet. If the address changes later, passkeys made for the old
-  one stop working and each person adds a new one (passwords still work).
+  one stop working and each person adds a new one (passwords still work). With a domain of your
+  own set here, the relay's Railway name still opens it, but passkeys are offered at your domain
+  only: the pages at the other name link to it. An `http://localhost` address here (for trying the
+  relay on one computer) turns passkeys off, even with `RAILWAY_PUBLIC_DOMAIN` set.
 - `QUIETNET_INSTALL_URL`: where the line fetches `install.sh` from. The default is the copy on
   GitHub's `main` branch. Point it at a copy you have checked, or a tagged release, if you would
   rather not have new Pis run whatever is on `main` (see known issue 86 in `docs/KNOWN_ISSUES.md`).

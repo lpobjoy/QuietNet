@@ -410,16 +410,19 @@ class Device:
 
 class Jar:
     """A small browser that keeps every cookie it is given, with the flags each came with (the one in
-    test_relay.py keeps only the first), and sends a passkey post the way /passkey.js does."""
+    test_relay.py keeps only the first), and sends a passkey post the way /passkey.js does. It asks for
+    pages at the relay's own address (the Host header `host`, RP_ID unless a test says otherwise), as a
+    browser that opened https://relay.example.com would, though it reaches the relay on this computer."""
 
-    def __init__(self, port):
-        """A browser with no cookies."""
-        self.port, self.cookies, self.flags = port, {}, {}
+    def __init__(self, port, host=RP_ID):
+        """A browser with no cookies, asking for pages at `host`."""
+        self.port, self.host, self.cookies, self.flags = port, host, {}, {}
 
     def request(self, method, path, form=None, data=None, raw=None, headers=None):
         """Send one request; return (status, text, answer). `form` is sent as a form, `data` as JSON,
         `raw` as it is (with whatever Content-Type `headers` gives)."""
         headers = dict(headers or {})
+        headers.setdefault("Host", self.host)
         body = raw
         if form is not None:
             body = urlencode(form)
@@ -2231,6 +2234,414 @@ class NoPublicAddress(RelayCase):
         self.assertIn('name="password"', page)
         self.assertNotIn("Have a passkey?", page)
         self.assertNotIn('href="/login"', page)
+
+
+# ------------------------------------------------------------------ found in the attack review
+
+P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+
+
+def lift(x):
+    """A point of P-256 with the number x, as (x, y), or None if the curve has none there. (P is 3 more
+    than a multiple of 4, so a square root is one power.)"""
+    rhs = (x * x * x + A * x + P256_B) % P
+    y = pow(rhs, (P + 1) // 4, P)
+    return (x, y) if y * y % P == rhs else None
+
+
+def negative(point):
+    """The opposite of a point of P-256: the same x, and y on the other side."""
+    return point[0], (P - point[1]) % P
+
+
+def b64_decode(text):
+    """Base64url with no padding, as bytes (tests only)."""
+    return relay.from_b64url(text, 1 << 16)
+
+
+class ManyAddresses(PasskeyCase):
+    """Passkey sign-ins begun from many network addresses (easy with a block of IPv6 addresses) can't make
+    the relay forget a password limit, and are capped for everyone together."""
+
+    def begin_from(self, n, jar=None):
+        """Press Sign in with a passkey from the n-th IPv6 block. Returns (status, answer)."""
+        status, answer, _ = (jar or Jar(self.port)).passkey_post(
+            "/login/passkey/begin", headers={"X-Forwarded-For": "2001:db8:%x:%x::1" % (n >> 16, n & 0xffff)})
+        return status, answer
+
+    def test_sign_ins_begun_from_many_addresses_never_free_a_locked_password(self):
+        relay.throttle.MAX_NAMES = 20                   # the relay's own, made small so a flood is quick to try
+        self.addCleanup(delattr, relay.throttle, "MAX_NAMES")
+        guesser = Jar(self.port)
+        for _ in range(relay.LOGIN_LIMIT_PER_EMAIL[0]):
+            self.assertEqual(guesser.post("/login", form={"email": EMAIL, "password": "wrong password"})[0], 200)
+        for n in range(60):
+            self.assertEqual(self.begin_from(n)[0], 200)
+        self.assertEqual(guesser.post("/login", form={"email": EMAIL, "password": "wrong password"})[0], 429)
+
+    def test_passkey_sign_ins_begun_from_everyone_together_are_capped(self):
+        self.limit("PASSKEY_TRIES_OVERALL", (3, 900))
+        for n in range(3):
+            self.assertEqual(self.begin_from(n)[0], 200)
+        self.assertEqual(self.begin_from(3), (429, {"error": relay.TOO_MANY}))
+
+    def test_beginning_a_sign_in_is_counted_overall(self):
+        self.begin_from(0)
+        self.assertEqual(len(relay.throttle.failures["passkey-tries"]), 1)
+
+    def test_a_browser_that_signed_in_here_before_passes_the_overall_cap_on_sign_ins_begun(self):
+        self.limit("PASSKEY_TRIES_OVERALL", (3, 900))
+        for _ in range(3):
+            relay.throttle.fail("passkey-tries")
+        self.assertEqual(self.begin_from(7, jar=self.jar)[0], 200)
+
+    def test_a_made_up_signed_in_before_marker_does_not_pass_the_overall_cap_on_sign_ins_begun(self):
+        self.limit("PASSKEY_TRIES_OVERALL", (3, 900))
+        for _ in range(3):
+            relay.throttle.fail("passkey-tries")
+        jar = Jar(self.port)
+        jar.cookies["qn_known"] = "%d.%s" % (self.uid, "0" * 32)
+        self.assertEqual(self.begin_from(7, jar=jar), (429, {"error": relay.TOO_MANY}))
+
+
+class RemovingIsNeverADeadEnd(PasskeyCase):
+    """Without a recent sign-in, Remove asks for the password and gives a box for it, whatever the add
+    section says, and the remove then goes ahead."""
+
+    def remove(self, jar=None):
+        """Press Remove and Yes for the account's first passkey. Returns (status, page)."""
+        status, text, _ = (jar or self.jar).post("/passkeys/remove", form={"passkey": self.number(), "sure": "yes"})
+        return status, text
+
+    def at_the_cap(self):
+        """Give the account the most passkeys it may have, then make its sign-in no longer recent."""
+        device = Device(seed=b"many")
+        for _ in range(relay.MAX_PASSKEYS_PER_ACCOUNT):
+            self.added(device=device)
+        self.not_recent()
+
+    def passkeys_off(self):
+        """Give the account one passkey, then take the relay's public address away, as when it changes."""
+        self.added()
+        os.environ.pop("QUIETNET_RELAY_URL", None)
+        os.environ.pop("RAILWAY_PUBLIC_DOMAIN", None)
+        self.not_recent()
+
+    def asks_with_a_box(self, status, text):
+        """Check a refused remove asked for the password and gave a box for it."""
+        self.assertEqual(status, 403)
+        self.assertIn(html_text(relay.NEEDS_RECENT_REMOVE), text)
+        self.assertIn('action="/passkeys/confirm"', text)
+        self.assertIn('name="password"', text)
+
+    def confirmed(self):
+        """Give the password in the box, as the page asks."""
+        status, _, r = self.jar.post("/passkeys/confirm", form={"password": PASSWORD})
+        self.assertEqual((status, r.getheader("Location")), (303, "/passkeys"))
+
+    def test_removing_at_the_cap_without_a_recent_sign_in_gives_a_box_for_the_password(self):
+        self.at_the_cap()
+        self.asks_with_a_box(*self.remove())
+
+    def test_removing_at_the_cap_goes_ahead_once_the_password_is_given(self):
+        self.at_the_cap()
+        self.remove()
+        self.confirmed()
+        self.assertEqual(self.remove()[0], 303)
+        self.assertEqual(len(self.stored()), relay.MAX_PASSKEYS_PER_ACCOUNT - 1)
+
+    def test_a_wrong_password_given_to_remove_at_the_cap_gives_the_box_again(self):
+        self.at_the_cap()
+        self.remove()
+        status, text, _ = self.jar.post("/passkeys/confirm", form={"password": "wrong password"})
+        self.assertEqual(status, 200)
+        self.assertIn("Wrong password.", text)
+        self.assertIn('action="/passkeys/confirm"', text)
+
+    def test_removing_with_passkeys_off_without_a_recent_sign_in_gives_a_box_for_the_password(self):
+        self.passkeys_off()
+        self.asks_with_a_box(*self.remove())
+
+    def test_removing_with_passkeys_off_goes_ahead_once_the_password_is_given(self):
+        self.passkeys_off()
+        self.remove()
+        self.confirmed()
+        self.assertEqual(self.remove()[0], 303)
+        self.assertEqual(self.stored(), [])
+
+    def test_removing_at_another_address_of_the_relay_gives_a_box_for_the_password(self):
+        self.added()
+        self.not_recent()
+        self.jar.host = "quietnet.up.railway.app"
+        self.asks_with_a_box(*self.remove())
+
+    def test_the_box_is_given_once_only(self):
+        self.added()
+        self.not_recent()
+        self.assertEqual(self.remove()[1].count('action="/passkeys/confirm"'), 1)
+
+
+class PasskeyNumbers(PasskeyCase):
+    """A passkey's number from a form is looked up only when it could be one."""
+
+    def setUp(self):
+        """Add one passkey from the device."""
+        super().setUp()
+        self.added(name="Kitchen tablet")
+
+    def test_renaming_a_number_too_large_for_the_database_is_answered_as_no_such_passkey(self):
+        status, text, _ = self.jar.post("/passkeys/rename", form={"passkey": str(2 ** 63), "name": "x"})
+        self.assertEqual(status, 404)
+        self.assertIn(html_text(relay.NO_SUCH_PASSKEY), text)
+
+    def test_removing_a_number_too_large_for_the_database_is_answered_as_no_such_passkey(self):
+        status, text, _ = self.jar.post("/passkeys/remove", form={"passkey": str(2 ** 63), "sure": "yes"})
+        self.assertEqual(status, 404)
+        self.assertIn(html_text(relay.NO_SUCH_PASSKEY), text)
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_the_largest_number_the_database_holds_is_looked_up(self):
+        status, text, _ = self.jar.post("/passkeys/rename", form={"passkey": str(2 ** 63 - 1), "name": "x"})
+        self.assertEqual(status, 404)
+        self.assertIn(html_text(relay.NO_SUCH_PASSKEY), text)
+
+    def test_a_number_written_with_anything_but_digits_is_answered_as_no_such_passkey(self):
+        for text in (" %d" % self.number(), "+%d" % self.number(), "%d.0" % self.number(), "0", "-1", ""):
+            status, _, _ = self.jar.post("/passkeys/rename", form={"passkey": text, "name": "x"})
+            self.assertEqual(status, 404, text)
+        self.assertEqual(self.stored()[0][1], "Kitchen tablet")
+
+
+class AnotherAddress(PasskeyCase):
+    """A relay reached at another of its names (its Railway name beside a domain of its own) offers no
+    passkey there, where one could only fail, and points to its own address instead."""
+
+    OTHER = "quietnet.up.railway.app"
+
+    def test_the_sign_in_page_at_another_address_has_no_passkey_button_and_no_script(self):
+        text = Jar(self.port, host=self.OTHER).get("/login")[1]
+        self.assertNotIn("passkeySignIn", text)
+        self.assertNotIn("<script", text)
+
+    def test_the_sign_in_page_at_another_address_links_to_the_relays_own_address(self):
+        text = Jar(self.port, host=self.OTHER).get("/login")[1]
+        self.assertIn('Have a passkey? It works only at this relay&#x27;s own address: <a href="%s/login">%s</a>.'
+                      % (ORIGIN, RP_ID), text)
+
+    def test_the_link_is_made_from_the_configured_address_never_the_requests(self):
+        text = Jar(self.port, host="evil.example").get("/login")[1]
+        self.assertIn('href="%s/login"' % ORIGIN, text)
+        self.assertNotIn("evil.example", text)
+
+    def test_the_sign_in_page_at_the_relays_own_address_in_capitals_with_port_443_offers_a_passkey(self):
+        text = Jar(self.port, host="Relay.EXAMPLE.com:443").get("/login")[1]
+        self.assertIn('id="passkeySignIn"', text)
+        self.assertIn(relay.PASSKEY_SCRIPT_TAG, text)
+
+    def test_the_sign_in_page_at_another_port_offers_no_passkey(self):
+        text = Jar(self.port, host=RP_ID + ":8443").get("/login")[1]
+        self.assertNotIn("passkeySignIn", text)
+
+    def test_the_passkeys_page_at_another_address_offers_no_adding_and_links_to_the_relays_own_address(self):
+        self.jar.host = self.OTHER
+        text = self.jar.get("/passkeys")[1]
+        self.assertNotIn("passkeyAdd", text)
+        self.assertNotIn("<script", text)
+        self.assertIn('Passkeys can be added only at this relay&#x27;s own address: <a href="%s/passkeys">%s</a>.'
+                      % (ORIGIN, RP_ID), text)
+
+    def test_a_port_in_the_configured_address_must_be_in_the_requests_too(self):
+        os.environ["QUIETNET_RELAY_URL"] = ORIGIN + ":8443"
+        self.assertNotIn("passkeySignIn", Jar(self.port).get("/login")[1])
+        self.assertIn("passkeySignIn", Jar(self.port, host=RP_ID + ":8443").get("/login")[1])
+
+
+class BackedUp(PasskeyCase):
+    """The backup flags: BS (backed up) is never taken without BE (may be backed up), as WebAuthn says."""
+
+    def test_a_new_passkey_said_to_be_backed_up_but_not_allowed_to_be_is_refused(self):
+        self.refused_adding(flags=UP_UV | 0x40 | 0x10)
+
+    def test_a_new_passkey_that_may_be_and_is_backed_up_is_added(self):
+        self.added(flags=UP_UV | 0x40 | 0x08 | 0x10)
+
+    def test_a_sign_in_said_to_be_backed_up_but_not_allowed_to_be_is_refused(self):
+        self.added()
+        self.refused_sign_in(flags=UP_UV | 0x10)
+
+    def test_a_sign_in_from_a_passkey_that_may_be_and_is_backed_up_is_accepted(self):
+        self.added()
+        self.assertEqual(self.sign_in(flags=UP_UV | 0x08 | 0x10)[0], 200)
+
+    def test_authenticator_data_said_to_be_backed_up_but_not_allowed_to_be_is_refused(self):
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.parse_auth_data(hashlib.sha256(RP_ID.encode()).digest() + bytes([UP_UV | 0x10]) + bytes(4))
+
+
+class SignInAnswersPlainly(PasskeyCase):
+    """A sign-in whose answer reaches an awkward corner of the checks gets the usual 400, never an error."""
+
+    def setUp(self):
+        """Add one passkey from the device."""
+        super().setUp()
+        self.added()
+
+    def answer_with(self, change):
+        """Sign in with the device's answer changed by `change` (a function of the answer); returns
+        (status, reply)."""
+        jar = Jar(self.port)
+        answer = self.device.get(self.begin_signing_in(jar))
+        change(answer)
+        status, reply, _ = jar.passkey_post("/login/passkey/finish", answer)
+        return status, reply
+
+    def test_a_signature_whose_check_sums_to_infinity_is_refused_plainly(self):
+        def at_infinity(answer):
+            """Make r the one number for which the check's sum is the point at infinity."""
+            response = answer["response"]
+            signed = b64_decode(response["authenticatorData"]) + hashlib.sha256(
+                b64_decode(response["clientDataJSON"])).digest()
+            e = int.from_bytes(hashlib.sha256(signed).digest(), "big")
+            d = list(self.device.passkeys.values())[-1]["key"]
+            response["signature"] = b64(der_pair(-e * pow(d, N - 2, N) % N, 1))
+        self.assertEqual(self.answer_with(at_infinity), (400, {"error": relay.PASSKEY_SIGN_IN_FAILED}))
+        self.assertTrue(any("with a signature that is not good" in line for line in self.said), self.said)
+
+    def test_authenticator_data_shorter_than_37_bytes_is_refused_plainly(self):
+        def cut_short(answer):
+            """Send 20 bytes of authenticator data."""
+            answer["response"]["authenticatorData"] = b64(bytes(20))
+        self.assertEqual(self.answer_with(cut_short), (400, {"error": relay.PASSKEY_SIGN_IN_FAILED}))
+        self.assertTrue(any("authenticator data of the wrong length" in line for line in self.said), self.said)
+
+    def test_an_unforeseen_error_in_the_checks_is_refused_plainly_and_counted(self):
+        with mock.patch.object(relay.Relay, "check_passkey_sign_in", side_effect=OverflowError("secret 123")):
+            self.assertEqual(self.answer_with(lambda answer: None), (400, {"error": relay.PASSKEY_SIGN_IN_FAILED}))
+        self.assertEqual(len(relay.throttle.failures["passkey"]), 1)
+        self.assertIn("Passkeys: a sign-in with a passkey was refused: an unforeseen error (OverflowError) while "
+                      "checking it.", self.said)
+
+    def test_an_unforeseen_error_while_adding_is_refused_plainly(self):
+        with mock.patch.object(relay.Relay, "check_new_passkey", side_effect=IndexError("secret 123")):
+            status, answer = self.add()
+        self.assertEqual((status, answer), (400, {"error": relay.PASSKEY_NOT_ADDED}))
+        self.assertFalse(any("secret 123" in line for line in self.said))
+
+
+class CornersOfTheChecks(unittest.TestCase):
+    """Checks that each guard one rare case: each test fails with its check taken out."""
+
+    def test_a_signature_whose_check_sums_to_infinity_is_not_good(self):
+        d, message = P256_FIRST_D, b"QuietNet at infinity"
+        e = int.from_bytes(hashlib.sha256(message).digest(), "big")
+        r = -e * pow(d, N - 2, N) % N
+        self.assertFalse(relay.ecdsa_p256_verify(times(d, G), message, der_pair(r, 1)))
+
+    def test_authenticator_data_with_nothing_in_it_is_refused(self):
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.parse_auth_data(b"")
+
+    def test_authenticator_data_of_36_bytes_is_refused(self):
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.parse_auth_data(hashlib.sha256(RP_ID.encode()).digest() + bytes([UP_UV]) + bytes(3))
+
+    def with_extensions(self, size):
+        """Authenticator data of exactly `size` bytes: a well-formed map of extensions fills it out."""
+        filler = size - 37 - 6          # the map's own bytes: its head, the key "x" and a two-byte length
+        return (hashlib.sha256(RP_ID.encode()).digest() + bytes([UP_UV | 0x80]) + bytes(4)
+                + cbor({"x": bytes(filler)}))
+
+    def test_authenticator_data_of_the_most_bytes_allowed_is_read(self):
+        data = self.with_extensions(relay.AUTH_DATA_MOST)
+        self.assertEqual(len(data), relay.AUTH_DATA_MOST)
+        self.assertEqual(relay.parse_auth_data(data)["flags"], UP_UV | 0x80)
+
+    def test_authenticator_data_one_byte_over_the_most_allowed_is_refused(self):
+        data = self.with_extensions(relay.AUTH_DATA_MOST + 1)
+        self.assertEqual(len(data), relay.AUTH_DATA_MOST + 1)
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.parse_auth_data(data)
+
+    def test_cross_origin_anything_but_false_is_refused(self):
+        challenge = os.urandom(32)
+        for value in ("true", 1, None, "false", [], 0, True):
+            raw = json.dumps({"type": "webauthn.get", "challenge": relay.b64url(challenge), "origin": ORIGIN,
+                              "crossOrigin": value}).encode()
+            with self.assertRaises(relay.PasskeyProblem, msg=repr(value)):
+                relay.check_client_data(raw, "webauthn.get", challenge, ORIGIN)
+
+    def test_cross_origin_false_is_taken(self):
+        challenge = os.urandom(32)
+        raw = json.dumps({"type": "webauthn.get", "challenge": relay.b64url(challenge), "origin": ORIGIN,
+                          "crossOrigin": False}).encode()
+        self.assertIsNone(relay.check_client_data(raw, "webauthn.get", challenge, ORIGIN))
+
+    def es256_key(self, x, y):
+        """An ES256 COSE key whose x and y are the bytes given, of whatever length."""
+        return {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+
+    def test_an_es256_key_whose_x_is_31_or_33_bytes_is_refused(self):
+        x, y = lift(5)                  # a point whose x fits in one byte, so it can be written short or long
+        self.assertEqual(relay.cose_key(self.es256_key(x.to_bytes(32, "big"), y.to_bytes(32, "big")))[1], (x, y))
+        for size in (31, 33):
+            with self.assertRaises(relay.PasskeyProblem, msg=size):
+                relay.cose_key(self.es256_key(x.to_bytes(size, "big"), y.to_bytes(32, "big")))
+
+    def test_an_es256_key_whose_y_is_31_or_33_bytes_is_refused(self):
+        x = 1
+        while not (lift(x) and min(lift(x)[1], P - lift(x)[1]) < 1 << 248):   # a point whose y fits in 31 bytes
+            x += 1
+        point = lift(x) if lift(x)[1] < 1 << 248 else negative(lift(x))
+        self.assertEqual(relay.cose_key(self.es256_key(x.to_bytes(32, "big"), point[1].to_bytes(32, "big")))[1], point)
+        for size in (31, 33):
+            with self.assertRaises(relay.PasskeyProblem, msg=size):
+                relay.cose_key(self.es256_key(x.to_bytes(32, "big"), point[1].to_bytes(size, "big")))
+
+    def test_an_rs256_algorithm_with_the_key_type_of_an_es256_key_is_refused(self):
+        with self.assertRaises(relay.PasskeyProblem):
+            relay.cose_key({1: 2, 3: -257, -1: FIRST_RSA[0].to_bytes(256, "big"), -2: b"\x01\x00\x01"})
+
+    def test_a_good_signature_whose_point_has_x_at_or_above_n_is_accepted(self):
+        x = N
+        while not lift(x):
+            x += 1
+        big = lift(x)                   # a point R of the curve with x from N up, so r = x - N
+        r, s = x - N, 0x1234567
+        message = b"QuietNet with r taken modulo n"
+        e = int.from_bytes(hashlib.sha256(message).digest(), "big")
+        w = pow(s, N - 2, N)
+        u1, u2 = e * w % N, r * w % N
+        key = times(pow(u2, N - 2, N), point_sum(big, negative(times(u1, G))))     # Q = (R - u1 G) / u2
+        self.assertTrue(relay.ecdsa_p256_verify(key, message, der_pair(r, s)))
+
+    def test_a_good_signature_by_the_key_n_minus_1_is_accepted(self):
+        message = b"QuietNet signed by the key that is minus G"
+        self.assertEqual(times(N - 1, G), negative(G))
+        self.assertTrue(relay.ecdsa_p256_verify(negative(G), message, es256_sign(N - 1, message)))
+
+    def test_an_rsa_signature_one_byte_short_is_refused(self):
+        message = b"QuietNet short signature 12"        # its signature by the first RSA key starts with a 0 byte
+        signature = rs256_sign(FIRST_RSA[0], RSA_FIRST_D, message)
+        self.assertEqual(signature[0], 0)
+        self.assertTrue(relay.rsa_sha256_verify(FIRST_RSA, message, signature))
+        self.assertFalse(relay.rsa_sha256_verify(FIRST_RSA, message, signature[1:]))
+
+
+class WhichAddressPasskeysUse(unittest.TestCase):
+    """passkey_site() when QUIETNET_RELAY_URL and Railway's name disagree."""
+
+    def test_an_http_relay_url_for_this_computer_turns_passkeys_off_even_with_railways_name(self):
+        self.assertIsNone(relay.passkey_site({"QUIETNET_RELAY_URL": "http://localhost:8080",
+                                              "RAILWAY_PUBLIC_DOMAIN": "quiet.up.railway.app"}))
+
+    def test_an_http_relay_url_for_another_computer_is_passed_over_for_railways_name(self):
+        self.assertEqual(relay.passkey_site({"QUIETNET_RELAY_URL": "http://relay.example.com",
+                                             "RAILWAY_PUBLIC_DOMAIN": "quiet.up.railway.app"}),
+                         ("https://quiet.up.railway.app", "quiet.up.railway.app"))
+
+    def test_an_https_relay_url_wins_over_railways_name(self):
+        self.assertEqual(relay.passkey_site({"QUIETNET_RELAY_URL": ORIGIN,
+                                             "RAILWAY_PUBLIC_DOMAIN": "quiet.up.railway.app"}), (ORIGIN, RP_ID))
 
 
 class TheLooks(unittest.TestCase):

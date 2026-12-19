@@ -177,10 +177,16 @@ RECENT_SIGN_IN_SECONDS = 10 * 60        # how recent a sign-in must be to add or
 MAX_PASSKEYS_PER_ACCOUNT = 10
 PASSKEY_MAX_BODY = 16 * 1024            # the largest passkey post read; a real one is one or two thousand bytes
 PASSKEY_NAME_MOST = 60                  # letters in a passkey's name
+PASSKEY_NUMBER_MOST = 2 ** 63 - 1       # the largest number SQLite can store, so the largest a passkey can have
 PASSKEY_CHALLENGES_HELD = 2000          # questions waiting at once, across everyone; the oldest go first
 PASSKEY_LIMIT_PER_ADDRESS = (20, 15 * 60)   # failed passkey sign-ins from one network address
 PASSKEY_LIMIT_OVERALL = (300, 15 * 60)      # failed passkey sign-ins from everyone together
 PASSKEY_TRIES_PER_ADDRESS = (60, 15 * 60)   # passkey sign-ins begun from one network address, right or wrong
+# Passkey sign-ins begun from everyone together, by browsers that have not signed in here before. A household
+# presses the button a few times a day; this is there for floods from many addresses, each of which would
+# otherwise be held to its own address's limit only, and it keeps the sign-in questions waiting far below
+# PASSKEY_CHALLENGES_HELD (at most 600 are asked in any five minutes this way).
+PASSKEY_TRIES_OVERALL = (600, 15 * 60)
 # The pre-login cookie's value (qn_passkey): secrets.token_urlsafe(32). Anything else is never looked up.
 PASSKEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
@@ -551,10 +557,21 @@ class Throttle:
     "rescue:<user id>" (rescue presses) and "signup". Wrong invite links: "invite-from:<address>" and
     "invite" (overall); invite links made: "invites-made:<user id>". Failed passkey sign-ins:
     "passkey-from:<address>" and "passkey" (overall); passkey sign-ins begun, right or wrong:
-    "passkey-tries-from:<address>". The overall limits cannot be dodged by changing network address, because they do
-    not depend on the caller's address at all."""
+    "passkey-tries-from:<address>" and "passkey-tries" (overall). Every name is listed, with its kind,
+    in THROTTLE_NAMES.
 
-    MAX_NAMES = 10000           # names remembered at once; beyond this the oldest half are forgotten
+    The overall limits cannot be dodged by changing network address, because they do not depend on the
+    caller's address at all; and they cannot be dodged by making the relay forget them either. Memory
+    is kept bounded by forgetting names when more than MAX_NAMES are held (tidy), but only names that
+    can no longer count, and names per network address, oldest first. A name per account or an overall
+    one is never forgotten while it holds a time inside its limit's window: anyone with many network
+    addresses (a whole IPv6 block, say) can make new names per address as fast as they like, and if
+    those could push out 'login:<email>' or 'login', guessing a password could start again from
+    nothing. Names per account and overall names are bounded by what already caps them: an email with
+    no account is counted only by a sign-in that passed the overall sign-in limit and then counts
+    towards it (check_sign_in), and the rest name real accounts."""
+
+    MAX_NAMES = 10000           # names held before tidying; names per network address beyond it are forgotten
     MAX_TIMES = 1000            # times remembered per name; every limit is far below this
     KEEP_SECONDS = 24 * 3600    # the longest window any limit uses; older times never count again
 
@@ -563,6 +580,7 @@ class Throttle:
         self.lock = threading.Lock()
         self.failures = {}      # name -> [time of each recent failure]
         self.persist = persist
+        self.tidy_above = 0     # tidy when more names than this (and than MAX_NAMES) are held (see fail)
 
     def _save(self, names):
         """Write the current times for `names` to the database (removing names with none).
@@ -616,23 +634,85 @@ class Throttle:
             return len(recent) >= most
 
     def fail(self, name):
-        """Record one failure under `name`."""
+        """Record one failure under `name`, first tidying (see tidy) when more names are held than
+        MAX_NAMES and than were left after the last tidy, with half of MAX_NAMES to spare. The spare
+        room means a tidy, which sorts every name, happens at most once in thousands of new names."""
         with self.lock:
             forgotten = []
-            if len(self.failures) > self.MAX_NAMES:     # under a flood of made-up emails, forget the oldest half
-                forgotten = sorted(self.failures, key=lambda k: self.failures[k][-1])[:self.MAX_NAMES // 2]
-                for key in forgotten:
-                    del self.failures[key]
+            if len(self.failures) > max(self.MAX_NAMES, self.tidy_above):
+                forgotten = self.tidy(time.time())
             times = self.failures.setdefault(name, [])
             times.append(time.time())
             del times[:-self.MAX_TIMES]
             self._save(forgotten + [name])
+
+    def tidy(self, now):
+        """Forget names so that memory stays bounded, and return the names forgotten. Called with
+        self.lock held. First every name whose newest time is outside the longest window its limit uses
+        (it can never count again), whatever its kind; then, while more than half of MAX_NAMES are left,
+        names per network address, the one used longest ago first. A name per account and an overall
+        name still inside its window is never forgotten here (see the class's notes): it is kept however
+        many there are, and they are few, because each is bounded by a limit of its own."""
+        forgotten = []
+        for name, times in list(self.failures.items()):
+            if not times or times[-1] <= now - throttle_kind(name)[1]:
+                forgotten.append(name)
+                del self.failures[name]
+        room = self.MAX_NAMES // 2
+        if len(self.failures) > room:
+            by_address = sorted((times[-1], name) for name, times in self.failures.items()
+                                if throttle_kind(name)[0] == "address")
+            for _, name in by_address[:len(self.failures) - room]:
+                forgotten.append(name)
+                del self.failures[name]
+        self.tidy_above = len(self.failures) + room
+        return forgotten
 
     def clear(self, name):
         """Forget the failures under `name` (after a successful login)."""
         with self.lock:
             if self.failures.pop(name, None) is not None:
                 self._save([name])
+
+
+# Every name the relay counts under (Throttle), in one place: what kind of count it is, and the longest
+# window any limit on it uses. A name per network address or per account is listed by what comes before
+# its address or account, colon included ("login-from:" + address, "login:" + email); an overall name is
+# listed whole ("login"). Kinds: "address" (one network address's count: when the relay is full these are
+# forgotten first, oldest first, and an overall limit sits beside each), "account" (one account's, or one
+# email's) and "overall" (everyone's together): those two are never forgotten while they can still count.
+# A test reads relay.py and checks that every name it counts under is here.
+THROTTLE_NAMES = {
+    "login-from:": ("address", LOGIN_TRIES_PER_ADDRESS[1]),
+    "pair-from:": ("address", PAIR_LIMIT_PER_ADDRESS[1]),
+    "invite-from:": ("address", INVITE_LIMIT_PER_ADDRESS[1]),
+    "passkey-from:": ("address", PASSKEY_LIMIT_PER_ADDRESS[1]),
+    "passkey-tries-from:": ("address", PASSKEY_TRIES_PER_ADDRESS[1]),
+    "login:": ("account", LOGIN_LIMIT_PER_EMAIL[1]),
+    "login-tries:": ("account", LOGIN_TRIES_PER_EMAIL[1]),
+    "login-known:": ("account", LOGIN_LIMIT_KNOWN_BROWSER[1]),
+    "login-known-tries:": ("account", LOGIN_TRIES_KNOWN_BROWSER[1]),
+    "paired:": ("account", PAIR_LIMIT_PER_ACCOUNT[1]),
+    "rescue:": ("account", RESCUE_LIMIT_PER_ACCOUNT[1]),
+    "invites-made:": ("account", INVITES_MADE_PER_ACCOUNT[1]),
+    "login": ("overall", LOGIN_LIMIT_OVERALL[1]),
+    "pair": ("overall", PAIR_LIMIT_OVERALL[1]),
+    "signup": ("overall", SIGNUP_LIMIT_OVERALL[1]),
+    "invite": ("overall", INVITE_LIMIT_OVERALL[1]),
+    "passkey": ("overall", PASSKEY_LIMIT_OVERALL[1]),
+    "passkey-tries": ("overall", PASSKEY_TRIES_OVERALL[1]),
+}
+
+
+def throttle_kind(name):
+    """What kind of count the Throttle name `name` is, and the longest window a limit on it uses, as
+    (kind, seconds), from THROTTLE_NAMES. A name not listed there is kept like an account's for the
+    longest window of all (Throttle.KEEP_SECONDS), so a name someone forgot to list is never forgotten
+    early; it is never treated as one per network address."""
+    found = THROTTLE_NAMES.get(name)
+    if found is None and ":" in name:
+        found = THROTTLE_NAMES.get(name.split(":", 1)[0] + ":")
+    return found or ("account", Throttle.KEEP_SECONDS)
 
 
 throttle = Throttle(persist=True)
@@ -1420,8 +1500,9 @@ RSA_BITS_FEWEST, RSA_BITS_MOST = 2048, 4096
 RSA_EXPONENT_BELOW = 2 ** 32
 CREDENTIAL_ID_MOST = 1023           # WebAuthn's own limit on a passkey's id
 USER_HANDLE_MOST = 64
-# The bits of the authenticator data's flags byte the relay reads.
-FLAG_UP, FLAG_UV, FLAG_AT, FLAG_ED = 0x01, 0x04, 0x40, 0x80
+# The bits of the authenticator data's flags byte the relay reads. BE says the passkey may be backed up
+# (shared between a person's devices) and BS that it is; WebAuthn (Level 3) says BS is never set without BE.
+FLAG_UP, FLAG_UV, FLAG_BE, FLAG_BS, FLAG_AT, FLAG_ED = 0x01, 0x04, 0x08, 0x10, 0x40, 0x80
 CBOR_MOST_BYTES = 12 * 1024         # the largest CBOR value read
 CBOR_MOST_ITEMS = 64                # entries in one array or map
 CBOR_MOST_DEPTH = 6                 # arrays and maps inside each other
@@ -1434,6 +1515,17 @@ class PasskeyProblem(ValueError):
     """Why a passkey, or an answer from one, was refused. The words are for the relay's log only: the
     person is given one plain sentence that says nothing about which check failed. They never hold
     anything secret (no challenge, no passkey id, no cookie) or anything the sender chose."""
+
+
+def unforeseen(problem):
+    """The words for the relay's log for why a passkey, or an answer from one, was refused: a
+    PasskeyProblem's own words, or for any other error (a fault in the checks, which none is known to
+    have) only its kind, since its own words could hold something the sender chose. The two passkey
+    posts that check what a device sent treat every error as a refusal, so that a fault answers with
+    the usual plain sentence, counted like any failure, and never drops the connection unanswered."""
+    if isinstance(problem, PasskeyProblem):
+        return str(problem)
+    return "an unforeseen error (%s) while checking it" % type(problem).__name__
 
 
 def passkey_site(environ=None):
@@ -1764,12 +1856,16 @@ def parse_auth_data(data):
 
     The layout is 32 bytes of hash, one of flags, four of count, then the new passkey (16 bytes naming
     the kind of device, two of length, the id, the key in CBOR) if the AT flag is set, then a CBOR map
-    of extensions if the ED flag is set, and nothing after. The id must be 1 to 1023 bytes. Anything
-    else raises PasskeyProblem."""
+    of extensions if the ED flag is set, and nothing after. The id must be 1 to 1023 bytes. The flags
+    must not say the passkey is backed up (BS) without saying it may be (BE), which WebAuthn forbids: a
+    device that says so is not behaving as one should. This is read the same way when adding and when
+    signing in. Anything else raises PasskeyProblem."""
     if not isinstance(data, bytes) or not 37 <= len(data) <= AUTH_DATA_MOST:
         raise PasskeyProblem("authenticator data of the wrong length")
     found = {"rp_hash": data[:32], "flags": data[32], "count": int.from_bytes(data[33:37], "big"),
              "cred_id": None, "key_bytes": None}
+    if found["flags"] & FLAG_BS and not found["flags"] & FLAG_BE:
+        raise PasskeyProblem("authenticator data saying the passkey is backed up but may not be")
     pos = 37
     if found["flags"] & FLAG_AT:
         if len(data) < pos + 18:
@@ -2774,10 +2870,10 @@ class Relay(BaseHTTPRequestHandler):
         """Send a page (the fragment is wrapped in the site layout, in this browser's chosen look),
         with any queued cookies. `header_extra` and `wide` are as for page(). A `passkey_page` (the
         sign-in pages and the Passkeys page) is sent with PASSKEY_PAGE_CSP, and loads /passkey.js
-        when passkeys can be used here."""
+        when passkeys can be used at the address this page was asked for (passkeys_here)."""
         if passkey_page:
             self.page_csp = PASSKEY_PAGE_CSP
-        data = page(body, self.theme(), header_extra, wide, passkey_page and passkey_site() is not None).encode()
+        data = page(body, self.theme(), header_extra, wide, passkey_page and self.passkeys_here() is not None).encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -2994,11 +3090,16 @@ class Relay(BaseHTTPRequestHandler):
         err = '<div class="notice danger" role="alert">%s</div>' % html.escape(error) if error else ""
         err += '<div class="notice info" role="status">%s</div>' % html.escape(note) if note else ""
         # The passkey button starts hidden and is shown by /passkey.js only in a browser that has
-        # passkeys, so without the script, or without passkeys, the page is the password form alone.
-        passkey = ('<div class="passkey-in" data-passkey hidden><p class="or">or</p><button class="btn full" '
-                   'type="button" id="passkeySignIn">Sign in with a passkey</button><p class="meta">Face ID or '
-                   'Touch ID, your phone, or a security key.</p><div class="notice info" id="passkeyNote" '
-                   'role="status" hidden></div></div>') if login and passkey_site() else ""
+        # passkeys, so without the script, or without passkeys, the page is the password form alone. At
+        # another of the relay's addresses a passkey can only fail, so a sentence points to the right one.
+        passkey = ""
+        if login and self.passkeys_here():
+            passkey = ('<div class="passkey-in" data-passkey hidden><p class="or">or</p><button class="btn full" '
+                       'type="button" id="passkeySignIn">Sign in with a passkey</button><p class="meta">Face ID or '
+                       'Touch ID, your phone, or a security key.</p><div class="notice info" id="passkeyNote" '
+                       'role="status" hidden></div></div>')
+        elif login and passkey_site():
+            passkey = self.passkeys_elsewhere("/login", "Have a passkey? It works only at this relay's own address")
         points = "".join('<li><span class="pt-ico" aria-hidden="true">%s</span><span>%s</span></li>' % (icon(i), t) for i, t in (
             ("lock", "Your household's activity stays on your Pi. The relay only passes your pages through."),
             ("monitor", "One account can reach several QuietNets, such as home and a relative's house."),
@@ -3089,6 +3190,11 @@ class Relay(BaseHTTPRequestHandler):
             throttle.fail("login-tries:" + email)
             throttle.fail("login-from:" + address)
         if not password_checks.acquire(timeout=PASSWORD_CHECK_WAIT):
+            # Turned away busy, it counts towards the overall limit as a wrong password does, so every
+            # email counted above with no account behind it is counted there too: that is what keeps
+            # the names Throttle must hold for made-up emails few (see Throttle).
+            if not trusted:
+                throttle.fail("login")
             return None, "The relay is busy. Please try again in a moment.", 503
         try:
             if row:
@@ -3868,11 +3974,17 @@ class Relay(BaseHTTPRequestHandler):
     def passkeys_page(self, error="", note="", code=200, asking=""):
         """GET /passkeys: the signed-in account's own passkeys (name, when added, when last used), each
         with Rename and Remove, then Add a passkey. Adding is offered only when passkeys can be used
-        here (passkey_site()), the account has room (MAX_PASSKEYS_PER_ACCOUNT) and this browser proved
-        who it is in the last ten minutes (recent_since()); otherwise a sentence says why, and in the
-        last case the password is asked for first (POST /passkeys/confirm). The add button is drawn
-        hidden and shown by /passkey.js only in a browser that has passkeys. `asking` replaces the
-        reason given for the password ('to add' by default)."""
+        here (passkey_site()), at the address this page was asked for (passkeys_here()), the account has
+        room (MAX_PASSKEYS_PER_ACCOUNT) and this browser proved who it is in the last ten minutes
+        (recent_since()); otherwise a sentence says why, and in the last case the password is asked for
+        first (POST /passkeys/confirm). The add button is drawn hidden and shown by /passkey.js only in a
+        browser that has passkeys.
+
+        `asking` is set when a recent sign-in is being asked for to remove a passkey (or after a wrong
+        password given for one), and is the reason given for the password. The password box is then
+        shown whatever the add section says: under the account's passkeys when adding can't be offered
+        (passkeys off, at another address, or at the cap), so that removing is never a dead end that
+        asks for a password with nowhere to give it."""
         uid = self.user()
         if not uid:
             return self.redirect("/login")
@@ -3895,11 +4007,18 @@ class Relay(BaseHTTPRequestHandler):
             '<p class="mt">No passkeys yet. You sign in with your email and password.</p>')
         notices = ('<div class="notice danger" role="alert">%s</div>' % html.escape(error)) if error else ""
         notices += ('<div class="notice info" role="status">%s</div>' % html.escape(note)) if note else ""
+        recent = self.recent_since() is not None
+        can_add = bool(site) and len(rows) < MAX_PASSKEYS_PER_ACCOUNT and self.passkeys_here() is not None
+        again = ""
+        if not recent and asking and rows and not can_add:
+            again = self.password_again_form(asking)
         if not site:
             add = '<p class="mt">%s</p>' % html.escape(PASSKEYS_OFF)
         elif len(rows) >= MAX_PASSKEYS_PER_ACCOUNT:
             add = '<p class="mt">%s</p>' % html.escape(PASSKEYS_FULL)
-        elif self.recent_since() is None:
+        elif not can_add:
+            add = self.passkeys_elsewhere("/passkeys", "Passkeys can be added only at this relay's own address")
+        elif not recent:
             add = self.password_again_form(asking or "For your safety, enter your password again to add a passkey.")
         else:
             add = ('<p class="meta">Your device will ask for Face ID, Touch ID, its screen lock or your security '
@@ -3915,10 +4034,37 @@ class Relay(BaseHTTPRequestHandler):
                 'or a security key, instead of typing your password.</p></div>%s'
                 '<section class="card passkeys" aria-labelledby="yoursTitle"><h2 id="yoursTitle">Your passkeys</h2>'
                 '<p class="meta">Your password keeps working whatever passkeys you add or remove. Each passkey is for '
-                'this account only; anyone you share a QuietNet with adds their own.</p>%s</section>'
+                'this account only; anyone you share a QuietNet with adds their own.</p>%s%s</section>'
                 '<section class="add" aria-labelledby="addPasskeyTitle"><h2 id="addPasskeyTitle">Add a passkey</h2>'
-                '%s</section><p class="mt"><a href="/">Back to your QuietNets</a></p>') % (notices, listing, add)
+                '%s</section><p class="mt"><a href="/">Back to your QuietNets</a></p>') % (notices, listing, again, add)
         return self.send_html(body, code, header_extra=self.sign_out_form("Sign out", "btn ghost"), passkey_page=True)
+
+    def passkeys_here(self):
+        """passkey_site() when this request was made to that very address, otherwise None.
+
+        A relay can be reached at more than one name (a domain of its own and the name Railway gives it,
+        say), but passkeys work at one only: the one they are made for, from configuration. Elsewhere the
+        browser refuses, or the relay does, and the person could do nothing about it. So the passkey
+        button and script are offered only where the request's Host header names that address (in lower
+        case, with the https port 443 left out, as browsers write it). The header decides only what is
+        shown, never the name passkeys are made for or the address an answer must come from, which stay
+        passkey_site()'s alone: whoever sends a request chooses its Host header."""
+        site = passkey_site()
+        headers = getattr(self, "headers", None)
+        if not site or headers is None:
+            return None
+        asked = (headers.get("Host") or "").strip().lower()
+        if asked.endswith(":443"):
+            asked = asked[:-len(":443")]
+        return site if asked == site[0][len("https://"):] else None
+
+    def passkeys_elsewhere(self, path, words):
+        """One sentence, `words`, ending in a link to `path` at the address passkeys work at (built from
+        passkey_site(), never from the request, and escaped): for a page asked for at another of the
+        relay's names, where a passkey could only fail."""
+        origin, host = passkey_site()
+        return '<p class="meta mt">%s: <a href="%s">%s</a>.</p>' % (
+            html.escape(words), html.escape(origin + path), html.escape(host))
 
     def password_again_form(self, why):
         """The small form that asks for the password again before a passkey is added or removed, with
@@ -3939,19 +4085,21 @@ class Relay(BaseHTTPRequestHandler):
         email = sql("SELECT email FROM users WHERE id=?", (uid,), one=True)[0]
         good, error, code = self.check_sign_in(email, self.body_form().get("password", ""))
         if good != uid:     # a wrong password is said plainly; a limit reached or a busy relay in its own words
-            return self.passkeys_page(error="Wrong password." if code == 200 else error, code=code or 200)
+            return self.passkeys_page(error="Wrong password." if code == 200 else error, code=code or 200,
+                                      asking="Enter your password again.")
         self.signed_in_as(uid)
         return self.redirect("/passkeys")
 
     def own_passkey(self, uid):
         """The signed-in account's passkey named by the form field 'passkey' (its number), as (number,
         name), or None. A number that is another account's gives the same None as one that is nobody's,
-        so a number says nothing about anyone else."""
-        try:
-            pkid = int(self.body_form().get("passkey", ""))
-        except ValueError:
+        so a number says nothing about anyone else. Only plain digits for a number from 1 to
+        PASSKEY_NUMBER_MOST are looked up: SQLite refuses a larger one with an error, which would drop
+        the connection with no answer, and no passkey has a number outside that range."""
+        text = self.body_form().get("passkey", "")
+        if not (text.isascii() and text.isdigit() and len(text) <= 19) or not 1 <= int(text) <= PASSKEY_NUMBER_MOST:
             return None
-        return sql("SELECT id, name FROM passkeys WHERE id=? AND user_id=?", (pkid, uid), one=True)
+        return sql("SELECT id, name FROM passkeys WHERE id=? AND user_id=?", (int(text), uid), one=True)
 
     def passkey_rename(self):
         """POST /passkeys/rename (form fields 'passkey', 'name'): give one of the account's own passkeys a
@@ -4065,8 +4213,8 @@ class Relay(BaseHTTPRequestHandler):
         body = self.body_json()
         try:
             cred_id, key_bytes, alg, count = self.check_new_passkey(body, record["challenge"], origin, rp_id)
-        except PasskeyProblem as problem:
-            say("Passkeys: account %d's new passkey was refused: %s." % (uid, problem))
+        except Exception as problem:        # anything unforeseen is a refusal too (see unforeseen)
+            say("Passkeys: account %d's new passkey was refused: %s." % (uid, unforeseen(problem)))
             return self.send_json({"error": PASSKEY_NOT_ADDED}, 400)
         name = passkey_name(body.get("name"), now)
         pkid, refusal = None, None
@@ -4177,17 +4325,23 @@ class Relay(BaseHTTPRequestHandler):
         token that goes to the browser in a short-lived cookie ('qn_passkey': HttpOnly, SameSite=Lax,
         PASSKEY_CHALLENGE_SECONDS), so only the browser that asked can answer it, once.
 
-        Every one counts towards PASSKEY_TRIES_PER_ADDRESS, and none is given while failed passkey
-        sign-ins are at a limit that applies to this browser (passkey_limited; 429), so nobody can make
-        the relay check signatures without end."""
+        Every one counts towards PASSKEY_TRIES_PER_ADDRESS and PASSKEY_TRIES_OVERALL, and none is given
+        while failed passkey sign-ins are at a limit that applies to this browser (passkey_limited), or
+        while sign-ins begun are at the limit for this address or, for a browser that has not signed in
+        here before (known_browser), for everyone together (429). So nobody can make the relay check
+        signatures without end, and someone with many addresses can't ask for questions without end:
+        the household's own browsers, which have signed in here before, are held to their address's
+        limits only, as with failed sign-ins."""
         refused = self.passkey_post_refusal()
         if refused:
             return self.send_json({"error": refused[1]}, refused[0])
         _, rp_id = passkey_site()
         address = self.source_address()
-        if self.passkey_limited(address) or throttle.blocked("passkey-tries-from:" + address, PASSKEY_TRIES_PER_ADDRESS):
+        if (throttle.blocked("passkey-tries-from:" + address, PASSKEY_TRIES_PER_ADDRESS) or self.passkey_limited(address)
+                or (throttle.blocked("passkey-tries", PASSKEY_TRIES_OVERALL) and not self.known_browser())):
             return self.send_json({"error": TOO_MANY}, 429)
         throttle.fail("passkey-tries-from:" + address)
+        throttle.fail("passkey-tries")
         token, challenge = secrets.token_urlsafe(32), secrets.token_bytes(32)
         passkey_challenges.put("in:" + token, {"challenge": challenge, "until": time.time() + PASSKEY_CHALLENGE_SECONDS})
         self.set_cookie(token, name="qn_passkey", seconds=PASSKEY_CHALLENGE_SECONDS)
@@ -4221,11 +4375,11 @@ class Relay(BaseHTTPRequestHandler):
             if not record:
                 raise PasskeyProblem("no challenge waiting for this browser (used, run out or never asked)")
             uid = self.check_passkey_sign_in(self.body_json(), record["challenge"], origin, rp_id)
-        except PasskeyProblem as problem:
+        except Exception as problem:        # anything unforeseen is a refusal too (see unforeseen)
             throttle.fail("passkey-from:" + address)
             if record:
                 throttle.fail("passkey")
-            say("Passkeys: a sign-in with a passkey was refused: %s." % problem)
+            say("Passkeys: a sign-in with a passkey was refused: %s." % unforeseen(problem))
             return self.send_json({"error": PASSKEY_SIGN_IN_FAILED}, 400)
         self.signed_in_as(uid)
         return self.send_json({"ok": True, "go": "/"})
