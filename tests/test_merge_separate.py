@@ -1453,7 +1453,7 @@ class TheDashboardPage(unittest.TestCase):
         self.assertIn('<span class="title addr">${esc(a.address)}</span>', details)
         self.assertIn("'Last seen here ' + esc(ago(a.last))", details)
         self.assertIn("'first seen here ' + esc(ago(a.first))", details)
-        self.assertIn("${deviceDetails(d)}", self.part("viewDevice"))
+        self.assertIn("detailsSummary(d), deviceDetails(d))}", self.part("viewDevice"))
 
     def test_the_device_page_lists_each_hardware_address_escaped(self):
         details = self.part("deviceDetails")

@@ -427,7 +427,69 @@ class Groups(Api):
         self.ok("/api/group", {"id": gid, "name": "Children"})
         _, groups = self.get("/api/groups")
         self.assertEqual(groups, [{"id": gid, "name": "Children", "off": False, "members": [KID],
-                                   "devices": [self.device(KID)], "services": 0, "missing": []}])
+                                   "devices": [self.device(KID)], "services": 0, "missing": [],
+                                   "blocked": [], "safe": {"search": False, "youtube": False}}])
+
+    # ----- what the Groups list says of each group's state (blocked, safe)
+
+    def kids(self):
+        """A group, Kids, with the child's device in it; its number."""
+        gid = self.ok("/api/group", {"name": "Kids"})["id"]
+        self.ok("/api/device-group", {"ip": KID, "group": gid})
+        return gid
+
+    def test_a_groups_blocked_services_are_listed_in_the_order_of_their_names(self):
+        gid = self.kids()
+        for service in ("youtube", "twitter", "whatsapp", "playstation"):
+            self.ok("/api/service-block", {"scope": "group:%d" % gid, "service": service, "on": True})
+        # PlayStation Network, WhatsApp, X / Twitter, YouTube: by name. By id (playstation, twitter,
+        # whatsapp, youtube) or by when each was blocked, the order differs.
+        self.assertEqual(self.get("/api/groups")[1][0]["blocked"], ["playstation", "whatsapp", "twitter", "youtube"])
+
+    def test_a_groups_blocked_services_leave_out_those_blocked_for_the_whole_house(self):
+        gid = self.kids()
+        self.ok("/api/service-block", {"scope": "all", "service": "tiktok", "on": True})
+        self.ok("/api/service-block", {"scope": "group:%d" % gid, "service": "roblox", "on": True})
+        self.assertEqual(self.get("/api/groups")[1][0]["blocked"], ["roblox"])
+
+    def test_a_group_with_safe_search_on_says_so(self):
+        gid = self.kids()
+        self.ok("/api/safe-mode", {"scope": "group:%d" % gid, "what": "search", "on": True})
+        self.assertEqual(self.get("/api/groups")[1][0]["safe"], {"search": True, "youtube": False})
+
+    def test_a_group_with_restricted_mode_on_says_so(self):
+        gid = self.kids()
+        self.ok("/api/safe-mode", {"scope": "group:%d" % gid, "what": "youtube", "on": True})
+        self.assertEqual(self.get("/api/groups")[1][0]["safe"], {"search": False, "youtube": True})
+
+    def test_a_group_says_safer_searching_is_off_once_it_is_switched_off(self):
+        gid = self.kids()
+        self.ok("/api/safe-mode", {"scope": "group:%d" % gid, "what": "search", "on": True})
+        self.ok("/api/safe-mode", {"scope": "group:%d" % gid, "what": "search", "on": False})
+        self.assertEqual(self.get("/api/groups")[1][0]["safe"], {"search": False, "youtube": False})
+
+    def test_a_group_is_not_said_to_have_safer_searching_that_is_on_for_the_whole_house(self):
+        self.kids()
+        self.ok("/api/safe-mode", {"scope": "all", "what": "search", "on": True})
+        self.assertEqual(self.get("/api/groups")[1][0]["safe"], {"search": False, "youtube": False})
+
+    def test_a_group_with_nothing_on_lists_nothing_blocked_and_no_safer_searching(self):
+        self.kids()
+        group = self.get("/api/groups")[1][0]
+        self.assertEqual((group["blocked"], group["safe"], group["off"], group["services"], group["missing"]),
+                         ([], {"search": False, "youtube": False}, False, 0, []))
+
+    def test_the_older_fields_are_unchanged_beside_the_new_ones(self):
+        # An older page reads these alone, and must read them as it always did.
+        gid = self.kids()
+        scope = "group:%d" % gid
+        self.ok("/api/internet", {"scope": scope, "off": True})
+        for service in ("youtube", "adult"):
+            self.ok("/api/service-block", {"scope": scope, "service": service, "on": True})
+        group = self.get("/api/groups")[1][0]
+        self.assertEqual({k: group[k] for k in ("id", "name", "off", "members", "devices", "services", "missing")},
+                         {"id": gid, "name": "Kids", "off": True, "members": [KID], "devices": [self.device(KID)],
+                          "services": 2, "missing": ["Adult sites"]})
 
     def test_a_group_needs_a_name(self):
         status, out = self.post("/api/group", {"name": "   "})
